@@ -4,7 +4,9 @@ from django.contrib.auth.models import User as AuthUser
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
+from core.utils.alert_formatters import format_alert_message, get_alert_type_label
 from core.models import (
+    AdminAlert,
     Application,
     AuditFinding,
     AuditReport,
@@ -82,7 +84,21 @@ class StaffAdminLoginSerializer(serializers.Serializer):
 class StaffUserPublicSerializer(serializers.ModelSerializer):
     class Meta:
         model = StaffUser
-        fields = ["id", "full_name", "username", "email", "phone", "role", "is_active", "created_at", "last_login"]
+        fields = [
+            "id",
+            "full_name",
+            "username",
+            "email",
+            "phone",
+            "role",
+            "is_active",
+            "created_at",
+            "last_login",
+            "last_activity",
+            "failed_login_attempts",
+            "is_locked",
+            "locked_at",
+        ]
 
 
 class StaffUserCreateSerializer(serializers.Serializer):
@@ -129,6 +145,58 @@ class StaffUserUpdateSerializer(serializers.Serializer):
         if not value:
             return None
         return value.strip().lower()
+
+
+class AdminAlertSerializer(serializers.ModelSerializer):
+    resolved_by_name = serializers.SerializerMethodField()
+    formatted_message = serializers.SerializerMethodField()
+    alert_type_label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AdminAlert
+        fields = [
+            "id",
+            "key",
+            "alert_type",
+            "severity",
+            "status",
+            "title",
+            "message",
+            "formatted_message",
+            "alert_type_label",
+            "source_reference",
+            "metadata",
+            "occurrences",
+            "first_seen_at",
+            "last_seen_at",
+            "acknowledged_at",
+            "resolved_at",
+            "resolved_by_name",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_resolved_by_name(self, obj):
+        if not obj.resolved_by:
+            return ""
+        return obj.resolved_by.full_name
+
+    def get_formatted_message(self, obj):
+        return format_alert_message(
+            {
+                "action_type": getattr(obj, "alert_type", ""),
+                "metadata": getattr(obj, "message", "") or getattr(obj, "metadata", {}),
+                "actor": "System Admin",
+                "reference": getattr(obj, "source_reference", ""),
+            }
+        )
+
+    def get_alert_type_label(self, obj):
+        return get_alert_type_label(getattr(obj, "alert_type", ""))
+
+
+class AdminAlertStatusUpdateSerializer(serializers.Serializer):
+    status = serializers.ChoiceField(choices=["acknowledged", "resolved", "dismissed"])
 
 
 class ServiceSerializer(serializers.ModelSerializer):
@@ -194,6 +262,12 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "service_total_pence",
             "audit_credit_pence",
             "amount_due_pence",
+            "quoted_fee",
+            "quote_amount_pence",
+            "quote_notes",
+            "quote_status",
+            "quote_set_at",
+            "quote_expires_at",
             "full_payment_order_id",
             "full_payment_id",
             "full_payment_status",
@@ -223,6 +297,12 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "service_total_pence",
             "audit_credit_pence",
             "amount_due_pence",
+            "quoted_fee",
+            "quote_amount_pence",
+            "quote_notes",
+            "quote_status",
+            "quote_set_at",
+            "quote_expires_at",
             "full_payment_order_id",
             "full_payment_id",
             "full_payment_status",
@@ -376,6 +456,7 @@ class DocumentAuditSerializer(serializers.ModelSerializer):
 
 class AuditPaymentCreateOrderSerializer(serializers.Serializer):
     reference_number = serializers.CharField(max_length=100)
+    notes = serializers.CharField(required=False, allow_blank=True)
 
 
 class AuditPaymentVerifySerializer(serializers.Serializer):
@@ -388,6 +469,7 @@ class AuditPaymentVerifySerializer(serializers.Serializer):
 class AuditSkipSerializer(serializers.Serializer):
     reference_number = serializers.CharField(max_length=100)
     disclaimer_accepted = serializers.BooleanField()
+    notes = serializers.CharField(required=False, allow_blank=True)
 
     def validate_disclaimer_accepted(self, value):
         if not value:
@@ -406,6 +488,31 @@ class FullPaymentSerializer(serializers.Serializer):
     razorpay_signature = serializers.CharField(max_length=255)
 
 
+class PassportRenewalRequestSerializer(serializers.Serializer):
+    reference_number = serializers.CharField(max_length=100)
+
+
+class PassportRenewalQuoteDetailSerializer(serializers.Serializer):
+    reference_number = serializers.CharField(max_length=100)
+
+
+class PassportCaseQuoteDetailSerializer(serializers.Serializer):
+    file_number = serializers.CharField(max_length=100)
+
+
+class PassportRenewalQuotePaymentSerializer(serializers.Serializer):
+    reference_number = serializers.CharField(max_length=100)
+    razorpay_order_id = serializers.CharField(max_length=255, required=False)
+    razorpay_payment_id = serializers.CharField(max_length=255, required=False)
+    razorpay_signature = serializers.CharField(max_length=255, required=False)
+
+
+class AdminPassportRenewalSetQuoteSerializer(serializers.Serializer):
+    quote_amount_pence = serializers.IntegerField(min_value=1)
+    quote_notes = serializers.CharField(required=False, allow_blank=True)
+    valid_days = serializers.IntegerField(required=False, min_value=1, default=7)
+
+
 class OrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
@@ -421,16 +528,43 @@ class SupportTicketSerializer(serializers.ModelSerializer):
 
 
 class TestimonialSerializer(serializers.ModelSerializer):
+    application_reference = serializers.SerializerMethodField()
+
     class Meta:
         model = Testimonial
         fields = [
             "id",
+            "application_reference",
             "author_name",
             "testimonial_text",
             "service_type",
             "rating",
             "created_at",
         ]
+
+    def get_application_reference(self, obj):
+        if obj.application_id and obj.application:
+            return obj.application.reference_number
+        return ""
+
+
+class TestimonialCreateSerializer(serializers.ModelSerializer):
+    application_reference = serializers.CharField(required=False, allow_blank=True, write_only=True)
+
+    class Meta:
+        model = Testimonial
+        fields = [
+            "author_name",
+            "testimonial_text",
+            "service_type",
+            "rating",
+            "application_reference",
+        ]
+
+    def validate_rating(self, value):
+        if value < 1 or value > 5:
+            raise serializers.ValidationError("Rating must be between 1 and 5.")
+        return value
 
 
 class AuthUserMeSerializer(serializers.ModelSerializer):

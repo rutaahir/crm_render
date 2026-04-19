@@ -17,7 +17,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.cache import cache
 from django.core.mail import send_mail
 from django.db import transaction
-from django.db.models import Avg, Count, Max, Sum
+from django.db.models import Avg, Count, Max, OuterRef, Q, Subquery, Sum
 from django.db.models.functions import TruncDate, TruncMonth
 from django.http import HttpResponse
 from django.utils import timezone
@@ -31,6 +31,9 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from core.serializers import (
+	AdminAlertSerializer,
+	AdminAlertStatusUpdateSerializer,
+	AdminPassportRenewalSetQuoteSerializer,
 	ApplicationSerializer,
 	AuditFindingSerializer,
 	AuditPaymentCreateOrderSerializer,
@@ -45,6 +48,10 @@ from core.serializers import (
 	DocumentSerializer,
 	FullPaymentCreateOrderSerializer,
 	FullPaymentSerializer,
+	PassportCaseQuoteDetailSerializer,
+	PassportRenewalQuoteDetailSerializer,
+	PassportRenewalQuotePaymentSerializer,
+	PassportRenewalRequestSerializer,
 	OrderSerializer,
 	RegisterSerializer,
 	ServiceSerializer,
@@ -53,9 +60,12 @@ from core.serializers import (
 	StaffUserPublicSerializer,
 	StaffUserUpdateSerializer,
 	SupportTicketSerializer,
+		TestimonialCreateSerializer,
 	TestimonialSerializer,
 )
 from core.models import (
+	ActivityLog,
+	AdminAlert,
 	Application,
 	AuditFinding,
 	AuditReport,
@@ -64,8 +74,10 @@ from core.models import (
 	Order,
 	Lead,
 	Service,
+	StaffAccuracySnapshot,
 	StaffAuditLog,
 	StaffLoginAttempt,
+	StaffPerformanceLog,
 	StaffUser,
 	SupportTicket,
 	Testimonial,
@@ -74,6 +86,39 @@ from core.models import (
 )
 from core.razorpay_helper import create_razorpay_order, to_major_units, to_minor_units, verify_razorpay_signature
 from core.auth import FlexibleApplicationJWTAuthentication, IdleTimeoutJWTAuthentication, StaffJWTAuthentication, StaffRolePermission
+from core.services.alert_service import get_critical_alerts_count, get_open_alerts_count
+from core.services.lead_service import notify_lead_converted
+from core.services.passport_quote_service import (
+	notify_admin_quote_needed,
+	notify_customer_quote_ready,
+	resolve_passport_followup_alert,
+)
+from core.services.otp_service import (
+	create_staff_otp,
+	has_sensitive_action_confirmation,
+	mark_sensitive_action_confirmed,
+	consume_sensitive_action_confirmation,
+	verify_staff_otp,
+)
+from core.services.security_service import (
+	clear_staff_auto_logout,
+	create_security_breach_alert,
+	get_staff_last_activity,
+	is_staff_auto_logged_out,
+	register_failed_staff_login,
+	reset_failed_staff_logins,
+	unlock_staff_account,
+	record_staff_activity,
+	scan_idle_staff,
+)
+from core.utils.alert_formatters import format_notification_message, get_alert_type_label
+from core.accuracy import (
+	calculate_accuracy_score,
+	calculate_rank_for_period,
+	list_all_staff_accuracy,
+	log_staff_performance_action,
+	mark_previous_actions_inaccurate_for_staff_error,
+)
 
 
 TRACK_STAGE_ORDER = [
@@ -92,6 +137,7 @@ TRACK_STAGE_ORDER = [
 STAFF_MAX_FAILED_ATTEMPTS = 5
 STAFF_LOCKOUT_MINUTES = 30
 STAFF_RESET_LINK_EXPIRY_MINUTES = 30
+ALERT_BREACH_HOURS_THRESHOLD = 72
 
 TRACK_STAGE_LABELS = {
 	"registered": "Registered",
@@ -99,6 +145,7 @@ TRACK_STAGE_LABELS = {
 	"paid": "Payment Confirmed",
 	"audit_pending": "Audit Pending",
 	"docs_received": "Documents Received",
+	"initial_review": "Quote Preparation",
 	"correction_requested": "Correction Requested",
 	"in_preparation": "In Preparation",
 	"submitted": "Submitted",
@@ -143,6 +190,29 @@ def _audit_currency() -> str:
 
 def _audit_fee_pence() -> int:
 	return max(int(getattr(settings, "AUDIT_FEE_PENCE", 1500)), 0)
+
+
+def _audit_credit_validity_days() -> int:
+	return max(int(getattr(settings, "AUDIT_CREDIT_VALIDITY_DAYS", 30)), 0)
+
+
+def _parse_accuracy_window(request):
+	from_raw = (request.query_params.get("from") or timezone.localdate().isoformat()).strip()
+	to_raw = (request.query_params.get("to") or timezone.localdate().isoformat()).strip()
+	try:
+		from_date = datetime.fromisoformat(from_raw).date()
+		to_date = datetime.fromisoformat(to_raw).date()
+	except ValueError:
+		return None, None, api_error(
+			"Invalid date format. Use YYYY-MM-DD for from and to.",
+			error_code="VALIDATION_ERROR",
+			http_status=status.HTTP_400_BAD_REQUEST,
+		)
+
+	if from_date > to_date:
+		from_date, to_date = to_date, from_date
+
+	return from_date, to_date, None
 
 
 def _build_document_access_url(request, document_id: int, has_file_path: bool) -> str:
@@ -312,9 +382,16 @@ def _apply_audit_snapshot(application: Application) -> Application:
 		application.audit_fee_pence = _audit_fee_pence()
 	if not application.service_total_pence and application.service_id:
 		application.service_total_pence = to_minor_units(application.service.total_fee, _audit_currency())
+	audit_credit_is_valid = False
+	if application.audit_fee_paid:
+		validity_days = _audit_credit_validity_days()
+		if validity_days == 0:
+			audit_credit_is_valid = True
+		elif application.audit_fee_paid_at:
+			audit_credit_is_valid = application.audit_fee_paid_at >= (timezone.now() - timedelta(days=validity_days))
 	if application.audit_skipped:
 		application.audit_credit_pence = 0
-	elif application.audit_fee_paid:
+	elif audit_credit_is_valid:
 		application.audit_credit_pence = min(application.audit_fee_pence, application.service_total_pence)
 	else:
 		application.audit_credit_pence = 0
@@ -530,6 +607,70 @@ def _send_upload_reminder_email(application: Application) -> None:
 	)
 
 
+def _is_passport_renewal_application(application: Application) -> bool:
+	service_type = (getattr(getattr(application, "service", None), "service_type", "") or "").strip().lower()
+	return service_type == "passport_renewal"
+
+
+def _mask_email(value: str) -> str:
+	email = (value or "").strip()
+	if "@" not in email:
+		return ""
+	local, domain = email.split("@", 1)
+	if len(local) <= 2:
+		local_masked = "*" * len(local)
+	else:
+		local_masked = f"{local[:2]}{'*' * (len(local) - 2)}"
+	return f"{local_masked}@{domain}"
+
+
+def _resolve_passport_case(case_reference: str) -> Application | None:
+	ref = (case_reference or "").strip()
+	if not ref:
+		return None
+	queryset = Application.objects.select_related("service", "user")
+	return queryset.filter(
+		Q(reference_number__iexact=ref) | Q(file_number__iexact=ref)
+	).first()
+
+
+def _notify_passport_quote_paid_ops(application: Application) -> None:
+	recipient_list = []
+	ops_email = getattr(settings, "DEFAULT_OPS_EMAIL", "").strip()
+	if ops_email:
+		recipient_list.append(ops_email)
+
+	staff_email = (
+		StaffUser.objects.filter(is_active=True, role__in=["case_processor", "reviewer", "ops_manager", "admin"])
+		.exclude(email__isnull=True)
+		.exclude(email="")
+		.values_list("email", flat=True)
+		.first()
+	)
+	if staff_email and staff_email not in recipient_list:
+		recipient_list.append(staff_email)
+
+	if not recipient_list:
+		return
+
+	customer_name = f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or (getattr(application.user, "email", "") or "Customer")
+	try:
+		send_mail(
+			subject="FlyOCI - Passport Renewal Quote Paid",
+			message=(
+				f"Reference number: {application.reference_number}\n"
+				f"Customer: {customer_name}\n"
+				f"Paid amount: GBP {Decimal(application.quoted_fee or 0):.2f}\n"
+				"Status updated to PAID."
+			),
+			from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
+			recipient_list=recipient_list,
+			fail_silently=not settings.DEBUG,
+		)
+	except Exception as exc:
+		logger.warning("Failed to send passport paid ops notification for %s: %s", application.reference_number, exc)
+
+
 def _latest_audit_findings_payload(app: Application) -> list[dict]:
 	latest_audit = app.audit_reports.order_by("-created_at").first()
 	if not latest_audit:
@@ -634,19 +775,25 @@ def _all_flagged_documents_reuploaded(app: Application) -> tuple[bool, list[dict
 		return False, [], []
 
 	reference_time = _correction_requested_reference_time(app)
+	all_documents = list(app.documents.all().order_by("-upload_date", "-id"))
+	latest_by_type: dict[str, Document] = {}
+	latest_by_name: dict[str, Document] = {}
+
+	for doc in all_documents:
+		doc_type_key = (doc.document_type or "").strip().lower()
+		doc_name_key = (doc.document_name or "").strip().lower()
+		if doc_type_key and doc_type_key not in latest_by_type:
+			latest_by_type[doc_type_key] = doc
+		if doc_name_key and doc_name_key not in latest_by_name:
+			latest_by_name[doc_name_key] = doc
+
 	missing: list[dict] = []
 	matched: list[dict] = []
 
 	for flagged in flagged_documents:
 		doc_type = (flagged.get("document_type") or "").strip().lower()
 		doc_name = (flagged.get("document_name") or "").strip().lower()
-		queryset = app.documents.all()
-		if doc_type:
-			queryset = queryset.filter(document_type__iexact=doc_type)
-		elif doc_name:
-			queryset = queryset.filter(document_name__iexact=doc_name)
-
-		latest_doc = queryset.order_by("-upload_date").first()
+		latest_doc = latest_by_type.get(doc_type) if doc_type else latest_by_name.get(doc_name)
 		uploaded_after_correction = bool(
 			latest_doc and latest_doc.upload_date and (reference_time is None or latest_doc.upload_date > reference_time)
 		)
@@ -668,10 +815,80 @@ def _all_flagged_documents_reuploaded(app: Application) -> tuple[bool, list[dict
 	return len(missing) == 0, matched, missing
 
 
+def _build_uploaded_requested_overview(app: Application) -> dict:
+	service_type = (
+		getattr(getattr(app, "service", None), "service_type", "")
+		or getattr(app, "service_type", "")
+		or ""
+	).strip().lower()
+	if not (service_type.startswith("evisa") or "evisa" in service_type):
+		return {"requested_documents": [], "uploaded_documents": []}
+
+	requested_documents = _normalize_flagged_documents(app)
+	requested_keys = {
+		(str(item.get("document_type") or "").strip().lower(), str(item.get("document_name") or "").strip().lower())
+		for item in requested_documents
+	}
+
+	reference_time = _correction_requested_reference_time(app)
+	uploaded_documents = []
+	for document in app.documents.all().order_by("-upload_date", "-id"):
+		doc_type = (document.document_type or "").strip().lower()
+		doc_name = (document.document_name or "").strip().lower()
+		uploaded_after_request = bool(
+			document.upload_date and (reference_time is None or document.upload_date > reference_time)
+		)
+		uploaded_documents.append(
+			{
+				"document_type": document.document_type,
+				"document_name": document.document_name or document.get_document_type_display(),
+				"verification_status": document.verification_status,
+				"uploaded_at": document.upload_date.isoformat() if document.upload_date else None,
+				"is_requested": (doc_type, doc_name) in requested_keys or any(key[0] == doc_type and doc_type for key in requested_keys),
+				"is_reupload": uploaded_after_request,
+			}
+		)
+
+	return {
+		"requested_documents": requested_documents,
+		"uploaded_documents": uploaded_documents,
+	}
+
+
 def _resolve_unified_status(app: Application) -> str:
 	current_stage = (app.current_stage or "").strip().lower()
 	application_status = (app.application_status or "").strip().lower()
 	audit_result = (app.audit_result or "").strip().lower()
+	service_type = (
+		getattr(getattr(app, "service", None), "service_type", "")
+		or getattr(app, "service_type", "")
+		or ""
+	).strip().lower()
+	is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
+
+	if is_evisa_case:
+		has_documents = Document.objects.filter(application=app).exists()
+
+		if application_status == "reuploaded_pending_review":
+			return "reuploaded_pending_review"
+
+		if current_stage == "correction_requested" or application_status == "correction_requested":
+			return "pending_docs"
+		if application_status == "rejected" or audit_result == "red":
+			return "rejected"
+		if application_status == "approved" or current_stage in {"decision_received", "closed"}:
+			return "approved"
+		if current_stage in {"registered", ""}:
+			return "pending_email"
+		if current_stage in {"email_confirmed", "payment_pending"} or application_status == "payment_pending":
+			return "pending_payment"
+		if current_stage == "paid" and not has_documents:
+			return "pending_docs"
+		if current_stage in {"docs_received", "in_preparation", "submitted"} or (current_stage == "paid" and has_documents):
+			return "under_review"
+		if application_status in {"under_review", "submitted", "paid"}:
+			return "under_review"
+		return "under_review"
 
 	if application_status == "rejected" or audit_result == "red":
 		return "rejected"
@@ -690,6 +907,62 @@ def _resolve_unified_status(app: Application) -> str:
 	if application_status in {"draft", "submitted", "under_review"}:
 		return application_status
 	return "under_review"
+
+
+def _application_status_from_stage(backend_stage: str) -> str:
+	normalized_stage = (backend_stage or "").strip().lower()
+	stage_to_status = {
+		"registered": "draft",
+		"email_confirmed": "payment_pending",
+		"payment_pending": "payment_pending",
+		"paid": "paid",
+		"audit_pending": "audit_pending",
+		"docs_received": "under_review",
+		"in_preparation": "under_review",
+		"submitted": "submitted",
+		"decision_received": "approved",
+		"closed": "completed",
+		"correction_requested": "correction_requested",
+	}
+	return stage_to_status.get(normalized_stage, "under_review")
+
+
+def _build_admin_message_feed(app: Application) -> tuple[list[dict], list[dict]]:
+	audit_logs = app.audit_logs if isinstance(getattr(app, "audit_logs", []), list) else []
+	admin_messages: list[dict] = []
+	reupload_requests: list[dict] = []
+
+	for log in audit_logs:
+		if not isinstance(log, dict):
+			continue
+		action = str(log.get("action") or "").strip().lower()
+		metadata = log.get("metadata") if isinstance(log.get("metadata"), dict) else {}
+		created_at = str(log.get("timestamp") or "").strip()
+
+		if action == "admin_customer_message":
+			message_text = str(metadata.get("description") or metadata.get("message") or "").strip()
+			if not message_text:
+				continue
+			admin_messages.append(
+				{
+					"created_at": created_at,
+					"subject": str(metadata.get("subject") or "FlyOCI update").strip(),
+					"message": message_text,
+				}
+			)
+
+		if action == "correction_requested_by_admin":
+			note = str(metadata.get("notes") or "").strip()
+			flagged_documents = metadata.get("flagged_documents") if isinstance(metadata.get("flagged_documents"), list) else []
+			reupload_requests.append(
+				{
+					"created_at": created_at,
+					"note": note,
+					"flagged_documents": flagged_documents,
+				}
+			)
+
+	return admin_messages, reupload_requests
 
 
 def _normalize_country_choice(value: str) -> str:
@@ -723,6 +996,58 @@ def _build_tracking_timeline(app):
 		.values_list("upload_date", flat=True)
 		.first()
 	)
+	service_type = (getattr(getattr(app, "service", None), "service_type", "") or "").strip().lower()
+	if service_type == "passport_renewal":
+		quote_status = (getattr(app, "quote_status", "") or "").strip().upper()
+		raw_steps = [
+			{"key": "registered", "label": "Registered", "timestamp": app.application_date or app.created_at},
+			{"key": "docs_received", "label": "Documents Received", "timestamp": docs_ts},
+			{"key": "quote_preparation", "label": "Quote Preparation", "timestamp": docs_ts or app.updated_at},
+			{"key": "quote_ready", "label": "Quote Ready", "timestamp": getattr(app, "quote_set_at", None)},
+			{"key": "payment_confirmed", "label": "Payment Confirmed", "timestamp": app.payment_confirmed_at},
+			{"key": "in_preparation", "label": "In Preparation", "timestamp": app.updated_at if app.current_stage in {"in_preparation", "submitted", "decision_received", "closed"} else None},
+			{"key": "submitted", "label": "Submitted", "timestamp": app.submission_date},
+			{"key": "completed", "label": "Completed", "timestamp": app.completion_date},
+		]
+
+		active_key = "registered"
+		if docs_ts:
+			active_key = "quote_preparation"
+		if quote_status in {"QUOTED", "QUOTE_ACCEPTED"}:
+			active_key = "quote_ready"
+		if quote_status == "PAID" or bool(app.payment_confirmed):
+			active_key = "payment_confirmed"
+		if (app.current_stage or "").strip().lower() in {"in_preparation", "submitted", "decision_received", "closed"}:
+			active_key = "in_preparation"
+		if (app.current_stage or "").strip().lower() == "submitted":
+			active_key = "submitted"
+		if (app.current_stage or "").strip().lower() in {"closed"} or (app.application_status or "").strip().lower() == "completed":
+			active_key = "completed"
+
+		active_idx = 0
+		for idx, step in enumerate(raw_steps):
+			if step["key"] == active_key:
+				active_idx = idx
+				break
+
+		timeline = []
+		for idx, step in enumerate(raw_steps):
+			state = "pending"
+			if idx < active_idx:
+				state = "done"
+			elif idx == active_idx:
+				state = "done" if active_key == "completed" else "active"
+
+			timeline.append(
+				{
+					"key": step["key"],
+					"label": step["label"],
+					"timestamp": step["timestamp"],
+					"state": state,
+				}
+			)
+
+		return timeline
 
 	raw_steps = [
 		{"key": "registered", "timestamp": app.application_date or app.created_at},
@@ -1095,6 +1420,17 @@ def _log_staff_login_attempt(email: str, ip_address: str | None, success: bool) 
 		target=f"username:{(email or '').strip().lower()}|status:{'success' if success else 'failed'}",
 		ip_address=ip_address,
 	)
+	if not success:
+		today = timezone.localdate().isoformat()
+		_upsert_admin_alert(
+			key=f"security:failed-logins:{today}",
+			alert_type="security",
+			severity="high",
+			title="Failed staff login attempts detected",
+			message="Multiple failed staff login attempts were recorded today.",
+			source_reference=f"date:{today}",
+			metadata={"failed_logins_today": StaffLoginAttempt.objects.filter(success=False, timestamp__date=timezone.localdate()).count()},
+		)
 
 
 def _staff_lock_cache_key(username: str) -> str:
@@ -1140,6 +1476,163 @@ def _log_staff_audit_action(staff_user: StaffUser | None, action: str, target: s
 	)
 
 
+def _upsert_admin_alert(
+	*,
+	key: str,
+	alert_type: str,
+	severity: str,
+	title: str,
+	message: str,
+	source_reference: str = "",
+	metadata: dict | None = None,
+) -> AdminAlert:
+	now_ts = timezone.now()
+	alert, created = AdminAlert.objects.get_or_create(
+		key=key,
+		defaults={
+			"alert_type": alert_type,
+			"severity": severity,
+			"status": "open",
+			"title": title,
+			"message": message,
+			"source_reference": source_reference,
+			"metadata": metadata or {},
+			"occurrences": 1,
+			"first_seen_at": now_ts,
+			"last_seen_at": now_ts,
+		},
+	)
+
+	if created:
+		return alert
+
+	alert.alert_type = alert_type
+	alert.severity = severity
+	alert.title = title
+	alert.message = message
+	alert.source_reference = source_reference
+	alert.metadata = metadata or {}
+	alert.last_seen_at = now_ts
+	alert.occurrences = (alert.occurrences or 0) + 1
+	if alert.status == "resolved":
+		alert.status = "open"
+		alert.acknowledged_at = None
+		alert.resolved_at = None
+		alert.resolved_by = None
+	alert.save(
+		update_fields=[
+			"alert_type",
+			"severity",
+			"title",
+			"message",
+			"source_reference",
+			"metadata",
+			"last_seen_at",
+			"occurrences",
+			"status",
+			"acknowledged_at",
+			"resolved_at",
+			"resolved_by",
+			"updated_at",
+		]
+	)
+	return alert
+
+
+def _resolve_stale_admin_alerts(key_prefix: str, active_keys: set[str]) -> None:
+	now_ts = timezone.now()
+	(
+		AdminAlert.objects.filter(key__startswith=key_prefix, status__in=["open", "acknowledged", "dismissed"])
+		.exclude(key__in=active_keys)
+		.update(status="resolved", resolved_at=now_ts, last_seen_at=now_ts)
+	)
+
+
+def _refresh_system_admin_alerts() -> None:
+	now_ts = timezone.now()
+	today = timezone.localdate()
+
+	active_sla_keys: set[str] = set()
+	stage_alert_definitions = [
+		("registered", "Lead queue aging"),
+		("docs_received", "Document review SLA breach"),
+		("correction_requested", "Correction pending too long"),
+		("in_preparation", "Application prep delayed"),
+		("submitted", "Submission closure delayed"),
+	]
+	for stage_key, title in stage_alert_definitions:
+		stage_apps = Application.objects.filter(current_stage=stage_key).only("id", "reference_number", "created_at")
+		breached = []
+		for app in stage_apps:
+			age_hours = max((now_ts - app.created_at).total_seconds() / 3600, 0)
+			if age_hours >= ALERT_BREACH_HOURS_THRESHOLD:
+				breached.append({"reference_number": app.reference_number, "age_hours": round(age_hours, 1)})
+		if not breached:
+			continue
+
+		alert_key = f"sla:{stage_key}"
+		active_sla_keys.add(alert_key)
+		_upsert_admin_alert(
+			key=alert_key,
+			alert_type="sla_breach",
+			severity="critical" if len(breached) >= 5 else "high",
+			title=title,
+			message=f"{len(breached)} case(s) breached the {ALERT_BREACH_HOURS_THRESHOLD}h SLA in {stage_key} stage.",
+			source_reference=f"stage:{stage_key}",
+			metadata={"stage": stage_key, "breached_count": len(breached), "examples": breached[:5]},
+		)
+
+	_resolve_stale_admin_alerts("sla:", active_sla_keys)
+
+	pending_amount = Order.objects.filter(order_status="pending").aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
+	if pending_amount > Decimal("0"):
+		_upsert_admin_alert(
+			key="payment:pending-total",
+			alert_type="payment_pending",
+			severity="high",
+			title="Pending payments require follow-up",
+			message="There are unpaid orders that need payment follow-up.",
+			source_reference="orders:pending",
+			metadata={"pending_amount": float(pending_amount)},
+		)
+	else:
+		_resolve_stale_admin_alerts("payment:", set())
+
+	failed_logins_today = StaffLoginAttempt.objects.filter(success=False, timestamp__date=today).count()
+	if failed_logins_today > 0:
+		_upsert_admin_alert(
+			key=f"security:failed-logins:{today.isoformat()}",
+			alert_type="security",
+			severity="high" if failed_logins_today < 10 else "critical",
+			title="Failed staff login attempts detected",
+			message="Review suspicious login attempts in security logs.",
+			source_reference=f"date:{today.isoformat()}",
+			metadata={"failed_logins_today": failed_logins_today},
+		)
+	_resolve_stale_admin_alerts("security:failed-logins:", {f"security:failed-logins:{today.isoformat()}"} if failed_logins_today > 0 else set())
+
+	stale_corrections = Application.objects.filter(
+		current_stage="correction_requested",
+		correction_requested_at__isnull=False,
+		last_reuploaded_at__isnull=True,
+		correction_requested_at__lte=now_ts - timedelta(hours=24),
+	).only("reference_number", "correction_requested_at")
+	stale_count = stale_corrections.count()
+	if stale_count > 0:
+		sample_refs = [app.reference_number for app in stale_corrections[:5]]
+		_upsert_admin_alert(
+			key="correction:stale-reupload",
+			alert_type="correction",
+			severity="medium" if stale_count < 10 else "high",
+			title="Pending customer re-uploads",
+			message=f"{stale_count} case(s) are waiting more than 24h after correction request.",
+			source_reference="stage:correction_requested",
+			metadata={"stale_count": stale_count, "sample_references": sample_refs},
+		)
+	else:
+		_resolve_stale_admin_alerts("correction:", set())
+
+
 def _issue_staff_tokens(staff_user: StaffUser) -> dict:
 	refresh = StaffRefreshToken()
 	refresh["staff_user_id"] = staff_user.id
@@ -1177,25 +1670,68 @@ class AdminLoginAPIView(APIView):
 		if not staff_user:
 			_log_staff_login_attempt(username, ip_address, False)
 			return api_error("Invalid credentials.", error_code="INVALID_CREDENTIALS", http_status=status.HTTP_401_UNAUTHORIZED)
+		if staff_user.is_locked:
+			_log_staff_login_attempt(username, ip_address, False)
+			return api_error("Account locked.", error_code="ACCOUNT_LOCKED", http_status=status.HTTP_403_FORBIDDEN)
 
 		if not staff_user.check_password(password):
 			_log_staff_login_attempt(username, ip_address, False)
+			locked = register_failed_staff_login(staff_user, ip_address)
+			if locked:
+				return api_error("Account locked.", error_code="ACCOUNT_LOCKED", http_status=status.HTTP_403_FORBIDDEN)
 			return api_error("Invalid credentials.", error_code="INVALID_CREDENTIALS", http_status=status.HTTP_401_UNAUTHORIZED)
 
 		if not staff_user.is_active:
 			# Temporary behavior: allow login to reactivate deactivated account.
 			staff_user.is_active = True
+		staff_user.save(update_fields=["is_active"])
+		reset_failed_staff_logins(staff_user)
+		otp = create_staff_otp(staff_user=staff_user, action_type="LOGIN")
+		return api_success(
+			"OTP sent to your email.",
+			{
+				"otp_required": True,
+				"staff_user": {
+					"id": staff_user.id,
+					"full_name": staff_user.full_name,
+					"username": staff_user.username,
+					"email": staff_user.email,
+					"role": staff_user.role,
+				},
+				"otp_expires_in_minutes": 10,
+				"dev_otp": otp.otp_code if settings.DEBUG else None,
+			},
+		)
+
+
+class AdminLoginVerifyOTPAPIView(APIView):
+	permission_classes = [permissions.AllowAny]
+
+	def post(self, request):
+		username = str(request.data.get("username", "")).strip().lower()
+		otp_code = str(request.data.get("otp", "")).strip()
+		if not username:
+			return api_error("Username is required.", error_code="VALIDATION_ERROR")
+		if not otp_code:
+			return api_error("OTP is required.", error_code="VALIDATION_ERROR")
+
+		staff_user = StaffUser.objects.filter(username=username).first()
+		if not staff_user:
+			return api_error("Invalid credentials.", error_code="INVALID_CREDENTIALS", http_status=status.HTTP_401_UNAUTHORIZED)
+
+		otp = verify_staff_otp(staff_user=staff_user, otp_code=otp_code, action_type="LOGIN")
+		if not otp:
+			return api_error("Invalid OTP.", error_code="INVALID_OTP", http_status=status.HTTP_400_BAD_REQUEST)
+		if otp.is_expired:
+			return api_error("OTP expired.", error_code="OTP_EXPIRED", http_status=status.HTTP_400_BAD_REQUEST)
 
 		staff_user.last_login = timezone.now()
-		staff_user.last_login_ip = ip_address
-		update_fields = ["last_login", "last_login_ip"]
-		if staff_user.is_active:
-			update_fields.append("is_active")
-		staff_user.save(update_fields=update_fields)
-
+		staff_user.last_login_ip = _get_client_ip(request)
+		staff_user.save(update_fields=["last_login", "last_login_ip", "updated_at"])
+		clear_staff_auto_logout(staff_user)
+		record_staff_activity(staff_user)
 		tokens = _issue_staff_tokens(staff_user)
-
-		_log_staff_login_attempt(username, ip_address, True)
+		_log_staff_login_attempt(username, _get_client_ip(request), True)
 		return api_success(
 			"Admin login successful.",
 			{
@@ -1213,6 +1749,56 @@ class AdminLoginAPIView(APIView):
 				},
 			},
 		)
+
+
+class RequestSensitiveActionOTPAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager"]
+
+	def post(self, request):
+		staff_user = request.user if isinstance(request.user, StaffUser) else None
+		if not staff_user:
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+		otp = create_staff_otp(staff_user=staff_user, action_type="SENSITIVE_ACTION")
+		return api_success(
+			"OTP sent to your email.",
+			{"otp_required": True, "otp_expires_in_minutes": 5, "dev_otp": otp.otp_code if settings.DEBUG else None},
+		)
+
+
+class VerifySensitiveActionOTPAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager"]
+
+	def post(self, request):
+		staff_user = request.user if isinstance(request.user, StaffUser) else None
+		if not staff_user:
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+		otp_code = str(request.data.get("otp", "")).strip()
+		if not otp_code:
+			return api_error("OTP is required.", error_code="VALIDATION_ERROR")
+		otp = verify_staff_otp(staff_user=staff_user, otp_code=otp_code, action_type="SENSITIVE_ACTION")
+		if not otp:
+			return api_error("Invalid OTP.", error_code="INVALID_OTP", http_status=status.HTTP_400_BAD_REQUEST)
+		if otp.is_expired:
+			return api_error("OTP expired.", error_code="OTP_EXPIRED", http_status=status.HTTP_400_BAD_REQUEST)
+		mark_sensitive_action_confirmed(staff_user=staff_user, action_type="SENSITIVE_ACTION")
+		return api_success("OTP verified successfully.")
+
+
+class AdminStaffUnlockAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin"]
+
+	def post(self, request, staff_id: int):
+		target_staff = StaffUser.objects.filter(id=staff_id).first()
+		if not target_staff:
+			return api_error("Staff user not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		unlock_staff_account(staff_user=target_staff, unlocked_by=request.user if isinstance(request.user, StaffUser) else target_staff, ip_address=_get_client_ip(request))
+		return api_success("Staff account unlocked successfully.")
 
 
 def _creator_can_assign_role(creator_role: str, target_role: str) -> bool:
@@ -1518,33 +2104,100 @@ class AdminDashboardOverviewAPIView(APIView):
 	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
 
 	def get(self, request):
+		_refresh_system_admin_alerts()
+
 		viewer_role = getattr(request.user, "role", "")
 		is_admin_viewer = viewer_role == "admin"
 		today = timezone.localdate()
 		seven_days_ago = today - timedelta(days=6)
 
-		total_leads = Lead.objects.count()
-		todays_leads = Lead.objects.filter(created_at__date=today).count()
-		converted_leads = Lead.objects.filter(status="converted").count()
+		lead_model_total = Lead.objects.count()
+		lead_model_today = Lead.objects.filter(created_at__date=today).count()
+		lead_model_converted = Lead.objects.filter(status="converted").count()
+
+		application_total = Application.objects.count()
+		application_today = Application.objects.filter(created_at__date=today).count()
+		application_converted = Application.objects.filter(
+			Q(payment_confirmed=True) | Q(full_payment_status="paid")
+		).count()
+
+		total_leads = max(lead_model_total, application_total)
+		todays_leads = max(lead_model_today, application_today)
+		converted_leads = max(lead_model_converted, application_converted)
 		conversion_pct = round((converted_leads / total_leads) * 100, 1) if total_leads else 0.0
 
 		paid_orders = Order.objects.filter(order_status="paid")
-		revenue_today = paid_orders.filter(created_at__date=today).aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
-		pending_payments = Order.objects.filter(order_status="pending").aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
+		order_revenue_today = paid_orders.filter(updated_at__date=today).aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
+		pending_order_payments = Order.objects.filter(order_status="pending").aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
 		avg_ticket_size = paid_orders.aggregate(avg=Avg("final_amount"))["avg"] or Decimal("0")
 
+		non_evisa_filter = ~Q(case_type="evisa") & ~Q(service__service_type__startswith="evisa")
+		audit_paid_non_evisa_apps = Application.objects.filter(
+			non_evisa_filter,
+			audit_fee_paid=True,
+			audit_fee_paid_at__isnull=False,
+		)
+		full_paid_non_evisa_apps = Application.objects.select_related("service").filter(
+			non_evisa_filter,
+			Q(payment_confirmed=True) | Q(full_payment_status="paid"),
+			payment_confirmed_at__isnull=False,
+		)
+
+		def _full_payment_amount_major(app: Application) -> Decimal:
+			if app.service_total_pence:
+				service_total = Decimal(app.service_total_pence) / Decimal("100")
+			elif getattr(app, "service", None) and getattr(app.service, "total_fee", None) is not None:
+				service_total = Decimal(str(app.service.total_fee))
+			else:
+				service_total = Decimal("0")
+			audit_credit = Decimal(app.audit_credit_pence or 0) / Decimal("100")
+			return max(service_total - audit_credit, Decimal("0"))
+
+		audit_revenue_today = sum(
+			(Decimal(app.audit_fee_pence or 0) / Decimal("100"))
+			for app in audit_paid_non_evisa_apps.filter(audit_fee_paid_at__date=today).only("audit_fee_pence")
+		)
+		full_revenue_today = sum(
+			_full_payment_amount_major(app)
+			for app in full_paid_non_evisa_apps.filter(payment_confirmed_at__date=today)
+		)
+		revenue_today = order_revenue_today + audit_revenue_today + full_revenue_today
+
+		pending_non_evisa_due = sum(
+			(Decimal(app.amount_due_pence or 0) / Decimal("100"))
+			for app in Application.objects.filter(
+				non_evisa_filter,
+				payment_confirmed=False,
+				amount_due_pence__gt=0,
+			)
+		)
+		pending_payments = pending_order_payments + pending_non_evisa_due
+
 		daily_rows = (
-			paid_orders.filter(created_at__date__gte=seven_days_ago)
-			.annotate(day=TruncDate("created_at"))
+			paid_orders.filter(updated_at__date__gte=seven_days_ago)
+			.annotate(day=TruncDate("updated_at"))
 			.values("day")
 			.annotate(total=Sum("final_amount"))
 		)
 		daily_map = {row["day"]: float(row["total"] or 0) for row in daily_rows}
+		for app in audit_paid_non_evisa_apps.filter(audit_fee_paid_at__date__gte=seven_days_ago).only("audit_fee_paid_at", "audit_fee_pence"):
+			if not app.audit_fee_paid_at:
+				continue
+			paid_day = timezone.localdate(app.audit_fee_paid_at)
+			daily_map[paid_day] = daily_map.get(paid_day, 0.0) + float(Decimal(app.audit_fee_pence or 0) / Decimal("100"))
+		for app in full_paid_non_evisa_apps.filter(payment_confirmed_at__date__gte=seven_days_ago).only("payment_confirmed_at", "service_total_pence", "audit_credit_pence", "service__total_fee"):
+			if not app.payment_confirmed_at:
+				continue
+			paid_day = timezone.localdate(app.payment_confirmed_at)
+			daily_map[paid_day] = daily_map.get(paid_day, 0.0) + float(_full_payment_amount_major(app))
 		daily_revenue = []
+		running_actuals = []
 		for offset in range(7):
 			date_value = seven_days_ago + timedelta(days=offset)
 			actual = round(daily_map.get(date_value, 0.0), 2)
-			expected = round(actual * 1.05, 2) if actual else 0.0
+			running_actuals.append(actual)
+			window = running_actuals[-3:]
+			expected = round(sum(window) / len(window), 2) if window else 0.0
 			daily_revenue.append(
 				{
 					"day": date_value.strftime("%a"),
@@ -1564,12 +2217,22 @@ class AdminDashboardOverviewAPIView(APIView):
 		month_starts = list(reversed(month_starts))
 
 		monthly_rows = (
-			paid_orders.filter(created_at__date__gte=month_starts[0])
-			.annotate(month=TruncMonth("created_at"))
+			paid_orders.filter(updated_at__date__gte=month_starts[0])
+			.annotate(month=TruncMonth("updated_at"))
 			.values("month")
 			.annotate(total=Sum("final_amount"))
 		)
 		monthly_map = {row["month"].date().replace(day=1): float(row["total"] or 0) for row in monthly_rows if row["month"]}
+		for app in audit_paid_non_evisa_apps.filter(audit_fee_paid_at__date__gte=month_starts[0]).only("audit_fee_paid_at", "audit_fee_pence"):
+			if not app.audit_fee_paid_at:
+				continue
+			paid_month = timezone.localdate(app.audit_fee_paid_at).replace(day=1)
+			monthly_map[paid_month] = monthly_map.get(paid_month, 0.0) + float(Decimal(app.audit_fee_pence or 0) / Decimal("100"))
+		for app in full_paid_non_evisa_apps.filter(payment_confirmed_at__date__gte=month_starts[0]).only("payment_confirmed_at", "service_total_pence", "audit_credit_pence", "service__total_fee"):
+			if not app.payment_confirmed_at:
+				continue
+			paid_month = timezone.localdate(app.payment_confirmed_at).replace(day=1)
+			monthly_map[paid_month] = monthly_map.get(paid_month, 0.0) + float(_full_payment_amount_major(app))
 		monthly_revenue = [
 			{
 				"month": calendar.month_abbr[m.month],
@@ -1578,26 +2241,37 @@ class AdminDashboardOverviewAPIView(APIView):
 			for m in month_starts
 		]
 
-		service_rows = (
-			paid_orders.values("application__service__service_name")
-			.annotate(total=Sum("final_amount"))
-			.order_by("-total")
-		)
-		service_total = sum(float(row["total"] or 0) for row in service_rows)
-		service_revenue_breakdown = []
-		for row in service_rows[:4]:
+		service_rows = paid_orders.values("application__service__service_name").annotate(total=Sum("final_amount"))
+		service_amounts: dict[str, Decimal] = {}
+		for row in service_rows:
 			service_name = row.get("application__service__service_name") or "Other"
-			service_value = float(row.get("total") or 0)
-			share = round((service_value / service_total) * 100, 1) if service_total else 0
-			service_revenue_breakdown.append({"name": service_name, "value": share})
+			service_amounts[service_name] = service_amounts.get(service_name, Decimal("0")) + Decimal(str(row.get("total") or 0))
+
+		for app in full_paid_non_evisa_apps.only("service_total_pence", "audit_credit_pence", "service__service_name"):
+			service_name = getattr(getattr(app, "service", None), "service_name", "") or "Other"
+			service_amounts[service_name] = service_amounts.get(service_name, Decimal("0")) + _full_payment_amount_major(app)
+
+		audit_revenue_total = sum(
+			(Decimal(app.audit_fee_pence or 0) / Decimal("100"))
+			for app in audit_paid_non_evisa_apps.only("audit_fee_pence")
+		)
+		if audit_revenue_total > Decimal("0"):
+			service_amounts["Audit Fee"] = service_amounts.get("Audit Fee", Decimal("0")) + audit_revenue_total
+
+		service_total = sum(service_amounts.values())
+		sorted_services = sorted(service_amounts.items(), key=lambda item: item[1], reverse=True)
+		service_revenue_breakdown = []
+		for service_name, service_amount in sorted_services[:4]:
+			share = round((float(service_amount) / float(service_total)) * 100, 1) if service_total else 0
+			service_revenue_breakdown.append({"name": service_name, "value": share, "amount": float(service_amount)})
 
 		pipeline_rows = Application.objects.values("current_stage").annotate(total=Count("id"))
 		pipeline_map = {row["current_stage"]: row["total"] for row in pipeline_rows}
 		pipeline_stage_labels = [
 			("Lead", "registered"),
-			("Audit", "docs_received"),
-			("Payment", "payment_pending"),
+			("Audit", "audit_pending"),
 			("Document Upload", "docs_received"),
+			("Payment", "payment_pending"),
 			("Application Preparation", "in_preparation"),
 			("Final Submission", "submitted"),
 			("Delivery", "closed"),
@@ -1622,7 +2296,7 @@ class AdminDashboardOverviewAPIView(APIView):
 			pipeline_overview.append(
 				{
 					"stage": label,
-					"openCases": open_cases if open_cases else pipeline_map.get(stage_key, 0),
+					"openCases": open_cases,
 					"avgAge": f"{avg_hours_int}h {avg_minutes_int:02d}m",
 					"breached": breached_count,
 				}
@@ -1665,30 +2339,82 @@ class AdminDashboardOverviewAPIView(APIView):
 		if not is_admin_viewer:
 			staff_rows = staff_rows.exclude(role="admin")
 		staff_rows = staff_rows.order_by("full_name")
-		staff_members = [
-			{
-				"id": row.id,
-				"name": row.full_name,
-				"initials": "".join([part[:1].upper() for part in row.full_name.split()[:2]]) or row.username[:2].upper(),
-				"role": row.get_role_display(),
-				"assigned": 0,
-				"completed": 0,
-				"pending": 0,
-				"avgTime": "0h 00m",
-				"slaBreach": 0,
-				"accuracy": 0,
-				"auditsPassed": 0,
-				"auditsFailed": 0,
-				"loadStatus": "Active" if row.is_active else "Inactive",
-			}
-			for row in staff_rows
-		]
+		staff_members = []
+		activity_window_start = timezone.now() - timedelta(days=30)
+		for row in staff_rows:
+			staff_logs = StaffAuditLog.objects.filter(staff_user=row, timestamp__gte=activity_window_start).order_by("-timestamp")
+
+			assigned = staff_logs.filter(
+				action__in=[
+					"reopen_application",
+					"admin_stage_update",
+					"sent_customer_reminder",
+					"sent_customer_message",
+				]
+			).count()
+			completed_qs = staff_logs.filter(
+				action__in=[
+					"updated_document_status",
+					"admin_alert_status_updated",
+					"admin_stage_update",
+				]
+			)
+			completed = completed_qs.count()
+			pending = max(assigned - completed, 0)
+
+			review_updates = staff_logs.filter(action="updated_document_status")
+			audits_passed = review_updates.filter(target__icontains="status:approved").count()
+			audits_failed = review_updates.exclude(target__icontains="status:approved").count()
+			total_reviews = audits_passed + audits_failed
+			accuracy = round((audits_passed / total_reviews) * 100, 1) if total_reviews else 0
+
+			timestamps = list(completed_qs.values_list("timestamp", flat=True)[:10])
+			avg_minutes = 0.0
+			if len(timestamps) >= 2:
+				sorted_times = sorted(timestamps)
+				deltas = [
+					max((sorted_times[index] - sorted_times[index - 1]).total_seconds() / 60, 0)
+					for index in range(1, len(sorted_times))
+				]
+				if deltas:
+					avg_minutes = sum(deltas) / len(deltas)
+
+			avg_hours_int = int(avg_minutes // 60)
+			avg_minutes_int = int(avg_minutes % 60)
+			sla_breach = staff_logs.filter(action__icontains="sla").count()
+
+			if pending >= 8:
+				load_status = "Overloaded"
+			elif pending >= 3:
+				load_status = "Busy"
+			else:
+				load_status = "Active" if row.is_active else "Inactive"
+
+			staff_members.append(
+				{
+					"id": row.id,
+					"name": row.full_name,
+					"initials": "".join([part[:1].upper() for part in row.full_name.split()[:2]]) or row.username[:2].upper(),
+					"role": row.get_role_display(),
+					"assigned": assigned,
+					"completed": completed,
+					"pending": pending,
+					"avgTime": f"{avg_hours_int}h {avg_minutes_int:02d}m",
+					"slaBreach": sla_breach,
+					"accuracy": accuracy,
+					"auditsPassed": audits_passed,
+					"auditsFailed": audits_failed,
+					"loadStatus": load_status,
+				}
+			)
 
 		top_service = service_revenue_breakdown[0]["name"] if service_revenue_breakdown else "N/A"
-		revenue_total = paid_orders.aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
+		order_revenue_total = paid_orders.aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
+		full_revenue_total = sum(_full_payment_amount_major(app) for app in full_paid_non_evisa_apps)
+		total_realized_revenue = order_revenue_total + full_revenue_total + audit_revenue_total
 		service_fee_total = paid_orders.aggregate(total=Sum("service_fee"))["total"] or Decimal("0")
-		profitability_pct = round((float(service_fee_total) / float(revenue_total)) * 100, 1) if revenue_total else 0
-		cost_per_acquisition = round((float(revenue_total) / converted_leads), 2) if converted_leads else 0
+		profitability_pct = round((float(service_fee_total) / float(total_realized_revenue)) * 100, 1) if total_realized_revenue else 0
+		cost_per_acquisition = round((float(total_realized_revenue) / converted_leads), 2) if converted_leads else 0
 
 		payload = {
 			"kpi_snapshot": {
@@ -1697,6 +2423,9 @@ class AdminDashboardOverviewAPIView(APIView):
 				"converted": converted_leads,
 				"conversion": f"{conversion_pct}%",
 				"revenue_today": float(revenue_today),
+				"order_revenue_today": float(order_revenue_today),
+				"audit_revenue_today": float(audit_revenue_today),
+				"full_payment_revenue_today": float(full_revenue_today),
 				"pending_payments": float(pending_payments),
 				"avg_ticket_size": float(avg_ticket_size),
 			},
@@ -1708,7 +2437,7 @@ class AdminDashboardOverviewAPIView(APIView):
 				"total_leads": total_leads,
 				"leads_converted": converted_leads,
 				"conversion": f"{conversion_pct}%",
-				"revenue_per_service": " | ".join([f"{item['name']} {item['value']}%" for item in service_revenue_breakdown]) or "N/A",
+				"revenue_per_service": " | ".join([f"{item['name']} ₹{item.get('amount', 0):,.0f}" for item in service_revenue_breakdown]) or "N/A",
 				"pending_payments": float(pending_payments),
 				"refunds_disputes": float(refunded_total),
 				"audits_requested": audits_requested,
@@ -1724,9 +2453,205 @@ class AdminDashboardOverviewAPIView(APIView):
 			"staff_members": staff_members,
 			"failed_logins": failed_logins,
 			"access_logs": access_logs,
+			"alerts_summary": {
+				"open": get_open_alerts_count(),
+				"acknowledged": AdminAlert.objects.filter(status="acknowledged").count(),
+				"critical": get_critical_alerts_count(),
+			},
 		}
 
 		return api_success("Admin dashboard overview fetched successfully.", payload)
+
+
+class AdminAlertListAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+
+	def get(self, request):
+		_refresh_system_admin_alerts()
+
+		alerts_qs = AdminAlert.objects.filter(status__in=["open", "acknowledged"]).order_by("-last_seen_at")
+		alerts_data = AdminAlertSerializer(alerts_qs, many=True).data
+		notifications = []
+		for alert in alerts_qs[:12]:
+			if (
+				alert.alert_type == "lead_converted"
+				and isinstance(getattr(alert, "metadata", {}), dict)
+				and getattr(request.user, "username", "")
+				and alert.metadata.get("processed_by") == getattr(request.user, "username", "")
+			):
+				continue
+			notifications.append(
+				{
+					"id": f"alert-{alert.id}",
+					"type": alert.alert_type,
+					"type_label": get_alert_type_label(alert.alert_type),
+					"message": format_notification_message(
+						{
+							"action_type": alert.alert_type,
+							"metadata": alert.message or alert.metadata,
+							"actor": "System Admin",
+							"reference": alert.source_reference,
+						}
+					),
+					"timestamp": alert.last_seen_at,
+				}
+			)
+
+		# Login/activity notifications should not appear for the same actor.
+		# Only admin users receive login notifications for other staff.
+		if isinstance(request.user, StaffUser) and request.user.role == "admin":
+			recent_logs = (
+				StaffAuditLog.objects.select_related("staff_user")
+				.filter(action="login")
+				.exclude(staff_user_id=request.user.id)
+				.order_by("-timestamp")[:12]
+			)
+			for log in recent_logs:
+				actor_name = log.staff_user.full_name if log.staff_user else "System Admin"
+				notifications.append(
+					{
+						"id": f"log-{log.id}",
+						"type": log.action,
+						"type_label": get_alert_type_label(log.action),
+						"message": format_notification_message(
+							{
+								"action_type": log.action,
+								"metadata": log.target,
+								"actor": actor_name,
+								"reference": "",
+							}
+						),
+						"timestamp": log.timestamp,
+					}
+				)
+
+		notifications.sort(key=lambda item: item["timestamp"], reverse=True)
+		notifications = notifications[:20]
+
+		payload = {
+			"alerts": alerts_data,
+			"notifications": notifications,
+			"summary": {
+				"open": get_open_alerts_count(),
+				"acknowledged": sum(1 for item in alerts_data if item.get("status") == "acknowledged"),
+				"critical": get_critical_alerts_count(),
+			},
+		}
+		return api_success("Admin alerts fetched successfully.", payload)
+
+
+class AdminAlertStatusAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+
+	def patch(self, request, alert_id: int):
+		alert = AdminAlert.objects.filter(id=alert_id).first()
+		if not alert:
+			return api_error("Alert not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		serializer = AdminAlertStatusUpdateSerializer(data=request.data)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		now_ts = timezone.now()
+		next_status = serializer.validated_data["status"]
+		alert.status = next_status
+		update_fields = ["status", "updated_at"]
+
+		if next_status == "acknowledged":
+			alert.acknowledged_at = now_ts
+			update_fields.append("acknowledged_at")
+		if next_status in {"resolved", "dismissed"}:
+			alert.resolved_at = now_ts
+			alert.resolved_by = request.user if isinstance(request.user, StaffUser) else None
+			update_fields.extend(["resolved_at", "resolved_by"])
+
+		alert.save(update_fields=update_fields)
+		_log_staff_audit_action(
+			staff_user=request.user if isinstance(request.user, StaffUser) else None,
+			action="admin_alert_status_updated",
+			target=f"alert_id:{alert.id}|status:{next_status}",
+			ip_address=_get_client_ip(request),
+		)
+
+		return api_success("Alert status updated.", AdminAlertSerializer(alert).data)
+
+
+class StaffAccuracyDetailAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager"]
+
+	def get(self, request, staff_id: int):
+		staff = StaffUser.objects.filter(id=staff_id, is_active=True).first()
+		if not staff:
+			return api_error("Staff user not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		from_date, to_date, error_response = _parse_accuracy_window(request)
+		if error_response:
+			return error_response
+
+		metrics = calculate_accuracy_score(staff_id=staff.id, from_date=from_date, to_date=to_date)
+		rank = calculate_rank_for_period(staff_id=staff.id, from_date=from_date, to_date=to_date)
+		payload = {
+			"staff_id": staff.id,
+			"staff_name": staff.full_name,
+			"staff_role": staff.role,
+			"rank": rank,
+			**metrics,
+		}
+		return api_success("Staff accuracy fetched successfully.", payload)
+
+
+class StaffAccuracyAllAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager"]
+
+	def get(self, request):
+		from_date, to_date, error_response = _parse_accuracy_window(request)
+		if error_response:
+			return error_response
+
+		rows = list_all_staff_accuracy(from_date=from_date, to_date=to_date)
+		return api_success(
+			"All staff accuracy fetched successfully.",
+			{
+				"period": {"from": from_date.isoformat(), "to": to_date.isoformat()},
+				"total_staff": len(rows),
+				"results": rows,
+			},
+		)
+
+
+class StaffPerformanceBadgeAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+
+	def get(self, request):
+		if not isinstance(request.user, StaffUser):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		today = timezone.localdate()
+		snapshot = StaffAccuracySnapshot.objects.filter(staff=request.user, snapshot_date=today).first()
+		if snapshot:
+			badge = snapshot.badge
+		else:
+			rolling_from = today - timedelta(days=29)
+			metrics = calculate_accuracy_score(staff_id=request.user.id, from_date=rolling_from, to_date=today)
+			badge = metrics.get("badge", "Needs Improvement")
+
+		return api_success(
+			"Performance badge fetched successfully.",
+			{
+				"staff_id": request.user.id,
+				"badge": badge,
+			},
+		)
 
 
 class CheckUserExistsAPIView(APIView):
@@ -1944,6 +2869,7 @@ class ChangePasswordAPIView(APIView):
 		return api_success("Password changed successfully.")
 
 
+
 class ServiceListAPIView(APIView):
 	permission_classes = [permissions.AllowAny]
 
@@ -1968,6 +2894,7 @@ class ApplicationListCreateAPIView(APIView):
 
 	KANBAN_STAGE_VALUES = {
 		"NEW_LEAD",
+		"PASSPORT_QUOTE_PENDING",
 		"AUDIT_PENDING",
 		"AUDIT_COMPLETED",
 		"DOCUMENTS_REQUIRED",
@@ -1982,6 +2909,7 @@ class ApplicationListCreateAPIView(APIView):
 
 	KANBAN_TO_BACKEND_STAGE = {
 		"NEW_LEAD": "registered",
+		"PASSPORT_QUOTE_PENDING": "initial_review",
 		"AUDIT_PENDING": "audit_pending",
 		"AUDIT_COMPLETED": "in_preparation",
 		"DOCUMENTS_REQUIRED": "correction_requested",
@@ -1997,6 +2925,8 @@ class ApplicationListCreateAPIView(APIView):
 
 	BACKEND_TO_KANBAN_STAGE = {
 		"registered": "NEW_LEAD",
+		"initial_review": "PASSPORT_QUOTE_PENDING",
+		"pending_quote": "PASSPORT_QUOTE_PENDING",
 		"email_confirmed": "PAYMENT_PENDING",
 		"payment_pending": "PAYMENT_PENDING",
 		"paid": "DOCUMENT_UPLOAD_PENDING",
@@ -2035,15 +2965,69 @@ class ApplicationListCreateAPIView(APIView):
 
 		# Explicitly dragged stages always win when present.
 		if app:
-			persisted = cls.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
-			if persisted:
-				return persisted
-
 			audit_result = (getattr(app, "audit_result", "") or "").strip().lower()
+			application_status = (getattr(app, "application_status", "") or "").strip().lower()
+			quote_status = (getattr(app, "quote_status", "") or "").strip().lower()
 			full_payment_status = (getattr(app, "full_payment_status", "") or "").strip().lower()
+			service_type = (
+				getattr(getattr(app, "service", None), "service_type", "")
+				or getattr(app, "service_type", "")
+				or ""
+			).strip().lower()
 			audit_fee_paid = bool(getattr(app, "audit_fee_paid", False))
 			payment_confirmed = bool(getattr(app, "payment_confirmed", False))
 			has_documents = Document.objects.filter(application=app).exists()
+			is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
+			is_passport_case = "passport" in service_type
+
+			if normalized == "correction_requested" or application_status in {"correction_requested", "reuploaded_pending_review"}:
+				return "DOCUMENTS_REQUIRED"
+
+			if audit_result == "red" or application_status == "rejected":
+				return "DOCUMENTS_REQUIRED"
+
+			if is_passport_case and (
+				normalized == "initial_review"
+				or application_status == "pending_quote"
+				or quote_status == "pending_quote"
+			):
+				return "PASSPORT_QUOTE_PENDING"
+
+			if is_passport_case and (
+				application_status == "quoted"
+				or quote_status in {"quoted", "expired", "quote_accepted"}
+			):
+				return "PAYMENT_PENDING"
+
+			if is_evisa_case:
+				if normalized in {"closed", "decision_received"}:
+					return "DELIVERED"
+
+				if normalized == "submitted":
+					return "SUBMITTED"
+
+				if normalized == "audit_pending" or application_status == "reuploaded_pending_review":
+					return "REVIEW_PENDING"
+
+				if normalized == "docs_received":
+					return "REVIEW_PENDING"
+
+				if normalized == "in_preparation":
+					return "FORM_FILLING"
+
+				if normalized == "paid":
+					return "REVIEW_PENDING" if has_documents else "DOCUMENT_UPLOAD_PENDING"
+
+				if normalized == "correction_requested":
+					return "DOCUMENT_UPLOAD_PENDING"
+
+				if normalized == "email_confirmed" or normalized == "payment_pending" or application_status == "payment_pending":
+					return "PAYMENT_PENDING"
+
+				if normalized == "registered" or application_status == "draft":
+					return "NEW_LEAD"
+
+				return "FORM_FILLING"
 
 			# PRIORITY 1 - DELIVERED
 			if normalized in {"closed", "decision_received"}:
@@ -2053,29 +3037,45 @@ class ApplicationListCreateAPIView(APIView):
 			if normalized == "submitted":
 				return "SUBMITTED"
 
-			# PRIORITY 3 - DOCUMENTS REQUIRED
-			if normalized == "correction_requested" or audit_result in {"amber", "red"}:
+			# PRIORITY 3 - PAYMENT PENDING
+			if normalized == "payment_pending" or application_status == "payment_pending" or (audit_result == "green" and not payment_confirmed and full_payment_status in {"pending", "created"}):
+				return "PAYMENT_PENDING"
+
+			# PRIORITY 4 - FORM FILLING
+			if normalized == "in_preparation":
+				return "FORM_FILLING"
+
+			persisted = cls.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
+			if persisted:
+				return persisted
+
+			# PRIORITY 5 - DOCUMENTS REQUIRED
+			if audit_result in {"amber", "red"}:
 				return "DOCUMENTS_REQUIRED"
 
-			# PRIORITY 4 - AUDIT PENDING
+			# PRIORITY 6 - AUDIT PENDING
 			if audit_fee_paid and normalized in {"audit_pending", "docs_received"} and audit_result == "pending" and not payment_confirmed:
 				return "AUDIT_PENDING"
 
-			# PRIORITY 5 - AUDIT COMPLETED
-			if audit_fee_paid and audit_result == "green" and not payment_confirmed and full_payment_status != "paid":
-				return "AUDIT_COMPLETED"
-
-			# PRIORITY 6 - PAYMENT PENDING
+			# PRIORITY 7 - PAYMENT PENDING
 			if audit_result == "green" and full_payment_status in {"pending", "created"} and not payment_confirmed:
 				return "PAYMENT_PENDING"
 
-			# PRIORITY 7 - DOCUMENT UPLOAD PENDING
+			# PRIORITY 8 - DOCUMENT UPLOAD PENDING
 			if payment_confirmed and not has_documents:
 				return "DOCUMENT_UPLOAD_PENDING"
 
-			# PRIORITY 8 - FORM FILLING
+			# PRIORITY 9 - FORM FILLING
 			if payment_confirmed and has_documents and normalized == "in_preparation":
 				return "FORM_FILLING"
+
+			# // FLYOCI-FIX: BUG-3
+			if payment_confirmed:
+				logger.warning(
+					"Kanban resolver fallback prevented NEW_LEAD for paid application %s",
+					getattr(app, "reference_number", "unknown"),
+				)
+				return "PAYMENT_CONFIRMED"
 
 			# PRIORITY 11 - NEW LEAD fallback
 			return "NEW_LEAD"
@@ -2084,7 +3084,24 @@ class ApplicationListCreateAPIView(APIView):
 
 	@classmethod
 	def resolve_kanban_stage_for_app(cls, app: Application) -> str:
+		service_type = (
+			getattr(getattr(app, "service", None), "service_type", "")
+			or getattr(app, "service_type", "")
+			or ""
+		).strip().lower()
+		is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
 		persisted = cls.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
+		if is_evisa_case:
+			current_stage = (app.current_stage or "").strip().lower()
+			application_status = (app.application_status or "").strip().lower()
+
+			# Preserve explicit forward moves in EVisa flow even when status remains reuploaded_pending_review.
+			if persisted in {"READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED"}:
+				return persisted
+
+			if current_stage == "docs_received" or application_status == "reuploaded_pending_review":
+				return cls.to_kanban_stage(app.current_stage, app)
+
 		if persisted:
 			return persisted
 
@@ -2103,6 +3120,7 @@ class ApplicationListCreateAPIView(APIView):
 			"oci_renewal": "oci_renewal",
 			"oci_update": "oci_update",
 			"passport_renewal": "passport_renewal",
+			"passportrenewal": "passport_renewal",
 			"indian_evisa": "evisa_1year",
 			"evisa": "evisa_1year",
 			"e_visa": "evisa_1year",
@@ -2161,7 +3179,16 @@ class ApplicationListCreateAPIView(APIView):
 			user=core_user,
 			reference_number=generate_reference_number(),
 			magic_link_token=uuid4().hex,
+			current_stage="registered",
+			application_status="draft",
 		)
+		_append_audit_log(
+			app,
+			action="application_created",
+			actor=f"customer:{core_user.email or core_user.id}",
+			metadata={"current_stage": app.current_stage, "application_status": app.application_status},
+		)
+		app.save(update_fields=["audit_logs", "updated_at"])
 		return api_success(
 			"Application created successfully.",
 			ApplicationSerializer(app).data,
@@ -2186,7 +3213,16 @@ class ApplicationCreateAPIView(APIView):
 			service=service,
 			reference_number=generate_reference_number(),
 			magic_link_token=uuid4().hex,
+			current_stage="registered",
+			application_status="draft",
 		)
+		_append_audit_log(
+			app,
+			action="application_created",
+			actor=f"customer:{core_user.email or core_user.id}",
+			metadata={"current_stage": app.current_stage, "application_status": app.application_status},
+		)
+		app.save(update_fields=["audit_logs", "updated_at"])
 		return api_success(
 			"Application created successfully.",
 			{
@@ -2222,7 +3258,23 @@ class ApplicationDetailAPIView(APIView):
 			"findings": findings_payload,
 			"flagged_documents": flagged_documents,
 		}
+		response_data["document_overview"] = _build_uploaded_requested_overview(app)
+		admin_messages, reupload_requests = _build_admin_message_feed(app)
+		response_data["admin_messages"] = admin_messages
+		response_data["reupload_requests"] = reupload_requests
 		response_data["unified_status"] = _resolve_unified_status(app)
+		if _is_passport_renewal_application(app):
+			quote_amount_pence = app.quote_amount_pence
+			if quote_amount_pence is None and app.quoted_fee is not None:
+				quote_amount_pence = to_minor_units(app.quoted_fee, _audit_currency())
+			response_data["passport_quote"] = {
+				"quote_status": app.quote_status,
+				"quote_amount_pence": quote_amount_pence,
+				"quote_notes": app.quote_notes or None,
+				"quote_set_at": app.quote_set_at,
+				"quote_expires_at": app.quote_expires_at,
+				"can_set_quote": app.quote_status == "PENDING_QUOTE",
+			}
 		return api_success("Application fetched successfully.", response_data)
 
 	def put(self, request, reference_number):
@@ -2307,6 +3359,10 @@ class ApplicationDetailByIdAPIView(APIView):
 			"findings": findings_payload,
 			"flagged_documents": flagged_documents,
 		}
+		response_data["document_overview"] = _build_uploaded_requested_overview(app)
+		admin_messages, reupload_requests = _build_admin_message_feed(app)
+		response_data["admin_messages"] = admin_messages
+		response_data["reupload_requests"] = reupload_requests
 		response_data["unified_status"] = _resolve_unified_status(app)
 		return api_success("Application fetched successfully.", response_data)
 
@@ -2314,11 +3370,34 @@ class ApplicationDetailByIdAPIView(APIView):
 		if not isinstance(getattr(request, "user", None), StaffUser):
 			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
 
+		correction_cause = (request.data.get("correction_cause") or "").strip().lower()
+		if correction_cause and correction_cause not in {"staff_error", "customer_error"}:
+			return api_error(
+				"correction_cause must be staff_error or customer_error.",
+				error_code="VALIDATION_ERROR",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
 		app = Application.objects.filter(id=application_id).first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
 		updated_fields = ["updated_at"]
+		stage_before = (app.current_stage or "").strip().lower()
+		status_before = (app.application_status or "").strip().lower()
+		service_type = (
+			getattr(getattr(app, "service", None), "service_type", "")
+			or getattr(app, "service_type", "")
+			or ""
+		).strip().lower()
+		is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
+		is_terminal_rejected = (app.application_status or "").strip().lower() == "rejected" or (app.current_stage or "").strip().lower() == "closed"
+		if is_terminal_rejected:
+			return api_error(
+				"Rejected/closed applications are terminal and cannot be transitioned.",
+				error_code="INVALID_TRANSITION",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
 
 		if "stage" in request.data:
 			requested_stage = ApplicationListCreateAPIView.normalize_kanban_stage(request.data.get("stage", ""))
@@ -2335,10 +3414,29 @@ class ApplicationDetailByIdAPIView(APIView):
 					)
 			app.kanban_stage = requested_stage
 			updated_fields.append("kanban_stage")
-			if requested_stage == "AUDIT_PENDING":
-				app.current_stage = "audit_pending"
-				app.application_status = "audit_pending"
-				updated_fields.extend(["current_stage", "application_status"])
+
+			next_backend_stage = ApplicationListCreateAPIView.to_backend_stage(requested_stage)
+			next_application_status = _application_status_from_stage(next_backend_stage)
+
+			if is_evisa_case and requested_stage == "DOCUMENT_UPLOAD_PENDING":
+				next_backend_stage = "correction_requested"
+				next_application_status = "correction_requested"
+				app.correction_requested_at = timezone.now()
+				updated_fields.append("correction_requested_at")
+
+			if requested_stage == "READY_FOR_SUBMISSION":
+				next_backend_stage = "in_preparation"
+				next_application_status = "under_review"
+			elif requested_stage == "SUBMITTED":
+				next_backend_stage = "submitted"
+				next_application_status = "submitted"
+			elif requested_stage == "DELIVERED":
+				next_backend_stage = "closed"
+				next_application_status = "completed"
+
+			app.current_stage = next_backend_stage
+			app.application_status = next_application_status
+			updated_fields.extend(["current_stage", "application_status"])
 		else:
 			requested_stage = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 
@@ -2346,12 +3444,66 @@ class ApplicationDetailByIdAPIView(APIView):
 			app.notes = str(request.data.get("notes", "")).strip()
 			updated_fields.append("notes")
 
+		if "flagged_documents" in request.data:
+			raw_flagged_documents = request.data.get("flagged_documents") or []
+			normalized_flagged_documents: list[dict] = []
+			if isinstance(raw_flagged_documents, list):
+				for index, item in enumerate(raw_flagged_documents):
+					if isinstance(item, dict):
+						normalized_flagged_documents.append(
+							{
+								"doc_id": str(item.get("doc_id") or item.get("document_type") or "").strip(),
+								"doc_name": str(item.get("doc_name") or item.get("document_name") or "").strip(),
+								"issue": str(item.get("issue") or item.get("issue_reason") or "").strip(),
+								"required_action": str(item.get("required_action") or "").strip(),
+								"status": "needs_fix",
+							}
+						)
+					else:
+						name_value = str(item).strip()
+						if not name_value:
+							continue
+						normalized_flagged_documents.append(
+							{
+								"doc_id": f"flagged-{index + 1}",
+								"doc_name": name_value,
+								"issue": f"{name_value} requires correction.",
+								"required_action": f"Review and correct {name_value}.",
+								"status": "needs_fix",
+							}
+						)
+			app.flagged_documents = normalized_flagged_documents
+			updated_fields.append("flagged_documents")
+
 		if "current_stage" in request.data:
 			requested_current_stage = str(request.data.get("current_stage", "")).strip().lower()
 			valid_current_stages = {choice[0] for choice in Application.STAGE_CHOICES}
 			if requested_current_stage and requested_current_stage in valid_current_stages:
+				allowed_transitions = {
+					"registered": {"audit_pending"},
+					"email_confirmed": {"audit_pending"},
+					"audit_pending": {"docs_received", "correction_requested"},
+					"docs_received": {"payment_pending", "audit_pending", "in_preparation"},
+					"payment_pending": {"in_preparation"},
+					"in_preparation": {"submitted", "closed"},
+					"submitted": {"decision_received", "closed"},
+					"decision_received": {"closed"},
+					"correction_requested": {"audit_pending", "closed"},
+					"paid": {"docs_received", "in_preparation", "submitted", "decision_received", "closed"},
+					"closed": set(),
+				}
+				current_stage_normalized = (app.current_stage or "").strip().lower()
+				if requested_current_stage != current_stage_normalized:
+					allowed_next = allowed_transitions.get(current_stage_normalized, set())
+					if requested_current_stage not in allowed_next:
+						return api_error(
+							f"Invalid transition from {current_stage_normalized or 'unknown'} to {requested_current_stage}.",
+							error_code="INVALID_TRANSITION",
+							http_status=status.HTTP_400_BAD_REQUEST,
+						)
 				app.current_stage = requested_current_stage
-				updated_fields.append("current_stage")
+				app.application_status = _application_status_from_stage(requested_current_stage)
+				updated_fields.extend(["current_stage", "application_status"])
 
 		if "submission_date" in request.data:
 			submission_date_raw = str(request.data.get("submission_date", "")).strip()
@@ -2386,10 +3538,79 @@ class ApplicationDetailByIdAPIView(APIView):
 				app.completion_date = None
 			updated_fields.append("completion_date")
 
+		if is_evisa_case and (
+			"flagged_documents" in request.data
+			or (
+				"stage" in request.data
+				and ApplicationListCreateAPIView.normalize_kanban_stage(request.data.get("stage", "")) == "DOCUMENT_UPLOAD_PENDING"
+			)
+		):
+			_append_audit_log(
+				app,
+				action="correction_requested_by_admin",
+				actor=f"staff:{request.user.username}",
+				metadata={
+					"notes": str(request.data.get("notes", app.notes or "")).strip(),
+					"flagged_documents": _normalize_flagged_documents(app),
+				},
+			)
+			updated_fields.append("audit_logs")
+
 		if len(updated_fields) == 1:
 			return api_error("At least one updatable field is required.", error_code="VALIDATION_ERROR")
 
 		app.save(update_fields=list(dict.fromkeys(updated_fields)))
+		stage_after = (app.current_stage or "").strip().lower()
+		status_after = (app.application_status or "").strip().lower()
+		if stage_before != stage_after or status_before != status_after:
+			_append_audit_log(
+				app,
+				action="admin_stage_update",
+				actor=f"staff:{request.user.username}",
+				metadata={
+					"from_stage": stage_before,
+					"to_stage": stage_after,
+					"from_status": status_before,
+					"to_status": status_after,
+				},
+			)
+			app.save(update_fields=["audit_logs", "updated_at"])
+
+			if status_after == "paid" or stage_after == "paid":
+				notify_lead_converted(application=app, processed_by=request.user)
+
+			if stage_after == "in_preparation":
+				log_staff_performance_action(
+					staff=request.user,
+					application_id=app.id,
+					action_type="form_fill",
+					was_accurate=True,
+					completed_at=timezone.now(),
+				)
+
+			if stage_after == "submitted":
+				log_staff_performance_action(
+					staff=request.user,
+					application_id=app.id,
+					action_type="submission",
+					was_accurate=True,
+					completed_at=timezone.now(),
+				)
+
+			if stage_after == "correction_requested" and correction_cause == "staff_error":
+				mark_previous_actions_inaccurate_for_staff_error(
+					application_id=app.id,
+					staff=request.user,
+					action_types=("audit", "form_fill"),
+				)
+				log_staff_performance_action(
+					staff=request.user,
+					application_id=app.id,
+					action_type="correction",
+					was_accurate=False,
+					completed_at=timezone.now(),
+					correction_cause="staff_error",
+				)
 
 		response_data = ApplicationSerializer(app).data
 		response_data["stage"] = requested_stage if "stage" in request.data else ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
@@ -2444,6 +3665,10 @@ class AdminApplicationNotesAPIView(APIView):
 		application = Application.objects.filter(id=application_id).select_related("service", "user").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if application.audit_result != "green":
+			return api_error("Full payment is only available for GREEN audit result.", error_code="AUDIT_NOT_APPROVED", http_status=status.HTTP_400_BAD_REQUEST)
+		if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
+			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED", http_status=status.HTTP_400_BAD_REQUEST)
 
 		notes = str(request.data.get("notes", "")).strip()
 		application.notes = notes
@@ -2495,6 +3720,15 @@ class AdminDocumentStatusAPIView(APIView):
 			ip_address=_get_client_ip(request),
 		)
 
+		if isinstance(request.user, StaffUser):
+			log_staff_performance_action(
+				staff=request.user,
+				application_id=document.application_id,
+				action_type="document_review",
+				was_accurate=(verification_status == "approved"),
+				completed_at=timezone.now(),
+			)
+
 		return api_success("Document status updated successfully.", DocumentSerializer(document).data)
 
 
@@ -2530,6 +3764,220 @@ class AdminApplicationReminderAPIView(APIView):
 		return api_success(f"{action_label.title()} sent successfully.", {"reference_number": application.reference_number, "type": reminder_type})
 
 
+class AdminApplicationMessageAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def post(self, request, application_id):
+		if not isinstance(request.user, StaffUser) and not getattr(request.user, "is_staff", False):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		application = Application.objects.filter(id=application_id).select_related("service", "user").first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		subject = str(request.data.get("subject", "")).strip() or f"FlyOCI update for {application.reference_number}"
+		description = str(request.data.get("description", "")).strip()
+		if not description:
+			return api_error("description is required.", error_code="VALIDATION_ERROR")
+
+		_send_application_email(
+			application,
+			subject=subject,
+			message=description,
+			html_message=f"<p>{description.replace(chr(10), '<br/>')}</p>",
+		)
+
+		_append_audit_log(
+			application,
+			action="admin_customer_message",
+			actor=f"staff:{request.user.username if isinstance(request.user, StaffUser) else 'unknown'}",
+			metadata={
+				"subject": subject,
+				"description": description,
+			},
+		)
+		application.save(update_fields=["audit_logs", "updated_at"])
+
+		_log_staff_audit_action(
+			staff_user=request.user if isinstance(request.user, StaffUser) else None,
+			action="sent_customer_message",
+			target=f"reference:{application.reference_number}",
+			ip_address=_get_client_ip(request),
+		)
+
+		return api_success(
+			"Message sent to customer successfully.",
+			{"reference_number": application.reference_number, "subject": subject},
+		)
+
+
+class ApplicationMessageSendAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def post(self, request, application_id):
+		if not isinstance(getattr(request, "user", None), StaffUser):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		application = Application.objects.filter(id=application_id).first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		message_body = str(request.data.get("message_body", "")).strip()
+		if not message_body:
+			return api_error("message_body is required.", error_code="VALIDATION_ERROR")
+
+		message_id = str(uuid4())
+		thread_id = str(request.data.get("thread_id") or f"application-{application.id}").strip()
+		_append_audit_log(
+			application,
+			action="application_message",
+			actor=f"staff:{request.user.username}",
+			metadata={
+				"message_id": message_id,
+				"thread_id": thread_id,
+				"sender": "team",
+				"message_body": message_body,
+				"is_read": False,
+				"read_by_staff_ids": [],
+			},
+		)
+		application.save(update_fields=["audit_logs", "updated_at"])
+
+		_log_staff_audit_action(
+			staff_user=request.user,
+			action="application_message_sent",
+			target=f"application_id:{application.id}|message_id:{message_id}",
+			ip_address=_get_client_ip(request),
+		)
+
+		return api_success(
+			"Message sent successfully.",
+			{
+				"message_id": message_id,
+				"thread_id": thread_id,
+				"message_body": message_body,
+			},
+			http_status=status.HTTP_201_CREATED,
+		)
+
+
+class ApplicationMessagesListAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def get(self, request, application_id):
+		if not isinstance(getattr(request, "user", None), StaffUser):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		application = Application.objects.filter(id=application_id).first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		audit_logs = application.audit_logs if isinstance(getattr(application, "audit_logs", []), list) else []
+		messages: list[dict] = []
+		for log in audit_logs:
+			if not isinstance(log, dict):
+				continue
+			if str(log.get("action") or "").strip().lower() != "application_message":
+				continue
+			metadata = log.get("metadata") if isinstance(log.get("metadata"), dict) else {}
+			message_id = str(metadata.get("message_id") or "").strip()
+			if not message_id:
+				continue
+			messages.append(
+				{
+					"id": message_id,
+					"sender": str(metadata.get("sender") or "team").strip() or "team",
+					"message_body": str(metadata.get("message_body") or "").strip(),
+					"type": "text",
+					"created_at": str(log.get("timestamp") or timezone.now().isoformat()),
+					"is_read": bool(metadata.get("is_read", False)),
+				}
+			)
+
+		messages.sort(key=lambda item: item.get("created_at") or "")
+		unread_count = sum(1 for item in messages if not bool(item.get("is_read")))
+
+		payload = {
+			"threads": [
+				{
+					"id": f"application-{application.id}",
+					"subject": f"Application {application.reference_number}",
+					"unread": unread_count > 0,
+					"latest_message_preview": (messages[-1]["message_body"][:160] if messages else ""),
+					"latest_message_at": (messages[-1]["created_at"] if messages else timezone.now().isoformat()),
+					"messages": messages,
+				}
+			],
+			"unread_count": unread_count,
+		}
+
+		_log_staff_audit_action(
+			staff_user=request.user,
+			action="application_messages_listed",
+			target=f"application_id:{application.id}",
+			ip_address=_get_client_ip(request),
+		)
+
+		return api_success("Application messages fetched successfully.", payload)
+
+	def post(self, request, application_id):
+		return ApplicationMessageSendAPIView().post(request, application_id)
+
+
+class ApplicationMessageMarkReadAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def put(self, request, application_id, msg_id):
+		if not isinstance(getattr(request, "user", None), StaffUser):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		application = Application.objects.filter(id=application_id).first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		audit_logs = application.audit_logs if isinstance(getattr(application, "audit_logs", []), list) else []
+		updated = False
+		for log in audit_logs:
+			if not isinstance(log, dict):
+				continue
+			if str(log.get("action") or "").strip().lower() != "application_message":
+				continue
+			metadata = log.get("metadata") if isinstance(log.get("metadata"), dict) else None
+			if not isinstance(metadata, dict):
+				continue
+			if str(metadata.get("message_id") or "").strip() != str(msg_id).strip():
+				continue
+			metadata["is_read"] = True
+			read_by = metadata.get("read_by_staff_ids") if isinstance(metadata.get("read_by_staff_ids"), list) else []
+			if request.user.id not in read_by:
+				read_by.append(request.user.id)
+			metadata["read_by_staff_ids"] = read_by
+			updated = True
+			break
+
+		if not updated:
+			return api_error("Message not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		application.audit_logs = audit_logs
+		application.save(update_fields=["audit_logs", "updated_at"])
+
+		_log_staff_audit_action(
+			staff_user=request.user,
+			action="application_message_marked_read",
+			target=f"application_id:{application.id}|message_id:{msg_id}",
+			ip_address=_get_client_ip(request),
+		)
+
+		return api_success("Message marked as read.", {"message_id": str(msg_id), "is_read": True})
+
+	def patch(self, request, application_id, msg_id):
+		return self.put(request, application_id, msg_id)
+
+
 class ApplicationDocumentsAPIView(APIView):
 	authentication_classes = [FlexibleApplicationJWTAuthentication]
 	permission_classes = [permissions.IsAuthenticated]
@@ -2546,7 +3994,16 @@ class ApplicationDocumentsAPIView(APIView):
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
-		docs = Document.objects.filter(application=app).order_by("-created_at")
+		latest_doc_id_per_type = Document.objects.filter(
+			application=app,
+			document_type=OuterRef("document_type"),
+		).order_by("-created_at", "-id").values("id")[:1]
+
+		docs = (
+			Document.objects.filter(application=app)
+			.filter(id=Subquery(latest_doc_id_per_type))
+			.order_by("-created_at", "-id")
+		)
 		doc_ids = [document.id for document in docs]
 		latest_audit = app.audit_reports.order_by("-created_at").first()
 		latest_finding_by_doc_id = {}
@@ -2640,7 +4097,7 @@ class ApplicationResubmitForReviewAPIView(APIView):
 		response_data = ApplicationSerializer(app).data
 		response_data["stage"] = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 		response_data["latest_audit_findings"] = _latest_audit_findings_payload(app)
-		response_data["flagged_documents"] = _normalize_flagged_documents(app)
+		response_data["flagged_documents"] = [*uploaded_documents, *missing_documents]
 		response_data["unified_status"] = _resolve_unified_status(app)
 		return api_success("Application resubmitted for review successfully.", response_data)
 
@@ -2658,6 +4115,14 @@ class DocumentFileAccessAPIView(APIView):
 			core_user = get_or_create_core_user(request.user)
 			if document.application.user_id != core_user.id:
 				return api_error("You do not have access to this document.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+		else:
+			if request.user.role not in {"admin", "ops_manager"}:
+				return api_error("Your role does not have download permission.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+			download = request.query_params.get("download", "0") == "1"
+			if download and request.user.role == "admin":
+				if not has_sensitive_action_confirmation(staff_user=request.user, action_type="SENSITIVE_ACTION"):
+					return api_error("Sensitive action OTP required.", error_code="SENSITIVE_OTP_REQUIRED", http_status=status.HTTP_403_FORBIDDEN)
+				consume_sensitive_action_confirmation(staff_user=request.user, action_type="SENSITIVE_ACTION")
 
 		full_path = _resolve_document_full_path(document.file_path)
 		if not full_path or not full_path.exists() or not full_path.is_file():
@@ -2777,22 +4242,56 @@ class DocumentAuditUploadAPIView(APIView):
 		application = Application.objects.filter(reference_number=reference_number, user=core_user).first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		# Block uploads only when application is already back in admin review.
+		if application.application_status == "reuploaded_pending_review" and application.current_stage != "correction_requested":
+			return api_error(
+				"Your documents are under review. You cannot re-upload until the admin requests a new correction.",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
 		if application.current_stage == "correction_requested" and application.audit_result == "red":
 			return api_error("This case is rejected. Please contact support to proceed.", error_code="CASE_REJECTED")
 
 		document_type = _resolve_audit_upload_document_type(application, str(requested_document_type), str(checklist_item_id))
 
 		document = _save_audit_document(application, uploaded_file, document_type, document_name)
-		if application.current_stage == "correction_requested" and application.audit_result == "amber":
+		service_type = (
+			getattr(getattr(application, "service", None), "service_type", "")
+			or getattr(application, "service_type", "")
+			or ""
+		).strip().lower()
+		is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
+
+		if is_evisa_case and application.current_stage in {"correction_requested", "paid", "in_preparation", "docs_received"}:
 			application.last_reuploaded_at = timezone.now()
-			application.application_status = "reuploaded_pending_review"
+			application.current_stage = "docs_received"
+			application.application_status = "under_review"
+			_append_audit_log(
+				application,
+				action="evisa_documents_uploaded",
+				actor=f"customer:{core_user.email or core_user.id}",
+				metadata={
+					"document_type": document.document_type,
+					"document_id": document.id,
+				},
+			)
+			application.save(update_fields=["last_reuploaded_at", "current_stage", "application_status", "audit_logs", "updated_at"])
+		elif application.current_stage == "correction_requested" and application.audit_result == "amber":
+			application.last_reuploaded_at = timezone.now()
+			all_reuploaded, uploaded_documents, missing_documents = _all_flagged_documents_reuploaded(application)
+			application.application_status = "reuploaded_pending_review" if all_reuploaded else "correction_requested"
+			application.flagged_documents = [*uploaded_documents, *missing_documents]
 			_append_audit_log(
 				application,
 				action="correction_document_uploaded",
 				actor=f"customer:{core_user.email or core_user.id}",
-				metadata={"document_type": document.document_type, "document_id": document.id},
+				metadata={
+					"document_type": document.document_type,
+					"document_id": document.id,
+					"all_flagged_reuploaded": all_reuploaded,
+					"remaining_documents": missing_documents,
+				},
 			)
-			application.save(update_fields=["last_reuploaded_at", "application_status", "audit_logs", "updated_at"])
+			application.save(update_fields=["last_reuploaded_at", "application_status", "flagged_documents", "audit_logs", "updated_at"])
 
 		return api_success(
 			"Document uploaded successfully.",
@@ -2854,6 +4353,11 @@ class AuditPaymentCreateOrderAPIView(APIView):
 		audit_report = _get_audit_report(application)
 		currency = _audit_currency()
 		amount_minor = application.audit_fee_pence
+
+		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
+		if customer_notes and customer_notes != (application.notes or ""):
+			application.notes = customer_notes
+			application.save(update_fields=["notes", "updated_at"])
 
 		if application.audit_payment_order_id and application.audit_payment_status == "created":
 			order_data = {
@@ -2987,6 +4491,9 @@ class AuditSkipAPIView(APIView):
 			return api_error("Audit is already paid for this application.", error_code="AUDIT_ALREADY_PAID")
 
 		application = _apply_audit_snapshot(application)
+		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
+		if customer_notes and customer_notes != (application.notes or ""):
+			application.notes = customer_notes
 		application.audit_skipped = True
 		application.audit_skip_disclaimer_accepted = True
 		application.audit_skipped_at = timezone.now()
@@ -2999,6 +4506,7 @@ class AuditSkipAPIView(APIView):
 		)
 		application.save(
 			update_fields=[
+				"notes",
 				"audit_skipped",
 				"audit_skip_disclaimer_accepted",
 				"audit_skipped_at",
@@ -3029,11 +4537,14 @@ class AuditResultAdminAPIView(APIView):
 		auditor_notes = (request.data.get("auditor_notes") or "").strip()
 		flagged_documents = request.data.get("flagged_documents") or []
 		findings_payload = request.data.get("findings") or []
+		correction_cause = (request.data.get("correction_cause") or "").strip().lower()
 
 		if audit_result and audit_result not in {"green", "amber", "red"}:
 			return api_error("audit_result must be green, amber, or red.", error_code="VALIDATION_ERROR")
 		if overall_status and overall_status not in {"pass", "needs_correction", "incomplete"}:
 			return api_error("overall_status must be pass, needs_correction, or incomplete.", error_code="VALIDATION_ERROR")
+		if correction_cause and correction_cause not in {"staff_error", "customer_error"}:
+			return api_error("correction_cause must be staff_error or customer_error.", error_code="VALIDATION_ERROR")
 
 		queryset = AuditReport.objects.select_related("application", "application__service")
 		if audit_id:
@@ -3081,15 +4592,19 @@ class AuditResultAdminAPIView(APIView):
 			"incomplete": "red",
 		}.get(overall_status, application.audit_result)
 		application.auditor_notes = auditor_notes
+		# FLYOCI-FIX: BUG-REUPLOAD-4
 		application.flagged_documents = normalized_flagged_documents
 		if application.audit_result == "green":
-			application.current_stage = "docs_received"
-			application.application_status = "approved"
+			application.current_stage = "payment_pending"
+			application.application_status = "payment_pending"
 			application.correction_requested_at = None
+			application.completion_date = None
 			application.kanban_stage = None
 		else:
-			application.current_stage = "correction_requested"
+			application.current_stage = "closed" if application.audit_result == "red" else "correction_requested"
 			application.application_status = "rejected" if application.audit_result == "red" else "correction_requested"
+			application.last_reuploaded_at = None
+			application.completion_date = timezone.now() if application.audit_result == "red" else None
 			application.correction_requested_at = timezone.now()
 			application.kanban_stage = None
 		_append_audit_log(
@@ -3108,6 +4623,8 @@ class AuditResultAdminAPIView(APIView):
 				"auditor_notes",
 				"flagged_documents",
 				"correction_requested_at",
+				"last_reuploaded_at",
+				"completion_date",
 				"current_stage",
 				"application_status",
 				"kanban_stage",
@@ -3129,6 +4646,30 @@ class AuditResultAdminAPIView(APIView):
 				ip_address=_get_client_ip(request),
 			)
 
+		if isinstance(request.user, StaffUser):
+			log_staff_performance_action(
+				staff=request.user,
+				application_id=application.id,
+				action_type="audit",
+				was_accurate=(application.audit_result == "green"),
+				completed_at=timezone.now(),
+			)
+
+			if application.current_stage == "correction_requested" and correction_cause == "staff_error":
+				mark_previous_actions_inaccurate_for_staff_error(
+					application_id=application.id,
+					staff=request.user,
+					action_types=("audit", "form_fill"),
+				)
+				log_staff_performance_action(
+					staff=request.user,
+					application_id=application.id,
+					action_type="correction",
+					was_accurate=False,
+					completed_at=timezone.now(),
+					correction_cause="staff_error",
+				)
+
 		audit_report.audit_status = "completed"
 		audit_report.overall_status = overall_status or {
 			"green": "pass",
@@ -3143,6 +4684,7 @@ class AuditResultAdminAPIView(APIView):
 		)
 
 		AuditFinding.objects.filter(audit_report=audit_report).delete()
+		affected_documents: dict[int, dict[str, str]] = {}
 		for finding_payload in findings_payload:
 			if not isinstance(finding_payload, dict):
 				continue
@@ -3153,6 +4695,12 @@ class AuditResultAdminAPIView(APIView):
 				document = application.documents.filter(document_type=document_type).order_by("-created_at").first()
 			elif document_name:
 				document = application.documents.filter(document_name__iexact=document_name).order_by("-created_at").first()
+
+			if document:
+				affected_documents[document.id] = {
+					"issue_reason": (finding_payload.get("finding_description") or "").strip(),
+					"required_action": (finding_payload.get("required_action") or "").strip(),
+				}
 
 			AuditFinding.objects.create(
 				audit_report=audit_report,
@@ -3179,6 +4727,51 @@ class AuditResultAdminAPIView(APIView):
 					priority="medium",
 					resolved=False,
 				)
+				if document:
+					affected_documents[document.id] = {
+						"issue_reason": f"{name_value} requires review.",
+						"required_action": f"Review and correct {name_value}.",
+					}
+
+		now = timezone.now()
+		if application.audit_result == "green":
+			application.documents.update(
+				verification_status="approved",
+				verification_notes="Approved in audit review.",
+				issue_reason="",
+				required_action="",
+				issue_last_updated=now,
+				verified_date=now,
+			)
+		elif application.audit_result == "amber":
+			affected_ids = list(affected_documents.keys())
+			application.documents.exclude(id__in=affected_ids).update(
+				verification_status="approved",
+				verification_notes="Approved in audit review.",
+				issue_reason="",
+				required_action="",
+				issue_last_updated=now,
+				verified_date=now,
+			)
+			for doc_id, issue_payload in affected_documents.items():
+				Document.objects.filter(id=doc_id, application=application).update(
+					verification_status="needs_correction",
+					verification_notes=(issue_payload.get("issue_reason") or "Document requires correction."),
+					issue_reason=(issue_payload.get("issue_reason") or "Document requires correction."),
+					required_action=(issue_payload.get("required_action") or "Please upload a corrected document."),
+					issue_last_updated=now,
+					verified_date=now,
+				)
+		elif application.audit_result == "red":
+			rejection_reason = auditor_notes or "Rejected during audit review."
+			application.documents.update(
+				verification_status="rejected",
+				verification_notes=rejection_reason,
+				issue_reason=rejection_reason,
+				required_action="Contact support for next steps.",
+				issue_last_updated=now,
+				verified_date=now,
+			)
 
 		if application.audit_result == "green":
 			customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
@@ -3279,13 +4872,16 @@ class FullPaymentCreateOrderAPIView(APIView):
 		application = Application.objects.filter(reference_number=validated_data["reference_number"], user=core_user).select_related("service").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		application = _apply_audit_snapshot(application)
+		if application.audit_result != "green":
+			return api_error("Full payment is only available after a green audit result.", error_code="AUDIT_NOT_APPROVED")
+		if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
+			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED")
+
 		audit_skipped_with_disclaimer = bool(application.audit_skipped and application.audit_skip_disclaimer_accepted)
 		if not application.audit_fee_paid and not audit_skipped_with_disclaimer:
 			return api_error("Audit fee must be paid before full payment, or skip audit with disclaimer.", error_code="AUDIT_PAYMENT_REQUIRED")
-		if application.audit_fee_paid and application.audit_result != "green":
-			return api_error("Full payment is only available after a green audit result.", error_code="AUDIT_NOT_APPROVED")
-
-		application = _apply_audit_snapshot(application)
 		if application.amount_due_pence <= 0:
 			return api_error("No final payment is due for this application.", error_code="NO_AMOUNT_DUE")
 
@@ -3358,12 +4954,17 @@ class FullPaymentVerifyAPIView(APIView):
 			return api_error("Invalid payment signature.", error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
 
 		application = _apply_audit_snapshot(application)
+		if application.audit_result != "green":
+			return api_error("Full payment cannot be verified unless audit result is GREEN.", error_code="AUDIT_NOT_APPROVED", http_status=status.HTTP_400_BAD_REQUEST)
+		if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
+			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED", http_status=status.HTTP_400_BAD_REQUEST)
 		application.full_payment_id = validated_data["razorpay_payment_id"]
 		application.full_payment_status = "paid"
 		application.payment_confirmed = True
 		application.payment_confirmed_at = timezone.now()
-		application.current_stage = "paid"
+		application.current_stage = "in_preparation"
 		application.application_status = "paid"
+		application.kanban_stage = None
 		application.amount_due_pence = 0
 		_append_audit_log(
 			application,
@@ -3378,6 +4979,7 @@ class FullPaymentVerifyAPIView(APIView):
 				"payment_confirmed_at",
 				"current_stage",
 				"application_status",
+				"kanban_stage",
 				"amount_due_pence",
 				"audit_logs",
 				"updated_at",
@@ -3385,6 +4987,393 @@ class FullPaymentVerifyAPIView(APIView):
 		)
 
 		return api_success("Full payment verified successfully.", ApplicationSerializer(application).data)
+
+
+class PassportRenewalRequestSubmitAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		serializer = PassportRenewalRequestSerializer(data=request.data)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		reference_number = serializer.validated_data["reference_number"]
+		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if not _is_passport_renewal_application(application):
+			return api_error("This endpoint is only available for Passport Renewal cases.", error_code="INVALID_SERVICE", http_status=status.HTTP_400_BAD_REQUEST)
+
+		application.quote_status = "PENDING_QUOTE"
+		application.current_stage = "initial_review"
+		application.application_status = "pending_quote"
+		application.amount_due_pence = 0
+		application.save(update_fields=["quote_status", "current_stage", "application_status", "amount_due_pence", "updated_at"])
+		ActivityLog.objects.create(
+			user=core_user,
+			application=application,
+			action_type="PASSPORT_RENEWAL_REQUESTED",
+			entity_type="application",
+			entity_id=application.id,
+			change_description="actor_type=CUSTOMER",
+		)
+		notify_admin_quote_needed(application)
+
+		case_reference = (application.file_number or application.reference_number or "").strip()
+		masked_email = _mask_email(getattr(application.user, "email", ""))
+		return api_success(
+			"Passport renewal request submitted successfully.",
+			{
+				"reference_number": application.reference_number,
+				"file_number": application.file_number,
+				"case_reference": case_reference,
+				"masked_email": masked_email,
+				"quote_status": application.quote_status,
+			},
+		)
+
+
+class PassportCaseQuoteDetailAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	def get(self, request, file_number):
+		core_user = get_or_create_core_user(request.user)
+		serializer = PassportCaseQuoteDetailSerializer(data={"file_number": file_number})
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		case_reference = serializer.validated_data["file_number"]
+		application = _resolve_passport_case(case_reference)
+		if not application or application.user_id != core_user.id or not _is_passport_renewal_application(application):
+			return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		return api_success(
+			"Case quote details fetched successfully.",
+			{
+				"reference_number": application.reference_number,
+				"file_number": application.file_number,
+				"quoted_fee": str(Decimal(application.quoted_fee or 0).quantize(Decimal("0.01"))) if application.quoted_fee else None,
+				"quote_status": application.quote_status,
+			},
+		)
+
+
+class PassportRenewalQuoteDetailAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	def get(self, request):
+		core_user = get_or_create_core_user(request.user)
+		serializer = PassportRenewalQuoteDetailSerializer(data=request.query_params)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		reference_number = serializer.validated_data["reference_number"]
+		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		if not application or not _is_passport_renewal_application(application):
+			return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		quote_amount_pence = application.quote_amount_pence
+		if quote_amount_pence is None and application.quoted_fee is not None:
+			quote_amount_pence = to_minor_units(application.quoted_fee, _audit_currency())
+		quoted_fee_major = str(to_major_units(quote_amount_pence, _audit_currency())) if quote_amount_pence is not None else None
+		validity_days = 7
+		if application.quote_set_at and application.quote_expires_at:
+			validity_days = max((application.quote_expires_at - application.quote_set_at).days, 1)
+
+		case_ref = (application.file_number or application.reference_number or "").strip()
+		return api_success(
+			"Quote details fetched successfully.",
+			{
+				"reference_number": application.reference_number,
+				"file_number": application.file_number,
+				"case_reference": case_ref,
+				"quote_amount_pence": quote_amount_pence,
+				"quoted_fee": quoted_fee_major,
+				"quote_status": application.quote_status,
+				"quote_notes": application.quote_notes or "",
+				"quote_set_at": application.quote_set_at,
+				"quote_expires_at": application.quote_expires_at,
+				"masked_email": _mask_email(getattr(application.user, "email", "")),
+				"validity_days": validity_days,
+			},
+		)
+
+
+class AdminPassportRenewalSetQuoteAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request, application_id):
+		if not isinstance(getattr(request, "user", None), StaffUser) or request.user.role not in {"admin", "ops_manager"}:
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		serializer = AdminPassportRenewalSetQuoteSerializer(data=request.data)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		application = Application.objects.filter(id=application_id).select_related("service", "user").first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if not _is_passport_renewal_application(application):
+			return api_error("This endpoint is only available for Passport Renewal cases.", error_code="INVALID_SERVICE", http_status=status.HTTP_400_BAD_REQUEST)
+		if application.quote_status in {"QUOTED", "QUOTE_ACCEPTED", "PAID", "EXPIRED"}:
+			return api_error("Quote already set", error_code="QUOTE_ALREADY_SET", http_status=status.HTTP_400_BAD_REQUEST)
+
+		now_ts = timezone.now()
+		quote_amount_pence = serializer.validated_data["quote_amount_pence"]
+		valid_days = serializer.validated_data.get("valid_days", 7)
+		quote_notes = serializer.validated_data.get("quote_notes", "")
+
+		application.quote_amount_pence = quote_amount_pence
+		application.quoted_fee = to_major_units(quote_amount_pence, _audit_currency())
+		application.quote_notes = quote_notes
+		application.quote_status = "QUOTED"
+		application.quote_set_at = now_ts
+		application.quote_expires_at = now_ts + timedelta(days=valid_days)
+		application.current_stage = "initial_review"
+		application.application_status = "quoted"
+		application.save(
+			update_fields=[
+				"quote_amount_pence",
+				"quoted_fee",
+				"quote_notes",
+				"quote_status",
+				"quote_set_at",
+				"quote_expires_at",
+				"current_stage",
+				"application_status",
+				"updated_at",
+			]
+		)
+
+		_log_staff_audit_action(
+			staff_user=request.user,
+			action="PASSPORT_QUOTE_SET",
+			target=f"application_id:{application.id}|quote_amount_pence:{quote_amount_pence}",
+			ip_address=_get_client_ip(request),
+		)
+		ActivityLog.objects.create(
+			user=application.user,
+			application=application,
+			action_type="update",
+			entity_type="application",
+			entity_id=application.id,
+			change_description="Passport quote set by staff. actor_type=STAFF",
+		)
+		notify_customer_quote_ready(application.id)
+
+		return api_success("Passport quote set successfully.", {"success": True, "quote_set": True})
+
+
+class AdminPassportRenewalPendingQuotesAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def get(self, request):
+		if not isinstance(getattr(request, "user", None), StaffUser) or request.user.role not in {"admin", "ops_manager"}:
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		applications = (
+			Application.objects.select_related("service", "user")
+			.filter(service__service_type="passport_renewal", quote_status="PENDING_QUOTE")
+			.order_by("created_at")
+		)
+		payload = []
+		for application in applications:
+			payload.append(
+				{
+					"application_id": application.id,
+					"reference_number": application.reference_number,
+					"file_number": application.file_number,
+					"applicant_name": (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or getattr(application.user, "email", "") or "Customer"),
+					"quote_status": application.quote_status,
+					"application_status": application.application_status,
+					"created_at": application.created_at,
+				}
+			)
+
+		return api_success("Pending passport renewal quotes fetched successfully.", payload)
+
+
+class PassportRenewalQuoteCreateOrderAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		serializer = PassportRenewalQuotePaymentSerializer(data=request.data)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		reference_number = serializer.validated_data["reference_number"]
+		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		if not application or not _is_passport_renewal_application(application):
+			return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		if application.quote_status == "EXPIRED":
+			return api_error("Quote has expired.", error_code="QUOTE_EXPIRED", http_status=status.HTTP_400_BAD_REQUEST)
+		if not application.quoted_fee and application.quote_amount_pence is None:
+			return api_error("Quote is not ready yet.", error_code="QUOTE_NOT_READY", http_status=status.HTTP_400_BAD_REQUEST)
+		if application.quote_status not in ["QUOTED", "QUOTE_ACCEPTED"]:
+			return api_error("Quote is not ready for payment.", error_code="QUOTE_NOT_READY", http_status=status.HTTP_400_BAD_REQUEST)
+
+		amount_pence = application.quote_amount_pence if application.quote_amount_pence is not None else to_minor_units(application.quoted_fee, _audit_currency())
+		if amount_pence <= 0:
+			return api_error("Quoted amount is invalid.", error_code="INVALID_QUOTE_AMOUNT")
+
+		currency = _audit_currency()
+		if application.full_payment_order_id and application.full_payment_status == "created":
+			order_data = {
+				"id": application.full_payment_order_id,
+				"amount": amount_pence,
+				"currency": currency,
+				"receipt": f"passport-quote-{application.reference_number}",
+			}
+		else:
+			try:
+				order_data = create_razorpay_order(
+					amount_minor=amount_pence,
+					currency=currency,
+					receipt=f"passport-quote-{application.reference_number}",
+					notes={
+						"reference_number": application.reference_number,
+						"purpose": "passport_renewal_quote_payment",
+					},
+				)
+			except ValueError as exc:
+				return api_error(str(exc), error_code="PAYMENT_PROVIDER_ERROR", http_status=status.HTTP_502_BAD_GATEWAY)
+
+			application.full_payment_order_id = order_data["id"]
+			application.full_payment_status = "created"
+			application.quote_status = "QUOTE_ACCEPTED"
+			application.amount_due_pence = amount_pence
+			application.save(update_fields=["full_payment_order_id", "full_payment_status", "quote_status", "amount_due_pence", "updated_at"])
+
+		return api_success(
+			"Passport quote payment order created successfully.",
+			{
+				"order": order_data,
+				"key_id": settings.RAZORPAY_KEY_ID,
+				"currency": currency,
+				"amount_pence": amount_pence,
+				"amount_major": str(to_major_units(amount_pence, currency)),
+				"reference_number": application.reference_number,
+				"case_reference": (application.file_number or application.reference_number or "").strip(),
+			},
+			http_status=status.HTTP_201_CREATED,
+		)
+
+
+class PassportRenewalQuoteVerifyAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		serializer = PassportRenewalQuotePaymentSerializer(data=request.data)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		reference_number = serializer.validated_data["reference_number"]
+		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		if not application or not _is_passport_renewal_application(application):
+			return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if not application.quoted_fee and application.quote_amount_pence is None:
+			return api_error("Quote is not ready yet.", error_code="QUOTE_NOT_READY", http_status=status.HTTP_400_BAD_REQUEST)
+
+		razorpay_order_id = serializer.validated_data.get("razorpay_order_id")
+		razorpay_payment_id = serializer.validated_data.get("razorpay_payment_id")
+		razorpay_signature = serializer.validated_data.get("razorpay_signature")
+		if not razorpay_order_id or not razorpay_payment_id or not razorpay_signature:
+			return api_error("Payment verification payload is incomplete.", error_code="VALIDATION_ERROR", http_status=status.HTTP_400_BAD_REQUEST)
+
+		if application.full_payment_order_id and application.full_payment_order_id != razorpay_order_id:
+			return api_error("Payment order does not match this case.", error_code="PAYMENT_MISMATCH", http_status=status.HTTP_400_BAD_REQUEST)
+
+		if not verify_razorpay_signature(razorpay_order_id, razorpay_payment_id, razorpay_signature):
+			return api_error("Invalid payment signature.", error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
+
+		application.full_payment_id = razorpay_payment_id
+		application.full_payment_status = "paid"
+		application.full_payment_paid_at = timezone.now()
+		application.payment_confirmed = True
+		application.payment_confirmed_at = timezone.now()
+		application.quote_status = "PAID"
+		application.current_stage = "in_preparation"
+		application.application_status = "paid"
+		application.amount_due_pence = 0
+		ActivityLog.objects.create(
+			user=core_user,
+			application=application,
+			action_type="PASSPORT_RENEWAL_PAYMENT_CONFIRMED",
+			entity_type="payment",
+			entity_id=application.id,
+			change_description="actor_type=CUSTOMER",
+		)
+		application.save(
+			update_fields=[
+				"full_payment_id",
+				"full_payment_status",
+				"full_payment_paid_at",
+				"payment_confirmed",
+				"payment_confirmed_at",
+				"quote_status",
+				"current_stage",
+				"application_status",
+				"amount_due_pence",
+				"updated_at",
+			]
+		)
+
+		_send_application_email(
+			application,
+			subject=f"Payment Confirmed - Passport Renewal {(application.file_number or application.reference_number or '').strip()}",
+			message=(
+				f"Dear {(getattr(application.user, 'first_name', '') or 'Customer')},\n"
+				"Payment received for your passport renewal.\n\n"
+				f"File Number: {(application.file_number or application.reference_number or '').strip()}\n"
+				f"Amount Paid: GBP {Decimal(application.quoted_fee or 0):.2f}\n\n"
+				"Our team will now begin processing your application.\n"
+				"We'll keep you updated via email and WhatsApp.\n\n"
+				f"Track your application: {getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/track?case={quote(application.reference_number)}"
+			),
+			html_message=(
+				f"<p>Dear {(getattr(application.user, 'first_name', '') or 'Customer')},</p>"
+				"<p>Payment received for your passport renewal.</p>"
+				f"<p><strong>File Number:</strong> {(application.file_number or application.reference_number or '').strip()}</p>"
+				f"<p><strong>Amount Paid:</strong> GBP {Decimal(application.quoted_fee or 0):.2f}</p>"
+				"<p>Our team will now begin processing your application. We'll keep you updated via email and WhatsApp.</p>"
+				f"<p>Track your application: {getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/track?case={quote(application.reference_number)}</p>"
+			),
+		)
+		_notify_passport_quote_paid_ops(application)
+		_upsert_admin_alert(
+			key=f"passport:payment-received:{application.id}",
+			alert_type="system",
+			severity="medium",
+			title="Passport renewal payment received",
+			message=(
+				f"Passport renewal payment received: {(application.file_number or application.reference_number or '').strip()} - "
+				f"GBP {Decimal(application.quoted_fee or 0):.2f}. Ready for processing."
+			),
+			source_reference=application.reference_number,
+			metadata={"application_id": application.id, "notify_roles": ["admin", "ops_manager"]},
+		)
+		resolve_passport_followup_alert(application)
+
+		return api_success(
+			"Passport quote payment verified successfully.",
+			{
+				"reference_number": application.reference_number,
+				"quote_status": application.quote_status,
+				"application_status": application.application_status,
+				"current_stage": application.current_stage,
+				"next_step_path": f"/dashboard/document-audit?reference={application.reference_number}&resume=1",
+			},
+		)
 
 
 class PaymentCheckoutAPIView(APIView):
@@ -3702,6 +5691,25 @@ class PublicTestimonialsAPIView(APIView):
 	def get(self, request):
 		queryset = Testimonial.objects.filter(is_approved=True).order_by("-created_at")
 		return api_success("Testimonials fetched successfully.", TestimonialSerializer(queryset, many=True).data)
+
+	def post(self, request):
+		serializer = TestimonialCreateSerializer(data=request.data)
+		serializer.is_valid(raise_exception=True)
+
+		application_reference = serializer.validated_data.pop("application_reference", "").strip()
+		application = None
+
+		if application_reference:
+			application = Application.objects.filter(reference_number=application_reference).select_related("user").first()
+
+		testimonial = serializer.save(
+			application=application,
+			user=getattr(application, "user", None),
+			is_approved=True,
+			approved_at=timezone.now(),
+		)
+
+		return api_success("Review submitted successfully.", TestimonialSerializer(testimonial).data, http_status=status.HTTP_201_CREATED)
 
 
 class PublicFaqAPIView(APIView):

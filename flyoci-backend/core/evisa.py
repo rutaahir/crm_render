@@ -22,6 +22,7 @@ from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
 from rest_framework import permissions, status
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -652,7 +653,6 @@ class EVisaRegisterAPIView(APIView):
     def post(self, request):
         required = [
             "email",
-            "confirm_email",
             "mobile_number",
             "full_name",
             "nationality",
@@ -673,7 +673,7 @@ class EVisaRegisterAPIView(APIView):
             return api_error(f"Missing fields: {', '.join(missing)}", "VALIDATION_ERROR")
 
         email = request.data.get("email", "").strip()
-        confirm_email = request.data.get("confirm_email", "").strip()
+        confirm_email = request.data.get("confirm_email", "").strip() or email
         mobile_number = request.data.get("mobile_number", "").strip()
         full_name = request.data.get("full_name", "").strip()
         nationality = request.data.get("nationality", "").strip()
@@ -683,8 +683,6 @@ class EVisaRegisterAPIView(APIView):
 
         if not _is_valid_email(email):
             return api_error("Enter a valid email address.", "VALIDATION_ERROR")
-        if email != confirm_email:
-            return api_error("Email and confirm email do not match.", "VALIDATION_ERROR")
         if len(full_name) < 2:
             return api_error("Full name must be at least 2 characters.", "VALIDATION_ERROR")
         if not re.match(r"^\+?[0-9]{7,15}$", mobile_number):
@@ -801,7 +799,6 @@ class EVisaRegistrationUpdateAPIView(APIView):
         required = [
             "case_number",
             "email",
-            "confirm_email",
             "mobile_number",
             "full_name",
             "nationality",
@@ -823,7 +820,7 @@ class EVisaRegistrationUpdateAPIView(APIView):
 
         case_number = request.data.get("case_number", "").strip().upper()
         email = request.data.get("email", "").strip()
-        confirm_email = request.data.get("confirm_email", "").strip()
+        confirm_email = request.data.get("confirm_email", "").strip() or email
         mobile_number = request.data.get("mobile_number", "").strip()
         full_name = request.data.get("full_name", "").strip()
         nationality = request.data.get("nationality", "").strip()
@@ -835,8 +832,6 @@ class EVisaRegistrationUpdateAPIView(APIView):
             return api_error("case_number is required.", "VALIDATION_ERROR")
         if not _is_valid_email(email):
             return api_error("Enter a valid email address.", "VALIDATION_ERROR")
-        if email != confirm_email:
-            return api_error("Email and confirm email do not match.", "VALIDATION_ERROR")
         if email != request.user.email:
             return api_error("Email must match your logged-in account.", "UNAUTHORIZED", status.HTTP_403_FORBIDDEN)
         if len(full_name) < 2:
@@ -855,7 +850,13 @@ class EVisaRegistrationUpdateAPIView(APIView):
             return api_error("Consent is mandatory.", "VALIDATION_ERROR")
 
         service = get_or_create_evisa_service(duration)
-        core_user = get_or_create_core_user(request.user)
+        core_user = get_or_create_customer(
+            email=email,
+            full_name=full_name,
+            phone=mobile_number,
+            nationality=nationality,
+            country=country_of_residence
+        )
 
         app = (
             Application.objects.filter(
@@ -1361,6 +1362,7 @@ class EVisaUploadDocumentsAPIView(APIView):
         app.emergency_contact = request.data.get("emergency_contact", "")
         app.current_stage = "docs_received"
         app.application_status = "under_review"
+        app.kanban_stage = None
         app.save(
             update_fields=[
                 "intended_arrival_date",
@@ -1369,6 +1371,7 @@ class EVisaUploadDocumentsAPIView(APIView):
                 "emergency_contact",
                 "current_stage",
                 "application_status",
+                "kanban_stage",
                 "updated_at",
             ]
         )
@@ -1379,6 +1382,101 @@ class EVisaUploadDocumentsAPIView(APIView):
                 "case_number": app.file_number,
                 "current_stage": app.current_stage,
                 "next_step": "in_preparation",
+            },
+            http_status=status.HTTP_201_CREATED,
+        )
+
+
+# // FLYOCI-FIX: BUG-5
+class EVisaCorrectionResubmitAPIView(APIView):
+    permission_classes = [permissions.AllowAny]
+    parser_classes = [MultiPartParser, FormParser]
+
+    @transaction.atomic
+    def post(self, request):
+        case_number = request.data.get("case_number", "").strip()
+        email = request.data.get("email", "").strip()
+        flagged_document_name = request.data.get("flagged_document_name", "").strip()
+        uploaded_file = request.FILES.get("document")
+
+        if not case_number:
+            return api_error("case_number is required.", "VALIDATION_ERROR")
+        if not _is_valid_email(email):
+            return api_error("A valid email is required.", "VALIDATION_ERROR")
+        if not flagged_document_name:
+            return api_error("flagged_document_name is required.", "VALIDATION_ERROR")
+        if not uploaded_file:
+            return api_error("document is required.", "VALIDATION_ERROR")
+
+        app = Application.objects.filter(file_number=case_number, case_type="evisa").select_related("user").first()
+        if not app:
+            return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
+        if app.user.email != email:
+            return api_error("Email does not match case owner.", "UNAUTHORIZED", status.HTTP_403_FORBIDDEN)
+        if app.current_stage != "correction_requested":
+            return api_error("Case is not in correction requested stage.", "INVALID_STAGE", status.HTTP_400_BAD_REQUEST)
+
+        flagged_name_normalized = flagged_document_name.strip().lower()
+        if flagged_name_normalized in {"passport_bio_page", "passport", "passport bio page"}:
+            document_type = "passport"
+            storage_label = "passport_correction"
+        elif flagged_name_normalized in {"applicant_photograph", "photo", "photograph", "applicant photograph"}:
+            document_type = "photograph"
+            storage_label = "photograph_correction"
+        else:
+            document_type = "other"
+            storage_label = "support_correction"
+
+        rel_path, stored_name = store_encrypted_file(uploaded_file, app.file_number, storage_label)
+        uploaded_file_name = Path(uploaded_file.name).name
+        document = Document.objects.create(
+            application=app,
+            document_type=document_type,
+            document_name=uploaded_file_name,
+            original_filename=uploaded_file_name,
+            stored_filename=stored_name,
+            file_path=rel_path,
+            is_encrypted=True,
+            encryption_algorithm="AES-256-GCM",
+            file_size=uploaded_file.size,
+            mime_type=getattr(uploaded_file, "content_type", "application/octet-stream"),
+            verification_status="pending",
+        )
+
+        now_ts = timezone.now()
+        app.current_stage = "audit_pending"
+        app.application_status = "reuploaded_pending_review"
+        app.audit_result = "pending"
+        app.last_reuploaded_at = now_ts
+        app.correction_resubmitted_at = now_ts
+        app.kanban_stage = None
+        app.save(
+            update_fields=[
+                "current_stage",
+                "application_status",
+                "audit_result",
+                "last_reuploaded_at",
+                "correction_resubmitted_at",
+                "kanban_stage",
+                "updated_at",
+            ]
+        )
+
+        return api_success(
+            "Correction document resubmitted successfully.",
+            {
+                "case_number": app.file_number,
+                "application_status": app.application_status,
+                "current_stage": app.current_stage,
+                "flagged_document_name": flagged_document_name,
+                "document": {
+                    "id": document.id,
+                    "document_type": document.document_type,
+                    "document_name": document.document_name,
+                    "original_filename": document.original_filename,
+                    "verification_status": document.verification_status,
+                    "uploaded_at": document.upload_date,
+                },
             },
             http_status=status.HTTP_201_CREATED,
         )

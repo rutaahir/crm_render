@@ -8,6 +8,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 import logging
 from core.models import StaffUser, User as CoreUser
+from core.services.security_service import is_staff_auto_logged_out, record_staff_activity
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,12 @@ class StaffJWTAuthentication(JWTAuthentication):
         staff_user = StaffUser.objects.filter(id=staff_user_id, is_active=True).first()
         if not staff_user:
             raise AuthenticationFailed("Staff user not found or inactive.")
+        if staff_user.is_locked:
+            raise AuthenticationFailed("Staff user account is locked.")
+        if is_staff_auto_logged_out(staff_user):
+            raise AuthenticationFailed("Session expired due to inactivity.")
+
+        record_staff_activity(staff_user)
 
         return (staff_user, validated_token)
 

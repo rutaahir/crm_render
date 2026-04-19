@@ -105,6 +105,7 @@ class Application(models.Model):
         ('paid', 'Payment Confirmed'),
         ('audit_pending', 'Audit Pending'),
         ('docs_received', 'Documents Received'),
+        ('initial_review', 'Initial Review'),
         ('in_preparation', 'In Preparation'),
         ('submitted', 'Submitted'),
         ('decision_received', 'Decision Received'),
@@ -115,6 +116,8 @@ class Application(models.Model):
     STATUS_CHOICES = [
         ('draft', 'Draft'),
         ('audit_pending', 'Audit Pending'),
+        ('pending_quote', 'Pending Quote'),
+        ('quoted', 'Quoted'),
         ('submitted', 'Submitted'),
         ('under_review', 'Under Review'),
         ('correction_requested', 'Correction Requested'),
@@ -124,6 +127,14 @@ class Application(models.Model):
         ('payment_pending', 'Payment Pending'),
         ('paid', 'Paid'),
         ('completed', 'Completed'),
+    ]
+
+    QUOTE_STATUS_CHOICES = [
+        ('PENDING_QUOTE', 'Pending Quote'),
+        ('QUOTED', 'Quoted'),
+        ('QUOTE_ACCEPTED', 'Quote Accepted'),
+        ('PAID', 'Paid'),
+        ('EXPIRED', 'Expired'),
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='applications')
@@ -166,6 +177,12 @@ class Application(models.Model):
     service_total_pence = models.PositiveIntegerField(default=0)
     audit_credit_pence = models.PositiveIntegerField(default=1500)
     amount_due_pence = models.PositiveIntegerField(default=0)
+    quoted_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    quote_amount_pence = models.PositiveIntegerField(null=True, blank=True)
+    quote_notes = models.TextField(blank=True)
+    quote_status = models.CharField(max_length=20, choices=QUOTE_STATUS_CHOICES, default='PENDING_QUOTE')
+    quote_set_at = models.DateTimeField(null=True, blank=True)
+    quote_expires_at = models.DateTimeField(null=True, blank=True)
     full_payment_order_id = models.CharField(max_length=255, blank=True)
     full_payment_id = models.CharField(max_length=255, blank=True)
     full_payment_status = models.CharField(max_length=50, choices=PAYMENT_TRACKING_CHOICES, default='pending')
@@ -947,6 +964,10 @@ class StaffUser(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     last_login = models.DateTimeField(null=True, blank=True)
     last_login_ip = models.GenericIPAddressField(null=True, blank=True)
+    last_activity = models.DateTimeField(null=True, blank=True)
+    failed_login_attempts = models.PositiveIntegerField(default=0)
+    is_locked = models.BooleanField(default=False)
+    locked_at = models.DateTimeField(null=True, blank=True)
     reset_token = models.CharField(max_length=255, blank=True)
     reset_token_expires = models.DateTimeField(null=True, blank=True)
 
@@ -998,8 +1019,14 @@ class StaffUser(models.Model):
 
 
 class StaffLoginOTP(models.Model):
+    ACTION_TYPE_CHOICES = [
+        ("LOGIN", "Login"),
+        ("SENSITIVE_ACTION", "Sensitive Action"),
+    ]
+
     staff_user = models.ForeignKey(StaffUser, on_delete=models.CASCADE, related_name="login_otps")
     otp_code = models.CharField(max_length=6)
+    action_type = models.CharField(max_length=20, choices=ACTION_TYPE_CHOICES, default="LOGIN")
     expires_at = models.DateTimeField()
     is_used = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -1053,3 +1080,150 @@ class StaffAuditLog(models.Model):
     def __str__(self):
         staff_identifier = self.staff_user.username if self.staff_user else "unknown"
         return f"{self.action} by {staff_identifier}"
+
+
+class StaffPerformanceLog(models.Model):
+    ACTION_TYPE_CHOICES = [
+        ("audit", "Audit"),
+        ("form_fill", "Form Fill"),
+        ("document_review", "Document Review"),
+        ("correction", "Correction"),
+        ("submission", "Submission"),
+    ]
+
+    CORRECTION_CAUSE_CHOICES = [
+        ("staff_error", "Staff Error"),
+        ("customer_error", "Customer Error"),
+    ]
+
+    staff = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="performance_logs",
+    )
+    application = models.ForeignKey(
+        Application,
+        on_delete=models.CASCADE,
+        related_name="staff_performance_logs",
+    )
+    action_type = models.CharField(max_length=30, choices=ACTION_TYPE_CHOICES)
+    timestamp = models.DateTimeField(auto_now_add=True)
+    was_accurate = models.BooleanField(default=True)
+    sla_deadline = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    correction_cause = models.CharField(
+        max_length=30,
+        choices=CORRECTION_CAUSE_CHOICES,
+        null=True,
+        blank=True,
+    )
+    notes = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "staff_performance_logs"
+        verbose_name_plural = "Staff Performance Logs"
+        ordering = ["-timestamp", "-id"]
+        indexes = [
+            models.Index(fields=["staff", "-timestamp"]),
+            models.Index(fields=["application", "-timestamp"]),
+            models.Index(fields=["action_type", "-timestamp"]),
+            models.Index(fields=["correction_cause", "-timestamp"]),
+        ]
+
+    def __str__(self):
+        return f"{self.staff.username} {self.action_type} {self.application.reference_number}"
+
+
+class StaffAccuracySnapshot(models.Model):
+    staff = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="accuracy_snapshots",
+    )
+    snapshot_date = models.DateField()
+    audit_accuracy = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    form_fill_accuracy = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    sla_compliance = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    correction_rate_score = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    overall_accuracy = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    badge = models.CharField(max_length=30, default="Needs Improvement")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "staff_accuracy_snapshots"
+        verbose_name_plural = "Staff Accuracy Snapshots"
+        ordering = ["-snapshot_date", "-overall_accuracy"]
+        unique_together = ["staff", "snapshot_date"]
+        indexes = [
+            models.Index(fields=["snapshot_date", "-overall_accuracy"]),
+            models.Index(fields=["staff", "-snapshot_date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.staff.username} accuracy {self.snapshot_date}"
+
+
+class AdminAlert(models.Model):
+    ALERT_TYPE_CHOICES = [
+        ("sla_breach", "SLA Breach"),
+        ("payment_pending", "Payment Pending"),
+        ("security", "Security"),
+        ("security_breach", "Security Breach"),
+        ("correction", "Correction"),
+        ("follow_up_required", "Follow Up Required"),
+        ("lead_converted", "Lead Converted"),
+        ("staff_idle", "Staff Idle"),
+        ("system", "System"),
+    ]
+
+    SEVERITY_CHOICES = [
+        ("critical", "Critical"),
+        ("high", "High"),
+        ("medium", "Medium"),
+        ("low", "Low"),
+    ]
+
+    STATUS_CHOICES = [
+        ("open", "Open"),
+        ("acknowledged", "Acknowledged"),
+        ("resolved", "Resolved"),
+        ("dismissed", "Dismissed"),
+    ]
+
+    key = models.CharField(max_length=255, unique=True)
+    alert_type = models.CharField(max_length=30, choices=ALERT_TYPE_CHOICES, default="system")
+    severity = models.CharField(max_length=20, choices=SEVERITY_CHOICES, default="medium")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="open")
+    title = models.CharField(max_length=255)
+    message = models.TextField(blank=True)
+    source_reference = models.CharField(max_length=120, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    occurrences = models.PositiveIntegerField(default=1)
+    first_seen_at = models.DateTimeField(default=timezone.now)
+    last_seen_at = models.DateTimeField(default=timezone.now)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.ForeignKey(
+        StaffUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="resolved_admin_alerts",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "admin_alerts"
+        verbose_name_plural = "Admin Alerts"
+        ordering = ["-last_seen_at", "-created_at"]
+        indexes = [
+            models.Index(fields=["status", "-last_seen_at"]),
+            models.Index(fields=["alert_type", "severity"]),
+        ]
+
+    def __str__(self):
+        return f"{self.get_severity_display()} - {self.title} ({self.status})"

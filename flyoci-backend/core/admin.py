@@ -1,4 +1,6 @@
+from django import forms
 from django.contrib import admin
+from core.services.passport_quote_service import send_passport_quote_dashboard_email
 from .models import (
     User, Service, Application, Document, AuditReport,
     AuditFinding, Order, Payment, SupportTicket, Testimonial,
@@ -26,10 +28,38 @@ class ServiceAdmin(admin.ModelAdmin):
 
 @admin.register(Application)
 class ApplicationAdmin(admin.ModelAdmin):
-    list_display = ('reference_number', 'user', 'service', 'application_status', 'application_date')
-    list_filter = ('application_status', 'service', 'application_date')
+    class ApplicationAdminForm(forms.ModelForm):
+        quoted_fee = forms.DecimalField(required=False, label="Set Quote Fee (£)", decimal_places=2, max_digits=10)
+
+        class Meta:
+            model = Application
+            fields = "__all__"
+
+    form = ApplicationAdminForm
+    list_display = ('reference_number', 'user', 'service', 'application_status', 'quote_status', 'quoted_fee', 'application_date')
+    list_filter = ('application_status', 'quote_status', 'service', 'application_date')
     search_fields = ('reference_number', 'user__email')
     readonly_fields = ('created_at', 'updated_at', 'reference_number')
+
+    def save_model(self, request, obj, form, change):
+        previous_quoted_fee = None
+        if change and obj.pk:
+            previous_quoted_fee = (
+                Application.objects.filter(pk=obj.pk)
+                .values_list("quoted_fee", flat=True)
+                .first()
+            )
+
+        is_passport_case = (getattr(getattr(obj, "service", None), "service_type", "") or "").strip().lower() == "passport_renewal"
+        quote_was_updated = previous_quoted_fee != obj.quoted_fee and obj.quoted_fee is not None
+
+        if is_passport_case and obj.quoted_fee is not None:
+            obj.quote_status = "QUOTED"
+
+        super().save_model(request, obj, form, change)
+
+        if is_passport_case and quote_was_updated:
+            send_passport_quote_dashboard_email(obj)
 
 
 @admin.register(Document)

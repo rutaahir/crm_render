@@ -1,0 +1,70 @@
+"""Celery tasks for scheduled backend jobs."""
+
+from __future__ import annotations
+
+import logging
+
+try:
+    from celery import shared_task
+except Exception:  # pragma: no cover - keeps runtime safe if Celery isn't installed
+    def shared_task(*_args, **_kwargs):
+        def _decorator(fn):
+            return fn
+
+        return _decorator
+
+from core.accuracy import save_daily_accuracy_snapshots
+from core.services.lead_service import scan_follow_up_alerts, scan_unconverted_leads
+from core.services.passport_quote_service import expire_passport_quotes
+from core.services.security_service import scan_idle_staff
+
+logger = logging.getLogger(__name__)
+
+
+def _run_task(task_name: str, runner) -> dict:
+    """Execute a scheduled job and keep the worker alive if it fails."""
+    try:
+        return runner()
+    except Exception:
+        logger.exception("Scheduled task failed: %s", task_name)
+        return {"status": "failed", "task": task_name}
+
+
+@shared_task(name="core.generate_all_snapshots_task")
+def generate_all_snapshots_task() -> dict:
+    """Generate the daily accuracy snapshots."""
+    def _runner() -> dict:
+        snapshots = save_daily_accuracy_snapshots(snapshot_day=None)
+        return {"snapshots_saved": len(snapshots)}
+
+    return _run_task("generate_all_snapshots_task", _runner)
+
+
+@shared_task(name="core.run_idle_check_task")
+def run_idle_check_task() -> dict:
+    """Scan staff accounts for inactivity and create idle alerts."""
+    return _run_task("run_idle_check_task", lambda: {"results": scan_idle_staff()})
+
+
+@shared_task(name="core.run_followup_check_task")
+def run_followup_check_task() -> dict:
+    """Scan applications for follow-up alerts after customer inactivity."""
+    return _run_task("run_followup_check_task", lambda: {"results": scan_follow_up_alerts()})
+
+
+@shared_task(name="core.run_lead_check_task")
+def run_lead_check_task() -> dict:
+    """Scan lead conversions and return a placeholder result for Beat coverage."""
+    return _run_task("run_lead_check_task", lambda: {"results": scan_unconverted_leads()})
+
+
+@shared_task(name="core.recalculate_staff_accuracy_daily")
+def recalculate_staff_accuracy_daily() -> dict:
+    """Backward-compatible alias for the daily accuracy snapshot job."""
+    return generate_all_snapshots_task()
+
+
+@shared_task(name="core.expire_passport_quotes_task")
+def expire_passport_quotes_task() -> dict:
+    """Expire quoted passport renewal applications past their validity window."""
+    return _run_task("expire_passport_quotes_task", expire_passport_quotes)

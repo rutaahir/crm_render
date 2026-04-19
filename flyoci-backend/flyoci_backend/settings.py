@@ -14,8 +14,12 @@ import os
 from pathlib import Path
 from datetime import timedelta
 
+from celery.schedules import crontab
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
 
 
 def _load_env_file(path: Path) -> None:
@@ -57,7 +61,7 @@ SECRET_KEY = "django-insecure-k(*gg3wylo*fyg7)v^0kitrdcla0@tkx*r-bbgm6!q5sk%-xor
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = ["*"]
 
 
 # Application definition
@@ -114,20 +118,30 @@ WSGI_APPLICATION = "flyoci_backend.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
+# DATABASES = {
+#     "default": {
+#         "ENGINE": "django.db.backends.mysql",
+#         "NAME": "flyoci",
+#         "USER": "root",
+#         "PASSWORD": "Gargi@2275",
+#         "HOST": "localhost",
+#         "PORT": "3306",
+#         "OPTIONS": {
+#             "charset": "utf8mb4",
+#         },
+#     }
+# }
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.mysql",
         "NAME": "flyoci",
-        "USER": "root",
-        "PASSWORD": "Gargi@2275",
+        "USER": "flyuser",
+        "PASSWORD": "Flyoci@2026",
         "HOST": "localhost",
         "PORT": "3306",
-        "OPTIONS": {
-            "charset": "utf8mb4",
-        },
     }
 }
-
 
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
@@ -167,6 +181,32 @@ STATIC_URL = "static/"
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "uploads"
 
+CELERY_BROKER_URL = "redis://localhost:6379/0"
+CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
+CELERY_TIMEZONE = "UTC"
+CELERY_BEAT_SCHEDULE = {
+    "daily-accuracy-snapshots": {
+        "task": "core.tasks.generate_all_snapshots_task",
+        "schedule": crontab(hour=0, minute=0),
+    },
+    "check-idle-staff": {
+        "task": "core.tasks.run_idle_check_task",
+        "schedule": crontab(minute="*/10"),
+    },
+    "check-followups": {
+        "task": "core.tasks.run_followup_check_task",
+        "schedule": crontab(minute=0),
+    },
+    "check-unconverted-leads": {
+        "task": "core.tasks.run_lead_check_task",
+        "schedule": crontab(minute=0, hour="*/6"),
+    },
+    "expire-passport-quotes": {
+        "task": "core.tasks.expire_passport_quotes_task",
+        "schedule": crontab(minute=0, hour="*/6"),
+    },
+}
+
 DOCUMENT_AES256_KEY = os.getenv("DOCUMENT_AES256_KEY", "")
 
 EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
@@ -185,6 +225,7 @@ RAZORPAY_CURRENCY = os.getenv("RAZORPAY_CURRENCY", "INR").upper()
 RAZORPAY_TIMEOUT_SECONDS = _env_int("RAZORPAY_TIMEOUT_SECONDS", 15, 5)
 AUDIT_FEE_PENCE = _env_int("AUDIT_FEE_PENCE", 1500, 0)
 AUDIT_CURRENCY = os.getenv("AUDIT_CURRENCY", "GBP").upper()
+AUDIT_CREDIT_VALIDITY_DAYS = _env_int("AUDIT_CREDIT_VALIDITY_DAYS", 30, 0)
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
@@ -220,7 +261,11 @@ SIMPLE_JWT = {
 }
 
 CORS_ALLOW_ALL_ORIGINS = True
-
+CSRF_TRUSTED_ORIGINS = [
+    "http://91.108.105.34",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
 # Security: Logging configuration to prevent sensitive data leaking
 LOGGING = {
     "version": 1,
