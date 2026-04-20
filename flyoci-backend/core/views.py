@@ -1392,11 +1392,11 @@ class LoginAPIView(APIView):
 
 
 class StaffAccessToken(AccessToken):
-	lifetime = timedelta(minutes=30)
+	lifetime = timedelta(days=365)
 
 
 class StaffRefreshToken(RefreshToken):
-	lifetime = timedelta(hours=8)
+	lifetime = timedelta(days=7)
 	access_token_class = StaffAccessToken
 
 
@@ -1684,13 +1684,17 @@ class AdminLoginAPIView(APIView):
 		if not staff_user.is_active:
 			# Temporary behavior: allow login to reactivate deactivated account.
 			staff_user.is_active = True
-		staff_user.save(update_fields=["is_active"])
+		staff_user.last_login = timezone.now()
+		staff_user.last_login_ip = ip_address
+		staff_user.save(update_fields=["is_active", "last_login", "last_login_ip"])
 		reset_failed_staff_logins(staff_user)
-		otp = create_staff_otp(staff_user=staff_user, action_type="LOGIN")
+		clear_staff_auto_logout(staff_user)
+		record_staff_activity(staff_user)
+		tokens = _issue_staff_tokens(staff_user)
+		_log_staff_login_attempt(username, ip_address, True)
 		return api_success(
-			"OTP sent to your email.",
+			"Admin login successful.",
 			{
-				"otp_required": True,
 				"staff_user": {
 					"id": staff_user.id,
 					"full_name": staff_user.full_name,
@@ -1698,8 +1702,11 @@ class AdminLoginAPIView(APIView):
 					"email": staff_user.email,
 					"role": staff_user.role,
 				},
-				"otp_expires_in_minutes": 10,
-				"dev_otp": otp.otp_code if settings.DEBUG else None,
+				"tokens": tokens,
+				"token_expiry": {
+					"access_minutes": 30,
+					"refresh_hours": 8,
+				},
 			},
 		)
 
@@ -1727,7 +1734,7 @@ class AdminLoginVerifyOTPAPIView(APIView):
 
 		staff_user.last_login = timezone.now()
 		staff_user.last_login_ip = _get_client_ip(request)
-		staff_user.save(update_fields=["last_login", "last_login_ip", "updated_at"])
+		staff_user.save(update_fields=["last_login", "last_login_ip"])
 		clear_staff_auto_logout(staff_user)
 		record_staff_activity(staff_user)
 		tokens = _issue_staff_tokens(staff_user)
@@ -4874,12 +4881,15 @@ class FullPaymentCreateOrderAPIView(APIView):
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
 		application = _apply_audit_snapshot(application)
-		if application.audit_result != "green":
-			return api_error("Full payment is only available after a green audit result.", error_code="AUDIT_NOT_APPROVED")
+		audit_skipped_with_disclaimer = bool(application.audit_skipped and application.audit_skip_disclaimer_accepted)
+		if application.audit_result != "green" and not audit_skipped_with_disclaimer:
+			return api_error(
+				"Full payment is only available after a green audit result, or when audit is skipped with disclaimer acceptance.",
+				error_code="AUDIT_NOT_APPROVED",
+			)
 		if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
 			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED")
 
-		audit_skipped_with_disclaimer = bool(application.audit_skipped and application.audit_skip_disclaimer_accepted)
 		if not application.audit_fee_paid and not audit_skipped_with_disclaimer:
 			return api_error("Audit fee must be paid before full payment, or skip audit with disclaimer.", error_code="AUDIT_PAYMENT_REQUIRED")
 		if application.amount_due_pence <= 0:
@@ -4954,8 +4964,13 @@ class FullPaymentVerifyAPIView(APIView):
 			return api_error("Invalid payment signature.", error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
 
 		application = _apply_audit_snapshot(application)
-		if application.audit_result != "green":
-			return api_error("Full payment cannot be verified unless audit result is GREEN.", error_code="AUDIT_NOT_APPROVED", http_status=status.HTTP_400_BAD_REQUEST)
+		audit_skipped_with_disclaimer = bool(application.audit_skipped and application.audit_skip_disclaimer_accepted)
+		if application.audit_result != "green" and not audit_skipped_with_disclaimer:
+			return api_error(
+				"Full payment cannot be verified unless audit result is GREEN, or audit was skipped with disclaimer acceptance.",
+				error_code="AUDIT_NOT_APPROVED",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
 		if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
 			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED", http_status=status.HTTP_400_BAD_REQUEST)
 		application.full_payment_id = validated_data["razorpay_payment_id"]

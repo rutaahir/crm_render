@@ -118,30 +118,30 @@ WSGI_APPLICATION = "flyoci_backend.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-# DATABASES = {
-#     "default": {
-#         "ENGINE": "django.db.backends.mysql",
-#         "NAME": "flyoci",
-#         "USER": "root",
-#         "PASSWORD": "Gargi@2275",
-#         "HOST": "localhost",
-#         "PORT": "3306",
-#         "OPTIONS": {
-#             "charset": "utf8mb4",
-#         },
-#     }
-# }
-
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.mysql",
         "NAME": "flyoci",
-        "USER": "flyuser",
-        "PASSWORD": "Flyoci@2026",
+        "USER": "root",
+        "PASSWORD": "Gargi@2275",
         "HOST": "localhost",
         "PORT": "3306",
+        "OPTIONS": {
+            "charset": "utf8mb4",
+        },
     }
 }
+
+# DATABASES = {
+#     "default": {
+#         "ENGINE": "django.db.backends.mysql",
+#         "NAME": "flyoci",
+#         "USER": "flyuser",
+#         "PASSWORD": "Flyoci@2026",
+#         "HOST": "localhost",
+#         "PORT": "3306",
+#     }
+# }
 
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators

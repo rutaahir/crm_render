@@ -104,7 +104,7 @@ def create_security_breach_alert(staff_user: StaffUser, ip_address: str | None) 
 def register_failed_staff_login(staff_user: StaffUser, ip_address: str | None) -> bool:
     """Increment failed staff login attempts and lock the account when needed."""
     staff_user.failed_login_attempts = (staff_user.failed_login_attempts or 0) + 1
-    updates = ["failed_login_attempts", "updated_at"]
+    updates = ["failed_login_attempts"]
     locked = False
     if staff_user.failed_login_attempts >= STAFF_LOCKOUT_THRESHOLD:
         staff_user.is_locked = True
@@ -122,7 +122,7 @@ def register_failed_staff_login(staff_user: StaffUser, ip_address: str | None) -
 def reset_failed_staff_logins(staff_user: StaffUser) -> None:
     """Clear failed login counters for a staff user after successful authentication."""
     staff_user.failed_login_attempts = 0
-    staff_user.save(update_fields=["failed_login_attempts", "updated_at"])
+    staff_user.save(update_fields=["failed_login_attempts"])
 
 
 def unlock_staff_account(*, staff_user: StaffUser, unlocked_by: StaffUser, ip_address: str | None = None) -> None:
@@ -130,7 +130,7 @@ def unlock_staff_account(*, staff_user: StaffUser, unlocked_by: StaffUser, ip_ad
     staff_user.is_locked = False
     staff_user.locked_at = None
     staff_user.failed_login_attempts = 0
-    staff_user.save(update_fields=["is_locked", "locked_at", "failed_login_attempts", "updated_at"])
+    staff_user.save(update_fields=["is_locked", "locked_at", "failed_login_attempts"])
     StaffAuditLog.objects.create(
         staff_user=unlocked_by,
         action="unlock_staff_account",
