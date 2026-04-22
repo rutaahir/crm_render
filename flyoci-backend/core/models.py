@@ -570,6 +570,8 @@ class Task(models.Model):
         return f"Task - {self.task_type} for {self.application.reference_number}"
 
 
+
+
 class InternalChat(models.Model):
     application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name='internal_chats')
     sent_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='sent_chats')
@@ -1019,6 +1021,8 @@ class StaffUser(models.Model):
 
     def get_username(self) -> str:
         return self.username
+
+
 
 
 class StaffLoginOTP(models.Model):
