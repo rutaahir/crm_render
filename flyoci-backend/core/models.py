@@ -517,6 +517,8 @@ class Lead(models.Model):
         return f"Lead - {self.full_name or self.email}"
 
 
+
+
 class Task(models.Model):
     TASK_TYPE_CHOICES = [
         ('audit', 'Audit'),
@@ -545,6 +547,7 @@ class Task(models.Model):
     application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name='tasks')
     assigned_to = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_tasks')
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_tasks')
+    assigned_staff = models.ForeignKey('StaffUser', on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_tasks')
     task_type = models.CharField(max_length=50, choices=TASK_TYPE_CHOICES)
     description = models.TextField()
     status = models.CharField(max_length=50, choices=STATUS_CHOICES, default='new')

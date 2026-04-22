@@ -16,6 +16,7 @@ from core.models import (
     Service,
     StaffUser,
     SupportTicket,
+    Task,
     Testimonial,
     User,
 )
@@ -475,6 +476,74 @@ class AuditSkipSerializer(serializers.Serializer):
         if not value:
             raise serializers.ValidationError("Risk disclaimer must be accepted to skip audit.")
         return value
+
+
+class TaskSerializer(serializers.ModelSerializer):
+    assigned_staff_name = serializers.CharField(source='assigned_staff.full_name', read_only=True)
+    assigned_staff_id = serializers.IntegerField(source='assigned_staff.id', read_only=True)
+    application_reference = serializers.CharField(source='application.reference_number', read_only=True)
+
+    class Meta:
+        model = Task
+        fields = [
+            'id',
+            'application',
+            'application_reference',
+            'assigned_to',
+            'assigned_staff',
+            'assigned_staff_id',
+            'assigned_staff_name',
+            'created_by',
+            'task_type',
+            'description',
+            'status',
+            'priority',
+            'deadline',
+            'sla_hours',
+            'time_taken_minutes',
+            'completed_at',
+            'is_sla_breached',
+            'completion_notes',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'assigned_to',
+            'created_by',
+            'created_at',
+            'updated_at',
+        ]
+
+
+class TaskListSerializer(serializers.ModelSerializer):
+    assigned_staff_name = serializers.CharField(source='assigned_staff.full_name', read_only=True)
+    assigned_staff_role = serializers.CharField(source='assigned_staff.role', read_only=True)
+    application_reference = serializers.CharField(source='application.reference_number', read_only=True)
+    customer_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Task
+        fields = [
+            'id',
+            'application',
+            'application_reference',
+            'assigned_staff',
+            'assigned_staff_name',
+            'assigned_staff_role',
+            'customer_name',
+            'task_type',
+            'status',
+            'priority',
+            'deadline',
+            'created_at',
+        ]
+
+    def get_customer_name(self, obj):
+        first_name = (getattr(obj.application.user, "first_name", "") or "").strip()
+        last_name = (getattr(obj.application.user, "last_name", "") or "").strip()
+        full_name = f"{first_name} {last_name}".strip()
+        return full_name or getattr(obj.application.user, "email", "") or f"Customer {obj.application.user_id}"
 
 
 class FullPaymentCreateOrderSerializer(serializers.Serializer):

@@ -81,9 +81,14 @@ class StaffJWTAuthentication(JWTAuthentication):
         staff_user = StaffUser.objects.filter(id=staff_user_id, is_active=True).first()
         if not staff_user:
             raise AuthenticationFailed("Staff user not found or inactive.")
-        if staff_user.is_locked:
+        if staff_user.is_locked and staff_user.role != "admin":
             raise AuthenticationFailed("Staff user account is locked.")
-        if is_staff_auto_logged_out(staff_user):
+        if staff_user.is_locked and staff_user.role == "admin":
+            staff_user.is_locked = False
+            staff_user.locked_at = None
+            staff_user.failed_login_attempts = 0
+            staff_user.save(update_fields=["is_locked", "locked_at", "failed_login_attempts"])
+        if staff_user.role != "admin" and is_staff_auto_logged_out(staff_user):
             raise AuthenticationFailed("Session expired due to inactivity.")
 
         record_staff_activity(staff_user)

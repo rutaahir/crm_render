@@ -20,9 +20,11 @@ from core.evisa import (
 from core.views import (
     AdminAlertListAPIView,
     AdminAlertStatusAPIView,
+    AdminCustomerDetailAPIView,
     AdminLoginAPIView,
     AdminLoginVerifyOTPAPIView,
     AdminDashboardOverviewAPIView,
+    AdminSearchAPIView,
     AdminStaffCreateAPIView,
     AdminStaffDeleteAPIView,
     AdminStaffDeactivateAPIView,
@@ -103,6 +105,12 @@ from core.views import (
     VerifyLoginOTPAPIView,
     VerifySensitiveActionOTPAPIView,
     VerifyForgotPasswordOTPAPIView,
+    TaskListAPIView,
+    TaskDetailAPIView,
+    TaskAssignStaffAPIView,
+    TaskAutoAssignAPIView,
+    AdminTaskAssignDirectAPIView,
+   
 )
 
 urlpatterns = [
@@ -206,4 +214,11 @@ urlpatterns = [
     path("auth/magic-link/verify/", MagicLinkVerifyAPIView.as_view(), name="auth-magic-link-verify"),
     path("cookies/consent/", CookieConsentView.as_view(), name="cookies-consent"),
     path("cookies/policy/", CookieConsentPolicyView.as_view(), name="cookies-policy"),
+    path("tasks/", TaskListAPIView.as_view(), name="tasks-list"),
+    path("tasks/<int:task_id>/", TaskDetailAPIView.as_view(), name="tasks-detail"),
+    path("tasks/assign/", TaskAssignStaffAPIView.as_view(), name="tasks-assign-staff"),
+    path("tasks/auto-assign/", TaskAutoAssignAPIView.as_view(), name="tasks-auto-assign"),
+    path("admin/tasks/assign-direct/", AdminTaskAssignDirectAPIView.as_view(), name="admin-tasks-assign-direct"),
+    path("admin/search/", AdminSearchAPIView.as_view()),
+    path("admin/customers/<int:id>/", AdminCustomerDetailAPIView.as_view()),
 ]

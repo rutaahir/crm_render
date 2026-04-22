@@ -19,6 +19,7 @@ from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.core.validators import validate_email
 from django.db import transaction
+from django.db.models import Q
 from django.db.models import Max
 from django.utils import timezone
 from rest_framework import permissions, status
@@ -27,7 +28,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from core.models import Application, Document, Order, Payment, Service, User
+from core.models import Application, Document, Order, Payment, Service, Task, User
 
 
 ALLOWED_VISA_DURATIONS = {"1-Year", "5-Year"}
@@ -37,6 +38,7 @@ OTP_EXPIRY_MINUTES = settings.OTP_EXPIRY_MINUTES
 OTP_RESEND_COOLDOWN_MINUTES = settings.OTP_RESEND_COOLDOWN_MINUTES
 MAX_EMAIL_OTP_RESENDS = settings.MAX_EMAIL_OTP_RESENDS
 MAGIC_LINK_EXPIRY_MINUTES = 10
+PENDING_TASK_STATUSES = ["new", "in_progress", "blocked"]
 
 
 def otp_timing_data():
@@ -117,6 +119,31 @@ def api_error(message, error_code="BAD_REQUEST", http_status=status.HTTP_400_BAD
         },
         status=http_status,
     )
+
+
+def _cancel_open_correction_followup_tasks(application: Application, reason: str) -> int:
+    now_ts = timezone.now()
+    tasks_to_cancel = Task.objects.filter(
+        application=application,
+        status__in=PENDING_TASK_STATUSES,
+    ).filter(
+        Q(description__icontains="[auto_task:correction-reminder:")
+        | Q(description__icontains="[auto_task:correction-escalation:")
+    )
+
+    count = tasks_to_cancel.count()
+    if not count:
+        return 0
+
+    for task in tasks_to_cancel:
+        notes = (task.completion_notes or "").strip()
+        task.completion_notes = f"{notes}\n{reason}".strip() if notes else reason
+        task.status = "cancelled"
+        task.completed_at = now_ts
+        task.updated_at = now_ts
+        task.save(update_fields=["completion_notes", "status", "completed_at", "updated_at"])
+
+    return count
 
 
 def mask_email(email: str) -> str:
@@ -219,7 +246,6 @@ def send_magic_link_email(recipient_email: str, case_number: str, magic_link_tok
     frontend_base_url = _frontend_base_url()
 
     magic_link_url = f"{frontend_base_url}/track?magic={magic_link_token}&case={case_number}"
-    resume_link_url = f"{frontend_base_url}/indian-e-visa?magic={magic_link_token}&case={case_number}&resume=1"
     subject = f"FlyOCI Magic Login Link - {case_number}"
     message = f"""
 Dear Applicant,
@@ -229,8 +255,6 @@ You requested a passwordless login link for your application: {case_number}
 Magic link URL (tracking dashboard):
 {magic_link_url}
 
-Resume application:
-{resume_link_url}
 
 This link remains valid until it expires.
 
@@ -1376,6 +1400,11 @@ class EVisaUploadDocumentsAPIView(APIView):
             ]
         )
 
+        _cancel_open_correction_followup_tasks(
+            app,
+            reason="Auto-cancelled: customer re-uploaded documents.",
+        )
+
         return api_success(
             "Documents uploaded and encrypted successfully.",
             {
@@ -1460,6 +1489,11 @@ class EVisaCorrectionResubmitAPIView(APIView):
                 "kanban_stage",
                 "updated_at",
             ]
+        )
+
+        _cancel_open_correction_followup_tasks(
+            app,
+            reason="Auto-cancelled: customer re-uploaded documents.",
         )
 
         return api_success(

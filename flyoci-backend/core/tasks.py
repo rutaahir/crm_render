@@ -68,3 +68,15 @@ def recalculate_staff_accuracy_daily() -> dict:
 def expire_passport_quotes_task() -> dict:
     """Expire quoted passport renewal applications past their validity window."""
     return _run_task("expire_passport_quotes_task", expire_passport_quotes)
+
+
+@shared_task(name="core.refresh_system_alerts_task")
+def refresh_system_alerts_task() -> dict:
+    """Refresh SLA/payment/correction alerts and customer reminder escalations."""
+    def _runner() -> dict:
+        from core.views import _refresh_system_admin_alerts  # Imported lazily to avoid circular startup issues.
+
+        _refresh_system_admin_alerts()
+        return {"status": "ok"}
+
+    return _run_task("refresh_system_alerts_task", _runner)

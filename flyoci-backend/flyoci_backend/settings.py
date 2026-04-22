@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 import os
+import json
 from pathlib import Path
 from datetime import timedelta
 
@@ -47,6 +48,17 @@ def _env_int(name: str, default: int, min_value: int = 0) -> int:
     except (TypeError, ValueError):
         return default
     return max(min_value, parsed)
+
+
+def _env_json(name: str, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return default
+    return parsed
 
 
 _load_env_file(BASE_DIR / ".env")
@@ -118,30 +130,30 @@ WSGI_APPLICATION = "flyoci_backend.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.mysql",
-        "NAME": "flyoci",
-        "USER": "root",
-        "PASSWORD": "Gargi@2275",
-        "HOST": "localhost",
-        "PORT": "3306",
-        "OPTIONS": {
-            "charset": "utf8mb4",
-        },
-    }
-}
-
 # DATABASES = {
 #     "default": {
 #         "ENGINE": "django.db.backends.mysql",
 #         "NAME": "flyoci",
-#         "USER": "flyuser",
-#         "PASSWORD": "Flyoci@2026",
+#         "USER": "root",
+#         "PASSWORD": "Gargi@2275",
 #         "HOST": "localhost",
 #         "PORT": "3306",
+#         "OPTIONS": {
+#             "charset": "utf8mb4",
+#         },
 #     }
 # }
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": "flyoci",
+        "USER": "flyuser",
+        "PASSWORD": "Flyoci@2026",
+        "HOST": "localhost",
+        "PORT": "3306",
+    }
+}
 
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
@@ -205,6 +217,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "core.tasks.expire_passport_quotes_task",
         "schedule": crontab(minute=0, hour="*/6"),
     },
+    "refresh-system-alerts": {
+        "task": "core.tasks.refresh_system_alerts_task",
+        "schedule": crontab(minute="*/30"),
+    },
 }
 
 DOCUMENT_AES256_KEY = os.getenv("DOCUMENT_AES256_KEY", "")
@@ -226,6 +242,22 @@ RAZORPAY_TIMEOUT_SECONDS = _env_int("RAZORPAY_TIMEOUT_SECONDS", 15, 5)
 AUDIT_FEE_PENCE = _env_int("AUDIT_FEE_PENCE", 1500, 0)
 AUDIT_CURRENCY = os.getenv("AUDIT_CURRENCY", "GBP").upper()
 AUDIT_CREDIT_VALIDITY_DAYS = _env_int("AUDIT_CREDIT_VALIDITY_DAYS", 30, 0)
+SLA_STAGE_ALERT_HOURS = _env_json(
+    "SLA_STAGE_ALERT_HOURS",
+    {
+        "oci": {"audit": 4, "document_review": 24, "submission": 48},
+        "passport": {"audit": 4, "document_review": 24, "submission": 48},
+        "evisa": {"audit": 4, "document_review": 24, "submission": 48},
+    },
+)
+CORRECTION_REMINDER_HOURS = _env_json(
+    "CORRECTION_REMINDER_HOURS",
+    {
+        "oci": [24, 48, 72],
+        "passport": [24, 48, 72],
+        "evisa": [24, 48, 72],
+    },
+)
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
@@ -241,14 +273,7 @@ REST_FRAMEWORK = {
     ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
-    "DEFAULT_THROTTLE_CLASSES": [
-        "rest_framework.throttling.AnonRateThrottle",
-        "rest_framework.throttling.UserRateThrottle"
-    ],
-    "DEFAULT_THROTTLE_RATES": {
-        "anon": "300/hour",      # Prevent scraping by anonymous users
-        "user": "2000/hour",    # Allow authenticated users higher limit
-    }
+    "DEFAULT_THROTTLE_CLASSES": [],
 }
 
 SIMPLE_JWT = {

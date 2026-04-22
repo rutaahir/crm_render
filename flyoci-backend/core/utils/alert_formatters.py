@@ -9,6 +9,9 @@ MAX_NOTIFICATION_LENGTH = 60
 ALERT_TYPE_LABEL_MAP = {
     "changed_status": "Stage Change",
     "login": "Staff Login",
+    "login_success": "Staff Login",
+    "login_failed": "Login Failed",
+    "account_locked": "Account Locked",
     "admin_alert_status_updated": "Alert Update",
     "payment_received": "Payment",
     "document_uploaded": "Document Upload",
@@ -138,11 +141,15 @@ def format_alert_message(alert: Any) -> str:
             return f"Application {reference} moved to {humanize(transition)}"
         return f"Application {reference} stage was updated"
 
-    if action_type == "login":
+    if action_type in {"login", "login_success", "login_failed"}:
         login_status = _safe_lower(metadata.get("status"))
-        if login_status == "failed":
+        if action_type == "login_failed" or login_status == "failed":
             return f"{actor} login attempt failed"
         return f"{actor} logged in successfully"
+
+    if action_type == "account_locked":
+        username = metadata.get("username") or actor
+        return f"{username} account locked after failed attempts"
 
     if action_type == "admin_alert_status_updated":
         alert_id = metadata.get("alert_id") or "Unknown"
@@ -173,8 +180,16 @@ def format_notification_message(alert: Any) -> str:
         message = f"{reference} - Moved to {humanize(next_stage)}"
         return _truncate_message(message)
 
-    if action_type == "login":
+    if action_type in {"login", "login_success", "login_failed"}:
+        login_status = _safe_lower(metadata.get("status"))
+        if action_type == "login_failed" or login_status == "failed":
+            username = metadata.get("username") or actor
+            return _truncate_message(f"{username} login failed")
         return _truncate_message(f"{actor} logged in")
+
+    if action_type == "account_locked":
+        username = metadata.get("username") or actor
+        return _truncate_message(f"{username} account locked")
 
     if action_type == "admin_alert_status_updated":
         return _truncate_message(f"Alert dismissed by {actor}")

@@ -106,6 +106,9 @@ def register_failed_staff_login(staff_user: StaffUser, ip_address: str | None) -
     staff_user.failed_login_attempts = (staff_user.failed_login_attempts or 0) + 1
     updates = ["failed_login_attempts"]
     locked = False
+    if staff_user.role == "admin":
+        staff_user.save(update_fields=updates)
+        return False
     if staff_user.failed_login_attempts >= STAFF_LOCKOUT_THRESHOLD:
         staff_user.is_locked = True
         staff_user.locked_at = timezone.now()
