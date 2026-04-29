@@ -144,6 +144,8 @@ WSGI_APPLICATION = "flyoci_backend.wsgi.application"
 #     }
 # }
 
+
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.mysql",

@@ -511,6 +511,7 @@ def _send_correction_requested_email(application: Application, reminder_hours: i
 	)
 
 
+
 def _ensure_review_task_and_ops_notification(application: Application) -> None:
 	required_types = set(_required_audit_document_types(application))
 	uploaded_types = set(application.documents.values_list("document_type", flat=True))
@@ -2508,46 +2509,93 @@ def _refresh_system_admin_alerts() -> None:
 				continue
 			key = f"correction:reminder:{app.id}:{marker}:{threshold}"
 			active_correction_reminder_keys.add(key)
-			if AdminAlert.objects.filter(key=key).exists():
+
+			# ✅ Save alert FIRST, then send email
+			severity = "critical" if threshold >= final_threshold else "medium"
+			alert, created = AdminAlert.objects.get_or_create(
+				key=key,
+				defaults={
+					"alert_type": "correction",
+					"severity": severity,
+					"status": "open",
+					"title": (
+						"Final correction notice sent"
+						if threshold >= final_threshold
+						else f"Correction reminder sent ({threshold}h)"
+					),
+					"message": (
+						f"Customer reminder sent for {app.reference_number}. "
+						f"No re-upload received after {threshold}h."
+					),
+					"source_reference": app.reference_number,
+					"metadata": {"application_id": app.id, "threshold_hours": threshold},
+					"occurrences": 1,
+					"first_seen_at": timezone.now(),
+					"last_seen_at": timezone.now(),
+				},
+			)
+
+			# ✅ Only send email if alert was just created
+			if not created:
 				continue
 
 			_send_correction_requested_email(app, reminder_hours=threshold)
-			severity = "critical" if threshold >= final_threshold else "medium"
-			_one_time_alert(
-				key=key,
-				alert_type="correction",
-				severity=severity,
-				title=(
-					"Final correction notice sent"
-					if threshold >= final_threshold
-					else f"Correction reminder sent ({threshold}h)"
-				),
-				message=(
-					f"Customer reminder sent for {app.reference_number}. "
-					f"No re-upload received after {threshold}h."
-				),
-				source_reference=app.reference_number,
-				metadata={"application_id": app.id, "threshold_hours": threshold},
-			)
 
 			if threshold >= final_threshold:
 				final_key = f"correction:ops-critical:{app.id}:{marker}"
 				active_correction_reminder_keys.add(final_key)
-				if not AdminAlert.objects.filter(key=final_key).exists():
-					_one_time_alert(
-						key=final_key,
-						alert_type="correction",
-						severity="critical",
-						title="Critical correction delay escalation",
-						message=(
-							f"{app.reference_number} has no re-upload after {final_threshold}h from correction request."
+				_, final_created = AdminAlert.objects.get_or_create(
+					key=final_key,
+					defaults={
+						"alert_type": "correction",
+						"severity": "critical",
+						"status": "open",
+						"title": "Critical correction delay escalation",
+						"message": (
+							f"{app.reference_number} has no re-upload after "
+							f"{final_threshold}h from correction request."
 						),
-						source_reference=app.reference_number,
-						metadata={"application_id": app.id, "notify_roles": ["ops_manager"]},
-					)
+						"source_reference": app.reference_number,
+						"metadata": {"application_id": app.id, "notify_roles": ["ops_manager"]},
+						"occurrences": 1,
+						"first_seen_at": timezone.now(),
+						"last_seen_at": timezone.now(),
+					},
+				)
 
 	_resolve_stale_admin_alerts("correction:reminder:", active_correction_reminder_keys)
 	_resolve_stale_admin_alerts("correction:ops-critical:", active_correction_reminder_keys)
+
+	# High priority overdue tasks alert
+	high_priority_overdue = Task.objects.filter(
+		priority__in=["high", "urgent"],
+		deadline__isnull=False,
+		deadline__lt=now_ts,
+	).exclude(status="completed")
+
+	high_priority_count = high_priority_overdue.count()
+	if high_priority_count > 0:
+		examples = list(
+				high_priority_overdue.values(
+					"id", "priority", "task_type", "deadline", "application__reference_number"
+				)[:5]
+			)
+		for ex in examples:
+			if ex.get("deadline"):
+				ex["deadline"] = ex["deadline"].isoformat()
+		_upsert_admin_alert(
+			key="tasks:high-priority-overdue",
+			alert_type="sla_breach",
+			severity="critical" if high_priority_count >= 3 else "high",
+			title="High priority tasks overdue",
+			message=f"{high_priority_count} high/urgent priority task(s) have passed their deadline.",
+			source_reference="tasks:high_priority",
+			metadata={"count": high_priority_count, "task_ids": examples},
+		)
+	else:
+		_resolve_stale_admin_alerts("tasks:", {"tasks:high-priority-overdue"})
+
+
 
 
 def _issue_staff_tokens(staff_user: StaffUser) -> dict:
@@ -2557,6 +2605,7 @@ def _issue_staff_tokens(staff_user: StaffUser) -> dict:
 	refresh["username"] = staff_user.username
 	refresh["email"] = staff_user.email
 	refresh["role"] = staff_user.role
+	refresh["access_scope"] = staff_user.access_scope
 	refresh["user_type"] = "staff"
 
 	access = refresh.access_token
@@ -2565,6 +2614,7 @@ def _issue_staff_tokens(staff_user: StaffUser) -> dict:
 	access["username"] = staff_user.username
 	access["email"] = staff_user.email
 	access["role"] = staff_user.role
+	access["access_scope"] = staff_user.access_scope
 	access["user_type"] = "staff"
 
 	return {
@@ -2638,6 +2688,7 @@ class AdminLoginAPIView(APIView):
 					"username": staff_user.username,
 					"email": staff_user.email,
 					"role": staff_user.role,
+					"access_scope": staff_user.access_scope,
 				},
 				"tokens": tokens,
 				"token_expiry": {
@@ -2687,6 +2738,7 @@ class AdminLoginVerifyOTPAPIView(APIView):
 					"username": staff_user.username,
 					"email": staff_user.email,
 					"role": staff_user.role,
+					"access_scope": staff_user.access_scope,
 				},
 				"tokens": tokens,
 				"token_expiry": {
@@ -2782,6 +2834,7 @@ class AdminStaffCreateAPIView(APIView):
 			email=serializer.validated_data.get("email"),
 			phone=serializer.validated_data.get("phone", ""),
 			role=target_role,
+			access_scope=serializer.validated_data.get("access_scope", "all"),
 			is_active=True,
 			created_by=creator,
 		)
@@ -2868,10 +2921,12 @@ class AdminStaffUpdateAPIView(APIView):
 			staff_user.phone = validated["phone"].strip()
 		if "role" in validated:
 			staff_user.role = validated["role"]
+		if "access_scope" in validated:
+			staff_user.access_scope = validated["access_scope"]
 		if "is_active" in validated:
 			staff_user.is_active = validated["is_active"]
 
-		staff_user.save(update_fields=["full_name", "email", "phone", "role", "is_active"])
+		staff_user.save(update_fields=["full_name", "email", "phone", "role", "access_scope", "is_active"])
 		if "role" in validated and role_before != staff_user.role:
 			_log_staff_audit_action(
 				staff_user=request.user,
@@ -2879,7 +2934,7 @@ class AdminStaffUpdateAPIView(APIView):
 				target=f"staff_id:{staff_user.id}|from:{role_before}|to:{staff_user.role}",
 				ip_address=ip_address,
 			)
-		if any(field in validated for field in ["full_name", "email", "phone", "is_active"]):
+		if any(field in validated for field in ["full_name", "email", "phone", "access_scope", "is_active"]):
 			_log_staff_audit_action(
 				staff_user=request.user,
 				action="updated_user",
@@ -3045,6 +3100,7 @@ class StaffForgotPasswordConfirmAPIView(APIView):
 
 		return api_success("Password reset successfully. You can now login.")
 
+from django.db.models import Count, Q, Avg
 
 class AdminDashboardOverviewAPIView(APIView):
 	authentication_classes = [StaffJWTAuthentication]
@@ -3052,7 +3108,6 @@ class AdminDashboardOverviewAPIView(APIView):
 	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
 
 	def get(self, request):
-		_refresh_system_admin_alerts()
 
 		viewer_role = getattr(request.user, "role", "")
 		is_admin_viewer = viewer_role == "admin"
@@ -3288,58 +3343,58 @@ class AdminDashboardOverviewAPIView(APIView):
 			staff_rows = staff_rows.exclude(role="admin")
 		staff_rows = staff_rows.order_by("full_name")
 		staff_members = []
+
 		activity_window_start = timezone.now() - timedelta(days=30)
 		for row in staff_rows:
-			staff_logs = StaffAuditLog.objects.filter(staff_user=row, timestamp__gte=activity_window_start).order_by("-timestamp")
+				staff_tasks = Task.objects.filter(
+					assigned_staff=row,
+					created_at__gte=activity_window_start
+				)
 
-			assigned = staff_logs.filter(
-				action__in=[
-					"reopen_application",
-					"admin_stage_update",
-					"sent_customer_reminder",
-					"sent_customer_message",
-				]
-			).count()
-			completed_qs = staff_logs.filter(
-				action__in=[
-					"updated_document_status",
-					"admin_alert_status_updated",
-					"admin_stage_update",
-				]
-			)
-			completed = completed_qs.count()
-			pending = max(assigned - completed, 0)
+				assigned = staff_tasks.count()
+				completed = staff_tasks.filter(status='completed').count()
+				pending = staff_tasks.filter(status__in=['new', 'in_progress', 'blocked']).count()
 
-			review_updates = staff_logs.filter(action="updated_document_status")
-			audits_passed = review_updates.filter(target__icontains="status:approved").count()
-			audits_failed = review_updates.exclude(target__icontains="status:approved").count()
-			total_reviews = audits_passed + audits_failed
-			accuracy = round((audits_passed / total_reviews) * 100, 1) if total_reviews else 0
+				# SLA breach — from deadline field
+				sla_breach = staff_tasks.filter(
+					deadline__isnull=False,
+					deadline__lt=now_ts
+				).exclude(status='completed').count()
 
-			timestamps = list(completed_qs.values_list("timestamp", flat=True)[:10])
-			avg_minutes = 0.0
-			if len(timestamps) >= 2:
-				sorted_times = sorted(timestamps)
-				deltas = [
-					max((sorted_times[index] - sorted_times[index - 1]).total_seconds() / 60, 0)
-					for index in range(1, len(sorted_times))
-				]
-				if deltas:
-					avg_minutes = sum(deltas) / len(deltas)
+				# ✅ FIX: Avg time — use updated_at since completed_at is always None
+				completed_tasks = staff_tasks.filter(
+					status='completed',
+				).only('created_at', 'updated_at')
 
-			avg_hours_int = int(avg_minutes // 60)
-			avg_minutes_int = int(avg_minutes % 60)
-			sla_breach = staff_logs.filter(action__icontains="sla").count()
+				total_minutes = 0.0
+				timed_count = 0
+				for task in completed_tasks:
+					diff_minutes = (task.updated_at - task.created_at).total_seconds() / 60
+					if diff_minutes >= 0:
+						total_minutes += diff_minutes
+						timed_count += 1
 
-			if pending >= 8:
-				load_status = "Overloaded"
-			elif pending >= 3:
-				load_status = "Busy"
-			else:
-				load_status = "Active" if row.is_active else "Inactive"
+				avg_minutes = (total_minutes / timed_count) if timed_count else 0.0
+				avg_hours_int = int(avg_minutes // 60)
+				avg_minutes_int = int(avg_minutes % 60)
 
-			staff_members.append(
-				{
+				# ✅ Accuracy — based on task completion rate (no staff link in AuditReport)
+				total_assigned = assigned  # already calculated above
+				accuracy = round((completed / total_assigned) * 100, 1) if total_assigned else 0
+
+				# ✅ Audits passed/failed — based on document_review tasks
+				audit_tasks = staff_tasks.filter(task_type='document_review')
+				staff_audits_passed = audit_tasks.filter(status='completed').count()
+				staff_audits_failed = audit_tasks.exclude(status='completed').count()
+				
+				if pending >= 8:
+					load_status = "Overloaded"
+				elif pending >= 3:
+					load_status = "Busy"
+				else:
+					load_status = "Active" if row.is_active else "Inactive"
+
+				staff_members.append({
 					"id": row.id,
 					"name": row.full_name,
 					"initials": "".join([part[:1].upper() for part in row.full_name.split()[:2]]) or row.username[:2].upper(),
@@ -3350,11 +3405,11 @@ class AdminDashboardOverviewAPIView(APIView):
 					"avgTime": f"{avg_hours_int}h {avg_minutes_int:02d}m",
 					"slaBreach": sla_breach,
 					"accuracy": accuracy,
-					"auditsPassed": audits_passed,
-					"auditsFailed": audits_failed,
+					"auditsPassed": staff_audits_passed,
+					"auditsFailed": staff_audits_failed,
 					"loadStatus": load_status,
-				}
-			)
+				})
+
 
 		top_service = service_revenue_breakdown[0]["name"] if service_revenue_breakdown else "N/A"
 		order_revenue_total = paid_orders.aggregate(total=Sum("final_amount"))["total"] or Decimal("0")
@@ -3411,14 +3466,14 @@ class AdminDashboardOverviewAPIView(APIView):
 		return api_success("Admin dashboard overview fetched successfully.", payload)
 
 
+
+
 class AdminAlertListAPIView(APIView):
 	authentication_classes = [StaffJWTAuthentication]
 	permission_classes = [StaffRolePermission]
 	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
 
 	def get(self, request):
-		_refresh_system_admin_alerts()
-
 		alerts_qs = AdminAlert.objects.filter(status__in=["open", "acknowledged"]).order_by("-last_seen_at")
 		visible_alerts = [
 			alert for alert in alerts_qs
@@ -3426,6 +3481,7 @@ class AdminAlertListAPIView(APIView):
 		]
 		alerts_data = AdminAlertSerializer(visible_alerts, many=True).data
 		notifications = []
+
 		for alert in visible_alerts[:12]:
 			if alert.alert_type == "system":
 				continue
@@ -3436,25 +3492,22 @@ class AdminAlertListAPIView(APIView):
 				and alert.metadata.get("processed_by") == getattr(request.user, "username", "")
 			):
 				continue
-			notifications.append(
-				{
+			notifications.append({
 					"id": f"alert-{alert.id}",
 					"type": alert.alert_type,
 					"type_label": get_alert_type_label(alert.alert_type),
-					"message": format_notification_message(
-						{
-							"action_type": alert.alert_type,
-							"metadata": alert.message or alert.metadata,
-							"actor": "System Admin",
-							"reference": alert.source_reference,
-						}
-					),
-					"timestamp": alert.last_seen_at,
-				}
-			)
+					"message": format_notification_message({
+						"action_type": alert.alert_type,
+						"metadata": alert.message or alert.metadata,
+						"actor": "System Admin",
+						"reference": alert.source_reference,
+					}),
+					"timestamp": alert.last_seen_at.isoformat() if alert.last_seen_at else None,
+					"is_read": alert.status == "acknowledged",
+					"severity": alert.severity,
+					"task_ids": alert.metadata.get("task_ids") if isinstance(alert.metadata, dict) else None,  # ✅ add this
+				})
 
-		# Role-wise activity notifications: higher roles see lower-role activity.
-		# Nobody receives their own activity notifications.
 		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") == "admin":
 			recent_logs = (
 				StaffAuditLog.objects.select_related("staff_user")
@@ -3462,27 +3515,29 @@ class AdminAlertListAPIView(APIView):
 				.exclude(staff_user_id=request.user.id)
 				.order_by("-timestamp")[:12]
 			)
-			for log in recent_logs:
-				actor_name = log.staff_user.full_name if log.staff_user else "System Admin"
-				notifications.append(
-					{
-						"id": f"log-{log.id}",
-						"type": log.action,
-						"type_label": get_alert_type_label(log.action),
-						"message": format_notification_message(
-							{
-								"action_type": log.action,
-								"metadata": log.target,
-								"actor": actor_name,
-								"reference": "",
-							}
-						),
-						"timestamp": log.timestamp,
-					}
-				)
+			# ✅ renamed to audit_log to avoid clash with alert loop variable
+			for audit_log in recent_logs:
+				actor_name = audit_log.staff_user.full_name if audit_log.staff_user else "System Admin"
+				notifications.append({
+					"id": f"log-{audit_log.id}",
+					"type": audit_log.action,
+					"type_label": get_alert_type_label(audit_log.action),
+					"message": format_notification_message({
+						"action_type": audit_log.action,
+						"metadata": audit_log.target,
+						"actor": actor_name,
+						"reference": "",
+					}),
+					"timestamp": audit_log.timestamp.isoformat() if audit_log.timestamp else None,
+					"is_read": False,
+					"severity": "high" if audit_log.action in ["login_failed", "account_locked"] else "low",
+					"actor": actor_name,
+				})
 
-		notifications.sort(key=lambda item: item["timestamp"], reverse=True)
+		notifications.sort(key=lambda item: item["timestamp"] or "", reverse=True)
 		notifications = notifications[:20]
+
+		unread_count = sum(1 for n in notifications if not n.get("is_read"))
 
 		payload = {
 			"alerts": alerts_data,
@@ -3491,10 +3546,10 @@ class AdminAlertListAPIView(APIView):
 				"open": sum(1 for item in alerts_data if item.get("status") == "open"),
 				"acknowledged": sum(1 for item in alerts_data if item.get("status") == "acknowledged"),
 				"critical": sum(
-					1
-					for item in alerts_data
+					1 for item in alerts_data
 					if item.get("severity") in {"high", "critical"}
 				),
+				"unread": unread_count,
 			},
 		}
 		return api_success("Admin alerts fetched successfully.", payload)
@@ -3542,6 +3597,7 @@ class AdminAlertStatusAPIView(APIView):
 		)
 
 		return api_success("Alert status updated.", AdminAlertSerializer(alert).data)
+
 
 
 class StaffAccuracyDetailAPIView(APIView):
@@ -6111,6 +6167,8 @@ class TaskAutoAssignAPIView(APIView):
 			},
 			http_status=status.HTTP_200_OK
 		)
+
+
 
 
 class AdminTaskAssignDirectAPIView(APIView):

@@ -222,3 +222,5 @@ urlpatterns = [
     path("admin/search/", AdminSearchAPIView.as_view()),
     path("admin/customers/<int:id>/", AdminCustomerDetailAPIView.as_view()),
 ]
+
+

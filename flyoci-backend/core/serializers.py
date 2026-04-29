@@ -92,6 +92,7 @@ class StaffUserPublicSerializer(serializers.ModelSerializer):
             "email",
             "phone",
             "role",
+            "access_scope",
             "is_active",
             "created_at",
             "last_login",
@@ -109,6 +110,7 @@ class StaffUserCreateSerializer(serializers.Serializer):
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
     password = serializers.CharField(write_only=True, min_length=8, trim_whitespace=False)
     role = serializers.ChoiceField(choices=StaffUser.ROLE_CHOICES)
+    access_scope = serializers.ChoiceField(choices=StaffUser.ACCESS_SCOPE_CHOICES, required=False, default="all")
 
     def validate_username(self, value):
         normalized = value.strip().lower()
@@ -134,12 +136,13 @@ class StaffUserUpdateSerializer(serializers.Serializer):
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
     role = serializers.ChoiceField(choices=StaffUser.ROLE_CHOICES, required=False)
+    access_scope = serializers.ChoiceField(choices=StaffUser.ACCESS_SCOPE_CHOICES, required=False)
     is_active = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
-        allowed = {"full_name", "email", "phone", "role", "is_active"}
+        allowed = {"full_name", "email", "phone", "role", "access_scope", "is_active"}
         if not any(field in attrs for field in allowed):
-            raise serializers.ValidationError("At least one field is required: full_name, email, phone, role, or is_active.")
+            raise serializers.ValidationError("At least one field is required: full_name, email, phone, role, access_scope, or is_active.")
         return attrs
 
     def validate_email(self, value):
@@ -221,7 +224,12 @@ class ApplicationSerializer(serializers.ModelSerializer):
         return full_name or getattr(obj.user, "email", "") or f"Customer {obj.user_id}"
 
     def get_assigned_staff(self, obj):
-        return ""
+        logs = getattr(obj, "audit_logs", []) or []
+        for entry in reversed(logs):
+            actor = entry.get("actor", "")
+            if actor.startswith("staff:"):
+                return actor.replace("staff:", "")
+        return None
 
     def get_document_count(self, obj):
         return obj.documents.count()

@@ -951,6 +951,11 @@ class StaffUser(models.Model):
         ("reviewer", "Reviewer"),
         ("support_agent", "Support Agent"),
     ]
+    ACCESS_SCOPE_CHOICES = [
+        ("all", "All Access"),
+        ("easyfly_only", "EasyFly Only"),
+        ("exclude_easyfly", "Exclude EasyFly"),
+    ]
 
     full_name = models.CharField(max_length=255)
     username = models.CharField(max_length=150, unique=True)
@@ -958,6 +963,7 @@ class StaffUser(models.Model):
     phone = models.CharField(max_length=20, blank=True)
     password = models.CharField(max_length=255)
     role = models.CharField(max_length=30, choices=ROLE_CHOICES)
+    access_scope = models.CharField(max_length=20, choices=ACCESS_SCOPE_CHOICES, default="all")
     is_active = models.BooleanField(default=True)
     created_by = models.ForeignKey(
         "self",
@@ -1234,3 +1240,7 @@ class AdminAlert(models.Model):
 
     def __str__(self):
         return f"{self.get_severity_display()} - {self.title} ({self.status})"
+
+
+
+
