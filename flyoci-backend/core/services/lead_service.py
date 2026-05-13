@@ -14,7 +14,15 @@ logger = logging.getLogger(__name__)
 FOLLOW_UP_ALERT_PREFIX = "follow-up:"
 LEAD_CONVERTED_ALERT_PREFIX = "lead-converted:"
 UNCONVERTED_ALERT_PREFIX = "lead-unconverted:"
-FOLLOW_UP_STATUSES = {"correction_requested", "payment_pending", "paid", "initial_review"}
+FOLLOW_UP_STATUSES = {
+    "correction_requested",
+    "payment_pending",
+    "paid",
+    "initial_review",
+    "under_review",
+    "final_submission_pending",
+    "processing",
+}
 FOLLOW_UP_IDLE_HOURS = 48
 UNCONVERTED_LEAD_HOURS = 6
 

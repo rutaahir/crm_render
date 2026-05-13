@@ -50,6 +50,7 @@ class Service(models.Model):
         ('new_oci', 'New OCI Card'),
         ('oci_renewal', 'OCI Renewal / Transfer'),
         ('oci_update', 'OCI Update (Gratis)'),
+        ('apostille', 'Apostille Services'),
         ('evisa_1year', 'e-Visa 1 Year'),
         ('evisa_5year', 'e-Visa 5 Year'),
         ('passport_renewal', 'Passport Renewal'),
@@ -81,6 +82,7 @@ class Application(models.Model):
         ('oci', 'OCI'),
         ('evisa', 'E-Visa'),
         ('passport', 'Passport'),
+        ('apostille', 'Apostille'),
         ('other', 'Other'),
     ]
 
@@ -125,8 +127,12 @@ class Application(models.Model):
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
         ('payment_pending', 'Payment Pending'),
+        ('payment_received', 'Payment Received'),
+        ('final_submission_pending', 'Final Submission Pending'),
+        ('processing', 'Processing'),
         ('paid', 'Paid'),
         ('completed', 'Completed'),
+        ('dispatched', 'Dispatched'),
     ]
 
     QUOTE_STATUS_CHOICES = [
@@ -178,6 +184,17 @@ class Application(models.Model):
     audit_credit_pence = models.PositiveIntegerField(default=1500)
     amount_due_pence = models.PositiveIntegerField(default=0)
     quoted_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    quote_currency = models.CharField(max_length=3, default='GBP', blank=True)
+    review_note = models.TextField(blank=True, help_text='Customer-visible review note for Apostille/public tracking')
+    internal_admin_notes = models.TextField(blank=True, help_text='Internal admin notes (not exposed on public track)')
+    delivery_name = models.CharField(max_length=255, blank=True)
+    delivery_address_line1 = models.CharField(max_length=255, blank=True)
+    delivery_address_line2 = models.CharField(max_length=255, blank=True)
+    delivery_city = models.CharField(max_length=120, blank=True)
+    delivery_postcode = models.CharField(max_length=30, blank=True)
+    delivery_country = models.CharField(max_length=120, blank=True)
+    delivery_special_instructions = models.TextField(blank=True)
+    final_submission_completed = models.BooleanField(default=False)
     quote_amount_pence = models.PositiveIntegerField(null=True, blank=True)
     quote_notes = models.TextField(blank=True)
     quote_status = models.CharField(max_length=20, choices=QUOTE_STATUS_CHOICES, default='PENDING_QUOTE')

@@ -239,6 +239,8 @@ class ApplicationSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "reference_number",
+            "file_number",
+            "case_type",
             "service",
             "service_name",
             "service_type",
@@ -287,6 +289,8 @@ class ApplicationSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id",
             "reference_number",
+            "file_number",
+            "case_type",
             "application_date",
             "audit_fee_pence",
             "audit_fee_paid",
@@ -336,6 +340,21 @@ class DocumentSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+
+class ApostillePreCheckSerializer(serializers.Serializer):
+    full_name = serializers.CharField(max_length=255)
+    email = serializers.EmailField()
+    phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True)
+    country = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    document_type = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    document_issued_in = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    purpose = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    notes = serializers.CharField(required=False, allow_blank=True)
+
+
+class ApostilleTrackLookupSerializer(serializers.Serializer):
+    email = serializers.EmailField()
 
 
 class AuditReportSerializer(serializers.ModelSerializer):

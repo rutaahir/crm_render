@@ -1031,7 +1031,7 @@ def _required_audit_document_types(application: Application) -> list[str]:
 	required_document_types = ["passport", "proof_of_address", "photograph"]
 	service_type = getattr(application.service, "service_type", "")
 
-	if service_type in {"new_oci", "oci_renewal", "oci_update", "document_audit"}:
+	if service_type in {"new_oci", "oci_renewal", "oci_update", "apostille", "document_audit"}:
 		required_document_types.append("old_oci")
 
 	if application.case_type == "passport" or service_type == "passport_renewal":
@@ -4000,7 +4000,12 @@ class ApplicationListCreateAPIView(APIView):
 			).strip().lower()
 			audit_fee_paid = bool(getattr(app, "audit_fee_paid", False))
 			payment_confirmed = bool(getattr(app, "payment_confirmed", False))
-			has_documents = Document.objects.filter(application=app).exists()
+			has_documents = (
+				Document.objects.filter(application=app)
+				.exclude(file_path__isnull=True)
+				.exclude(file_path="")
+				.exists()
+			)
 			is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
 			is_passport_case = "passport" in service_type
 
@@ -4010,18 +4015,22 @@ class ApplicationListCreateAPIView(APIView):
 			if audit_result == "red" or application_status == "rejected":
 				return "DOCUMENTS_REQUIRED"
 
-			if is_passport_case and (
-				normalized == "initial_review"
-				or application_status == "pending_quote"
-				or quote_status == "pending_quote"
-			):
-				return "PASSPORT_QUOTE_PENDING"
+			if is_passport_case:
+				if not has_documents:
+					return "NEW_LEAD"
 
-			if is_passport_case and (
-				application_status == "quoted"
-				or quote_status in {"quoted", "expired", "quote_accepted"}
-			):
-				return "PAYMENT_PENDING"
+				if (
+					normalized == "initial_review"
+					or application_status == "pending_quote"
+					or quote_status == "pending_quote"
+				):
+					return "PASSPORT_QUOTE_PENDING"
+
+				if (
+					application_status == "quoted"
+					or quote_status in {"quoted", "expired", "quote_accepted"}
+				):
+					return "PAYMENT_PENDING"
 
 			if is_evisa_case:
 				if normalized in {"closed", "decision_received"}:
@@ -4106,6 +4115,8 @@ class ApplicationListCreateAPIView(APIView):
 
 		return cls.BACKEND_TO_KANBAN_STAGE.get(normalized, cls.normalize_kanban_stage(backend_stage))
 
+
+
 	@classmethod
 	def resolve_kanban_stage_for_app(cls, app: Application) -> str:
 		service_type = (
@@ -4114,7 +4125,19 @@ class ApplicationListCreateAPIView(APIView):
 			or ""
 		).strip().lower()
 		is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
+		is_passport_case = "passport" in service_type
+		has_uploaded_documents = (
+			Document.objects.filter(application=app)
+			.exclude(file_path__isnull=True)
+			.exclude(file_path="")
+			.exists()
+		)
 		persisted = cls.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
+
+		# Passport rule: never leave NEW_LEAD until at least one real document is uploaded.
+		if is_passport_case and not has_uploaded_documents:
+			return "NEW_LEAD"
+
 		if is_evisa_case:
 			current_stage = (app.current_stage or "").strip().lower()
 			application_status = (app.application_status or "").strip().lower()
@@ -4143,6 +4166,8 @@ class ApplicationListCreateAPIView(APIView):
 			"new_oci": "new_oci",
 			"oci_renewal": "oci_renewal",
 			"oci_update": "oci_update",
+			"apostille": "apostille",
+			"apostille_services": "apostille",
 			"passport_renewal": "passport_renewal",
 			"passportrenewal": "passport_renewal",
 			"indian_evisa": "evisa_1year",
@@ -4165,6 +4190,9 @@ class ApplicationListCreateAPIView(APIView):
 				is_active=True,
 				service_type__in=["evisa_1year", "evisa_5year"],
 			).order_by("id").first()
+
+		if normalized == "apostille":
+			return Service.objects.filter(is_active=True, service_name__icontains="apostille").order_by("id").first()
 
 		return None
 
@@ -5226,7 +5254,13 @@ class DocumentFileAccessAPIView(APIView):
 		try:
 			file_bytes = full_path.read_bytes()
 			if document.is_encrypted:
-				file_bytes = _decrypt_bytes_aes256(file_bytes)
+				algo = (document.encryption_algorithm or "").strip()
+				if algo == "Fernet":
+					from core.encryption import decrypt_file
+
+					file_bytes = decrypt_file(file_bytes)
+				else:
+					file_bytes = _decrypt_bytes_aes256(file_bytes)
 		except Exception:
 			return api_error("Unable to access document file.", error_code="FILE_ACCESS_ERROR", http_status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -5466,7 +5500,20 @@ class AuditPaymentCreateOrderAPIView(APIView):
 		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
 		if customer_notes and customer_notes != (application.notes or ""):
 			application.notes = customer_notes
-			application.save(update_fields=["notes", "updated_at"])
+			_append_audit_log(
+				application,
+				action="application_message",
+				actor=f"customer:{core_user.email or core_user.id}",
+				metadata={
+					"message_id": str(uuid4()),
+					"thread_id": f"application-{application.id}",
+					"sender": "customer",
+					"message_body": customer_notes,
+					"is_read": False,
+					"read_by_staff_ids": [],
+				},
+			)
+			application.save(update_fields=["notes", "audit_logs", "updated_at"])
 
 		if application.audit_payment_order_id and application.audit_payment_status == "created":
 			order_data = {
@@ -5603,6 +5650,19 @@ class AuditSkipAPIView(APIView):
 		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
 		if customer_notes and customer_notes != (application.notes or ""):
 			application.notes = customer_notes
+			_append_audit_log(
+				application,
+				action="application_message",
+				actor=f"customer:{core_user.email or core_user.id}",
+				metadata={
+					"message_id": str(uuid4()),
+					"thread_id": f"application-{application.id}",
+					"sender": "customer",
+					"message_body": customer_notes,
+					"is_read": False,
+					"read_by_staff_ids": [],
+				},
+			)
 		application.audit_skipped = True
 		application.audit_skip_disclaimer_accepted = True
 		application.audit_skipped_at = timezone.now()

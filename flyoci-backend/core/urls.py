@@ -110,7 +110,20 @@ from core.views import (
     TaskAssignStaffAPIView,
     TaskAutoAssignAPIView,
     AdminTaskAssignDirectAPIView,
-   
+)
+
+from core.apostille_api import (
+    AdminApostilleDetailAPIView,
+    AdminApostilleDocumentDownloadAPIView,
+    AdminApostilleListAPIView,
+    AdminApostilleStaffMessageAPIView,
+    ApostilleFinalSubmissionAPIView,
+    ApostillePaymentCreateOrderAPIView,
+    ApostillePaymentVerifyAPIView,
+    ApostillePreCheckAPIView,
+    ApostillePublicMessageAPIView,
+    ApostilleTrackLegacyAPIView,
+    ApostilleTrackPostAPIView,
 )
 
 urlpatterns = [
@@ -163,6 +176,17 @@ urlpatterns = [
     path("applications/<int:application_id>/messages/", ApplicationMessagesListAPIView.as_view(), name="applications-messages-list"),
     path("applications/<int:application_id>/messages/<str:msg_id>/read/", ApplicationMessageMarkReadAPIView.as_view(), name="applications-messages-read"),
     path("applications/<str:reference_number>/documents/", ApplicationDocumentsAPIView.as_view(), name="applications-documents"),
+    path("apostille/pre-check/", ApostillePreCheckAPIView.as_view(), name="apostille-pre-check"),
+    path("apostille/track/", ApostilleTrackPostAPIView.as_view(), name="apostille-track-post"),
+    path("apostille/track/<str:reference_number>/", ApostilleTrackLegacyAPIView.as_view(), name="apostille-track-legacy"),
+    path("apostille/payment/create-order/", ApostillePaymentCreateOrderAPIView.as_view(), name="apostille-payment-create-order"),
+    path("apostille/payment/verify/", ApostillePaymentVerifyAPIView.as_view(), name="apostille-payment-verify"),
+    path("apostille/final-submission/", ApostilleFinalSubmissionAPIView.as_view(), name="apostille-final-submission"),
+    path("apostille/message/", ApostillePublicMessageAPIView.as_view(), name="apostille-public-message"),
+    path("admin/apostille/", AdminApostilleListAPIView.as_view(), name="admin-apostille-list"),
+    path("admin/apostille/<str:file_number>/", AdminApostilleDetailAPIView.as_view(), name="admin-apostille-detail"),
+    path("admin/apostille/message/", AdminApostilleStaffMessageAPIView.as_view(), name="admin-apostille-staff-message"),
+    path("admin/apostille/document/<int:doc_id>/", AdminApostilleDocumentDownloadAPIView.as_view(), name="admin-apostille-document"),
     path("documents/<int:document_id>/file/", DocumentFileAccessAPIView.as_view(), name="documents-file"),
     path("audit/start/", DocumentAuditStartAPIView.as_view(), name="audit-start"),
     path("audit/upload-document/", DocumentAuditUploadAPIView.as_view(), name="audit-upload-document"),
