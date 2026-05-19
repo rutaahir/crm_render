@@ -6,7 +6,6 @@ django-filter
 django-extensions
 mysqlclient
 celery
-redis
 razorpay
 Pillow
 gunicorn

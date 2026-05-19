@@ -1,8 +1,19 @@
+from pathlib import Path
+from uuid import uuid4
+
 from django.db import models
 from django.utils import timezone
 from django.contrib.auth.hashers import check_password, make_password
 from django.core.exceptions import ValidationError
 from django.db import transaction
+
+
+def _easyfly_upload_to(folder: str):
+    def _upload_to(instance, filename):
+        suffix = Path((filename or "").strip()).suffix.lower()
+        return f"easyfly/{folder}/{timezone.now().strftime('%Y%m%d%H%M%S')}_{uuid4().hex}{suffix}"
+
+    return _upload_to
 
 
 class User(models.Model):
@@ -1194,6 +1205,82 @@ class StaffAccuracySnapshot(models.Model):
 
     def __str__(self):
         return f"{self.staff.username} accuracy {self.snapshot_date}"
+
+
+class EasyFlyBooking(models.Model):
+    REFUND_STATUS_CHOICES = [
+        ("none", "None"),
+        ("pending", "Pending"),
+        ("credit_note", "Credit Note"),
+    ]
+
+    SCHEDULE_CHANGE_CHOICES = [
+        ("none", "None"),
+        ("minor", "Minor"),
+        ("major", "Major"),
+    ]
+
+    PAYMENT_MODE_CHOICES = [
+        ("card", "Card"),
+        ("bank_transfer", "Bank Transfer"),
+        ("cash", "Cash"),
+    ]
+
+    sr_no = models.CharField(max_length=30, unique=True)
+    supplier = models.CharField(max_length=255)
+    invoice_number = models.CharField(max_length=100)
+    pnr = models.CharField(max_length=20, db_index=True)
+    pax_name = models.CharField(max_length=255)
+    airline_code = models.CharField(max_length=10)
+    dep_date = models.DateField()
+    return_date = models.DateField()
+    amount_paid = models.PositiveIntegerField(default=0)
+    amount_received = models.PositiveIntegerField(default=0)
+    amount_due = models.PositiveIntegerField(default=0)
+    refund_status = models.CharField(max_length=20, choices=REFUND_STATUS_CHOICES, default="none")
+    schedule_change = models.CharField(max_length=20, choices=SCHEDULE_CHANGE_CHOICES, default="none")
+    payment_mode = models.CharField(max_length=20, choices=PAYMENT_MODE_CHOICES, default="card")
+    docs_invoice = models.BooleanField(default=False)
+    docs_atol = models.BooleanField(default=False)
+    docs_passport = models.BooleanField(default=False)
+    invoice_file = models.FileField(upload_to=_easyfly_upload_to("docs/invoice"), blank=True, null=True)
+    atol_file = models.FileField(upload_to=_easyfly_upload_to("docs/atol"), blank=True, null=True)
+    passport_file = models.FileField(upload_to=_easyfly_upload_to("docs/passport"), blank=True, null=True)
+    age_screenshot_file = models.FileField(upload_to=_easyfly_upload_to("docs/age"), blank=True, null=True)
+    payment_screenshot_file = models.FileField(upload_to=_easyfly_upload_to("payment/screenshots"), blank=True, null=True)
+    receipt_file = models.FileField(upload_to=_easyfly_upload_to("payment/receipts"), blank=True, null=True)
+    transfer_screenshot_file = models.FileField(upload_to=_easyfly_upload_to("payment/transfer"), blank=True, null=True)
+    attachment_name_tokens = models.JSONField(default=dict, blank=True)
+    razorpay_order_id = models.CharField(max_length=255, blank=True)
+    razorpay_payment_id = models.CharField(max_length=255, blank=True)
+    razorpay_signature = models.CharField(max_length=255, blank=True)
+    payment_status = models.CharField(
+        max_length=20,
+        choices=[("pending", "Pending"), ("created", "Created"), ("paid", "Paid"), ("failed", "Failed")],
+        default="pending",
+    )
+    created_by_staff_id = models.PositiveIntegerField(null=True, blank=True)
+    is_youth_category = models.BooleanField(default=False)
+    deposit_type = models.CharField(max_length=20, choices=[("office", "Office"), ("home", "Home Deposit")], default="office")
+    receipt_received = models.BooleanField(default=False)
+    refund_received_from_supplier = models.BooleanField(default=False)
+    given_to_customer = models.BooleanField(default=False)
+    is_reissued = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "easyfly_bookings"
+        verbose_name_plural = "EasyFly Bookings"
+        ordering = ["-dep_date", "-created_at"]
+        indexes = [
+            models.Index(fields=["supplier", "-dep_date"]),
+            models.Index(fields=["airline_code", "-dep_date"]),
+            models.Index(fields=["schedule_change", "-dep_date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.sr_no} - {self.pnr}"
 
 
 class AdminAlert(models.Model):

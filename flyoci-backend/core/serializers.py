@@ -1,5 +1,9 @@
 import secrets
 
+from pathlib import Path
+
+from django.utils import timezone
+
 from django.contrib.auth.models import User as AuthUser
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
@@ -11,6 +15,7 @@ from core.models import (
     AuditFinding,
     AuditReport,
     CookieConsent,
+    EasyFlyBooking,
     Document,
     Order,
     Service,
@@ -20,6 +25,7 @@ from core.models import (
     Testimonial,
     User,
 )
+from core.encryption import decrypt_text_aes256
 
 
 class RegisterSerializer(serializers.Serializer):
@@ -201,6 +207,122 @@ class AdminAlertSerializer(serializers.ModelSerializer):
 
 class AdminAlertStatusUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=["acknowledged", "resolved", "dismissed"])
+
+
+class EasyFlyBookingSerializer(serializers.ModelSerializer):
+    docs = serializers.SerializerMethodField()
+    attachments = serializers.SerializerMethodField()
+    earnings = serializers.SerializerMethodField()
+
+    class Meta:
+        model = EasyFlyBooking
+        fields = [
+            "id",
+            "sr_no",
+            "supplier",
+            "invoice_number",
+            "pnr",
+            "pax_name",
+            "airline_code",
+            "dep_date",
+            "return_date",
+            "amount_paid",
+            "amount_received",
+            "amount_due",
+            "refund_status",
+            "schedule_change",
+            "payment_mode",
+            "docs",
+            "attachments",
+            "invoice_file",
+            "atol_file",
+            "passport_file",
+            "age_screenshot_file",
+            "payment_screenshot_file",
+            "receipt_file",
+            "transfer_screenshot_file",
+            "created_by_staff_id",
+            "is_youth_category",
+            "deposit_type",
+            "receipt_received",
+            "refund_received_from_supplier",
+            "given_to_customer",
+            "is_reissued",
+            "razorpay_order_id",
+            "razorpay_payment_id",
+            "razorpay_signature",
+            "payment_status",
+            "earnings",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate(self, attrs):
+        dep_date = attrs.get("dep_date", getattr(self.instance, "dep_date", None))
+        return_date = attrs.get("return_date", getattr(self.instance, "return_date", None))
+        today = timezone.localdate()
+
+        if dep_date and dep_date < today:
+            raise serializers.ValidationError({"dep_date": "Departure date cannot be in the past."})
+
+        if dep_date and return_date and return_date < dep_date:
+            raise serializers.ValidationError({"return_date": "Return date must be after departure date."})
+
+        return attrs
+
+    def _absolute_file_url(self, filename: str) -> str:
+        if not filename:
+            return ""
+
+        request = self.context.get("request")
+        if request is None:
+            return filename
+
+        return request.build_absolute_uri(filename)
+
+    def get_docs(self, obj):
+        return {
+            "invoice": bool(obj.docs_invoice or obj.invoice_file),
+            "atol": bool(obj.docs_atol or obj.atol_file),
+            "passport": bool(obj.docs_passport or obj.passport_file),
+        }
+
+    def get_attachments(self, obj):
+        name_tokens = getattr(obj, "attachment_name_tokens", {}) or {}
+
+        def resolve_name(field_value, token_key: str) -> str:
+            token = name_tokens.get(token_key, "")
+            if token:
+                try:
+                    return decrypt_text_aes256(token)
+                except Exception:
+                    pass
+            if field_value:
+                return Path(getattr(field_value, "name", "") or "").name or Path(str(field_value)).name
+            return ""
+
+        return {
+            "invoice": {"uploaded": bool(obj.invoice_file), "url": self._absolute_file_url(getattr(obj.invoice_file, "url", "")) if obj.invoice_file else "", "name": resolve_name(obj.invoice_file, "invoice_file")},
+            "atol": {"uploaded": bool(obj.atol_file), "url": self._absolute_file_url(getattr(obj.atol_file, "url", "")) if obj.atol_file else "", "name": resolve_name(obj.atol_file, "atol_file")},
+            "passport": {"uploaded": bool(obj.passport_file), "url": self._absolute_file_url(getattr(obj.passport_file, "url", "")) if obj.passport_file else "", "name": resolve_name(obj.passport_file, "passport_file")},
+            "age_screenshot": {"uploaded": bool(obj.age_screenshot_file), "url": self._absolute_file_url(getattr(obj.age_screenshot_file, "url", "")) if obj.age_screenshot_file else "", "name": resolve_name(obj.age_screenshot_file, "age_screenshot_file")},
+            "payment_screenshot": {"uploaded": bool(obj.payment_screenshot_file), "url": self._absolute_file_url(getattr(obj.payment_screenshot_file, "url", "")) if obj.payment_screenshot_file else "", "name": resolve_name(obj.payment_screenshot_file, "payment_screenshot_file")},
+            "receipt": {"uploaded": bool(obj.receipt_file), "url": self._absolute_file_url(getattr(obj.receipt_file, "url", "")) if obj.receipt_file else "", "name": resolve_name(obj.receipt_file, "receipt_file")},
+            "transfer_screenshot": {"uploaded": bool(obj.transfer_screenshot_file), "url": self._absolute_file_url(getattr(obj.transfer_screenshot_file, "url", "")) if obj.transfer_screenshot_file else "", "name": resolve_name(obj.transfer_screenshot_file, "transfer_screenshot_file")},
+        }
+
+    def create(self, validated_data):
+        validated_data["amount_due"] = max(0, int(validated_data.get("amount_paid", 0)) - int(validated_data.get("amount_received", 0)))
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        updated = super().update(instance, validated_data)
+        updated.amount_due = max(0, int(updated.amount_paid or 0) - int(updated.amount_received or 0))
+        updated.save(update_fields=["amount_due", "updated_at"])
+        return updated
+
+    def get_earnings(self, obj):
+        return int(obj.amount_received or 0) - int(obj.amount_paid or 0)
 
 
 class ServiceSerializer(serializers.ModelSerializer):

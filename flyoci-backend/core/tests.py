@@ -1,10 +1,13 @@
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import TestCase
 
-from core.models import AdminAlert, Application, Document, Service, StaffAuditLog, StaffUser, User
-from core.views import AdminAlertListAPIView, _create_document_quality_warning
+from rest_framework.test import APIRequestFactory
+
+from core.models import AdminAlert, Application, Document, EasyFlyBooking, Service, StaffAuditLog, StaffUser, User
+from core.views import AdminAlertListAPIView, EasyFlyBookingDetailAPIView, EasyFlyBookingListAPIView, _create_document_quality_warning
 
 
 class NotificationBehaviorTests(TestCase):
@@ -100,3 +103,94 @@ class NotificationBehaviorTests(TestCase):
         self.assertEqual(alert.metadata["document_id"], second_document.id)
         self.assertEqual(alert.metadata["issues"], ["poor_quality"])
         self.assertEqual(alert.occurrences, 2)
+
+
+class EasyFlyBookingApiTests(TestCase):
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        self.admin = StaffUser.objects.create(
+            full_name="Admin",
+            username="easyfly.admin",
+            password="unused",
+            role="admin",
+        )
+
+    def test_list_returns_easyfly_bookings(self):
+        booking = EasyFlyBooking.objects.create(
+            sr_no="EF-TEST-1",
+            supplier="Test Supplier",
+            invoice_number="INV-TEST-1",
+            pnr="TST123",
+            pax_name="Test Pax",
+            airline_code="AI",
+            dep_date=date(2026, 5, 19),
+            return_date=date(2026, 5, 20),
+            amount_paid=1000,
+            amount_received=1200,
+            amount_due=0,
+            refund_status="none",
+            schedule_change="minor",
+            payment_mode="card",
+            docs_invoice=True,
+            docs_atol=False,
+            docs_passport=True,
+            created_by_staff_id=self.admin.id,
+        )
+
+        request = self.factory.get("/admin/easyfly/bookings/")
+        request.user = self.admin
+        response = EasyFlyBookingListAPIView().get(request)
+
+        self.assertEqual(response.status_code, 200)
+        rows = response.data["data"]
+        self.assertTrue(any(row["sr_no"] == booking.sr_no for row in rows))
+
+    def test_detail_patch_updates_easyfly_booking(self):
+        booking = EasyFlyBooking.objects.create(
+            sr_no="EF-TEST-2",
+            supplier="Test Supplier",
+            invoice_number="INV-TEST-2",
+            pnr="TST456",
+            pax_name="Test Pax 2",
+            airline_code="UK",
+            dep_date=date(2026, 5, 19),
+            return_date=date(2026, 5, 21),
+            amount_paid=2000,
+            amount_received=1800,
+            amount_due=200,
+            refund_status="pending",
+            schedule_change="major",
+            payment_mode="bank_transfer",
+            docs_invoice=True,
+            docs_atol=True,
+            docs_passport=False,
+            created_by_staff_id=self.admin.id,
+        )
+
+        request = self.factory.patch(
+            f"/admin/easyfly/bookings/{booking.id}/",
+            {
+                "is_youth_category": True,
+                "deposit_type": "home",
+                "receipt_received": True,
+                "refund_status": "credit_note",
+                "refund_received_from_supplier": True,
+                "given_to_customer": True,
+                "schedule_change": "minor",
+                "is_reissued": True,
+            },
+            format="json",
+        )
+        request.user = self.admin
+        response = EasyFlyBookingDetailAPIView().patch(request, booking.id)
+
+        self.assertEqual(response.status_code, 200)
+        booking.refresh_from_db()
+        self.assertTrue(booking.is_youth_category)
+        self.assertEqual(booking.deposit_type, "home")
+        self.assertTrue(booking.receipt_received)
+        self.assertEqual(booking.refund_status, "credit_note")
+        self.assertTrue(booking.refund_received_from_supplier)
+        self.assertTrue(booking.given_to_customer)
+        self.assertEqual(booking.schedule_change, "minor")
+        self.assertTrue(booking.is_reissued)

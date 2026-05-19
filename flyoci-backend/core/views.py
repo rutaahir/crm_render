@@ -35,6 +35,7 @@ from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from core.serializers import (
 	AdminAlertSerializer,
 	AdminAlertStatusUpdateSerializer,
+	EasyFlyBookingSerializer,
 	AdminPassportRenewalSetQuoteSerializer,
 	ApplicationSerializer,
 	AuditFindingSerializer,
@@ -67,6 +68,7 @@ from core.serializers import (
 		TestimonialCreateSerializer,
 	TestimonialSerializer,
 )
+from core.encryption import encrypt_text_aes256
 import core.services.task_assignment_service as task_assignment_service
 from core.models import (
 	ActivityLog,
@@ -75,6 +77,7 @@ from core.models import (
 	AuditFinding,
 	AuditReport,
 	CookieConsent,
+	EasyFlyBooking,
 	Document,
 	Order,
 	Lead,
@@ -3479,6 +3482,25 @@ class AdminAlertListAPIView(APIView):
 			alert for alert in alerts_qs
 			if isinstance(request.user, StaffUser) and _can_staff_view_admin_alert(request.user, alert)
 		]
+
+		# Allow callers to mark visible alerts as read/acknowledged when fetching.
+		mark_read = str(request.GET.get("mark_read") or "").strip().lower() in {"1", "true", "yes"}
+		if mark_read and visible_alerts:
+			now_ts = timezone.now()
+			open_ids = [a.id for a in visible_alerts if a.status == "open"]
+			if open_ids:
+				AdminAlert.objects.filter(id__in=open_ids, status="open").update(status="acknowledged", acknowledged_at=now_ts, updated_at=now_ts)
+				# Audit log: staff acknowledged visible alerts in bulk
+				_log_staff_audit_action(
+					staff_user=request.user if isinstance(request.user, StaffUser) else None,
+					action="admin_alerts_marked_read",
+					target=f"alert_ids:{','.join(str(i) for i in open_ids)}",
+					ip_address=_get_client_ip(request),
+				)
+				visible_alerts = [
+					alert for alert in AdminAlert.objects.filter(status__in=["open", "acknowledged"]).order_by("-last_seen_at")
+					if isinstance(request.user, StaffUser) and _can_staff_view_admin_alert(request.user, alert)
+				]
 		alerts_data = AdminAlertSerializer(visible_alerts, many=True).data
 		notifications = []
 
@@ -3529,7 +3551,7 @@ class AdminAlertListAPIView(APIView):
 						"reference": "",
 					}),
 					"timestamp": audit_log.timestamp.isoformat() if audit_log.timestamp else None,
-					"is_read": False,
+					"is_read": True,
 					"severity": "high" if audit_log.action in ["login_failed", "account_locked"] else "low",
 					"actor": actor_name,
 				})
@@ -3537,7 +3559,7 @@ class AdminAlertListAPIView(APIView):
 		notifications.sort(key=lambda item: item["timestamp"] or "", reverse=True)
 		notifications = notifications[:20]
 
-		unread_count = sum(1 for n in notifications if not n.get("is_read"))
+		unread_count = sum(1 for n in notifications if str(n.get("id", "")).startswith("alert-") and not n.get("is_read"))
 
 		payload = {
 			"alerts": alerts_data,
@@ -3597,6 +3619,210 @@ class AdminAlertStatusAPIView(APIView):
 		)
 
 		return api_success("Alert status updated.", AdminAlertSerializer(alert).data)
+
+
+class EasyFlyBookingListAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+	def get(self, request):
+		bookings = EasyFlyBooking.objects.all().order_by("-dep_date", "-created_at")
+
+		search = str(request.GET.get("search") or "").strip().lower()
+		supplier = str(request.GET.get("supplier") or "").strip().lower()
+		airline = str(request.GET.get("airline") or "").strip().lower()
+		dep_from = str(request.GET.get("dep_from") or "").strip()
+		dep_to = str(request.GET.get("dep_to") or "").strip()
+		schedule_change = str(request.GET.get("schedule_change") or "").strip().lower()
+		created_by = str(request.GET.get("created_by") or "").strip()
+
+		if search:
+			bookings = bookings.filter(
+				Q(sr_no__icontains=search)
+				| Q(supplier__icontains=search)
+				| Q(invoice_number__icontains=search)
+				| Q(pnr__icontains=search)
+				| Q(pax_name__icontains=search)
+			)
+		if supplier and supplier != "all":
+			bookings = bookings.filter(supplier__iexact=supplier)
+		if airline and airline != "all":
+			bookings = bookings.filter(airline_code__iexact=airline)
+		if schedule_change and schedule_change != "all":
+			bookings = bookings.filter(schedule_change=schedule_change)
+		if dep_from:
+			bookings = bookings.filter(dep_date__gte=dep_from)
+		if dep_to:
+			bookings = bookings.filter(dep_date__lte=dep_to)
+		if created_by.isdigit():
+			bookings = bookings.filter(created_by_staff_id=int(created_by))
+		elif isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin":
+			bookings = bookings.filter(created_by_staff_id=request.user.id)
+
+		return api_success("EasyFly bookings fetched successfully.", EasyFlyBookingSerializer(bookings, many=True).data)
+
+	def post(self, request):
+		if not isinstance(request.user, StaffUser):
+			return api_error("You are not allowed to create bookings.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		serializer = EasyFlyBookingSerializer(data=request.data)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		booking = serializer.save(created_by_staff_id=request.user.id)
+		return api_success("EasyFly booking created successfully.", EasyFlyBookingSerializer(booking).data, http_status=status.HTTP_201_CREATED)
+
+
+class EasyFlyBookingPaymentCreateOrderAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+	def get_object(self, booking_id: int) -> EasyFlyBooking | None:
+		return EasyFlyBooking.objects.filter(id=booking_id).first()
+
+	def post(self, request, booking_id: int):
+		booking = self.get_object(booking_id)
+		if not booking:
+			return api_error("EasyFly booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
+			return api_error("You are not allowed to update this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
+			return api_error("Razorpay is not configured on server.", error_code="PAYMENT_NOT_CONFIGURED", http_status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+		amount_minor = to_minor_units(max(int(booking.amount_due or 0), 0), settings.RAZORPAY_CURRENCY or "INR")
+		if amount_minor <= 0:
+			return api_error("No pending amount is available for payment.", error_code="NO_PAYMENT_DUE", http_status=status.HTTP_400_BAD_REQUEST)
+
+		receipt = booking.sr_no or f"EF-{booking.id}"
+		try:
+			order = create_razorpay_order(amount_minor, settings.RAZORPAY_CURRENCY or "INR", receipt, {"booking_id": str(booking.id), "sr_no": booking.sr_no, "source": "easyfly"})
+		except Exception as exc:
+			return api_error(str(exc), error_code="PAYMENT_GATEWAY_ERROR", http_status=status.HTTP_502_BAD_GATEWAY)
+
+		booking.razorpay_order_id = str(order.get("id") or "")
+		booking.payment_status = "created"
+		booking.save(update_fields=["razorpay_order_id", "payment_status", "updated_at"])
+
+		return api_success(
+			"Razorpay order created.",
+			{
+				"booking_id": booking.id,
+				"razorpay_key_id": settings.RAZORPAY_KEY_ID,
+				"razorpay_order_id": order.get("id"),
+				"amount": order.get("amount", amount_minor),
+				"currency": order.get("currency", settings.RAZORPAY_CURRENCY or "INR"),
+				"name": "Fly OCI",
+				"description": f"EasyFly booking payment - {booking.sr_no}",
+			},
+			http_status=status.HTTP_201_CREATED,
+		)
+
+
+class EasyFlyBookingPaymentConfirmAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+	def get_object(self, booking_id: int) -> EasyFlyBooking | None:
+		return EasyFlyBooking.objects.filter(id=booking_id).first()
+
+	@transaction.atomic
+	def post(self, request, booking_id: int):
+		booking = self.get_object(booking_id)
+		if not booking:
+			return api_error("EasyFly booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
+			return api_error("You are not allowed to update this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		order_id = str(request.data.get("razorpay_order_id") or request.data.get("order_id") or "").strip()
+		payment_id = str(request.data.get("razorpay_payment_id") or request.data.get("payment_id") or "").strip()
+		signature = str(request.data.get("razorpay_signature") or request.data.get("signature") or "").strip()
+
+		if not order_id or not payment_id or not signature:
+			return api_error("razorpay_order_id, razorpay_payment_id, and razorpay_signature are required.", error_code="VALIDATION_ERROR")
+
+		if not verify_razorpay_signature(order_id, payment_id, signature):
+			booking.payment_status = "failed"
+			booking.save(update_fields=["payment_status", "updated_at"])
+			return api_error("Invalid Razorpay signature.", error_code="PAYMENT_VERIFICATION_FAILED", http_status=status.HTTP_400_BAD_REQUEST)
+
+		booking.razorpay_order_id = order_id
+		booking.razorpay_payment_id = payment_id
+		booking.razorpay_signature = signature
+		booking.payment_status = "paid"
+		booking.amount_received = max(int(booking.amount_received or 0), int(booking.amount_paid or 0))
+		booking.amount_due = max(0, int(booking.amount_paid or 0) - int(booking.amount_received or 0))
+		booking.save(update_fields=["razorpay_order_id", "razorpay_payment_id", "razorpay_signature", "payment_status", "amount_received", "amount_due", "updated_at"])
+
+		return api_success("EasyFly payment confirmed.", EasyFlyBookingSerializer(booking, context={"request": request}).data, http_status=status.HTTP_200_OK)
+
+
+class EasyFlyBookingDetailAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+	ATTACHMENT_NAME_FIELDS = {
+		"invoice_file": "invoice_file",
+		"atol_file": "atol_file",
+		"passport_file": "passport_file",
+		"age_screenshot_file": "age_screenshot_file",
+		"payment_screenshot_file": "payment_screenshot_file",
+		"receipt_file": "receipt_file",
+		"transfer_screenshot_file": "transfer_screenshot_file",
+	}
+
+	def get_object(self, booking_id: int) -> EasyFlyBooking | None:
+		return EasyFlyBooking.objects.filter(id=booking_id).first()
+
+	def get(self, request, booking_id: int):
+		booking = self.get_object(booking_id)
+		if not booking:
+			return api_error("EasyFly booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
+			return api_error("You are not allowed to view this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+		return api_success("EasyFly booking fetched successfully.", EasyFlyBookingSerializer(booking).data)
+
+	def patch(self, request, booking_id: int):
+		booking = self.get_object(booking_id)
+		if not booking:
+			return api_error("EasyFly booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
+			return api_error("You are not allowed to update this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		serializer = EasyFlyBookingSerializer(booking, data=request.data, partial=True)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+		serializer.save()
+		if request.FILES:
+			attachment_name_tokens = dict(getattr(booking, "attachment_name_tokens", {}) or {})
+			for file_field, token_field in self.ATTACHMENT_NAME_FIELDS.items():
+				uploaded_file = request.FILES.get(file_field)
+				if uploaded_file:
+					attachment_name_tokens[token_field] = encrypt_text_aes256((getattr(uploaded_file, "name", "") or "").strip())
+			booking.attachment_name_tokens = attachment_name_tokens
+			booking.save(update_fields=["attachment_name_tokens", "updated_at"])
+			booking.refresh_from_db()
+		return api_success("EasyFly booking updated successfully.", EasyFlyBookingSerializer(booking, context={"request": request}).data)
+
+	def put(self, request, booking_id: int):
+		return self.patch(request, booking_id)
+
+	def delete(self, request, booking_id: int):
+		booking = self.get_object(booking_id)
+		if not booking:
+			return api_error("EasyFly booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
+			return api_error("You are not allowed to delete this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		booking.delete()
+		return api_success("EasyFly booking deleted successfully.", {"booking_id": booking_id})
 
 
 
@@ -5149,6 +5375,15 @@ class ApplicationDocumentsAPIView(APIView):
 		uploaded_file = request.FILES.get("file")
 		if uploaded_file:
 			_create_document_quality_warning(app, document, _run_document_quality_checks(uploaded_file))
+		from core.tasks import notify_document_upload_task
+		user_full_name = f"{app.user.first_name} {app.user.last_name}".strip() or app.user.email
+		notify_document_upload_task.delay(
+			application_id=app.id,
+			document_id=document.id,
+			document_type=document.document_type,
+			user_name=user_full_name,
+			file_number=app.file_number or app.reference_number,
+		)
 		_ensure_review_task_and_ops_notification(app)
 		return api_success(
 			"Document uploaded successfully.",
@@ -5383,6 +5618,19 @@ class DocumentAuditUploadAPIView(APIView):
 		document_type = _resolve_audit_upload_document_type(application, str(requested_document_type), str(checklist_item_id))
 
 		document = _save_audit_document(application, uploaded_file, document_type, document_name)
+		
+		# Notify admin/staff of document upload
+		from core.tasks import notify_document_upload_task
+		user_full_name = f"{core_user.first_name} {core_user.last_name}".strip() or core_user.email
+		file_number = application.file_number or application.reference_number
+		notify_document_upload_task.delay(
+			application_id=application.id,
+			document_id=document.id,
+			document_type=document.document_type,
+			user_name=user_full_name,
+			file_number=file_number,
+		)
+		
 		quality_issues = _run_document_quality_checks(uploaded_file)
 		_create_document_quality_warning(application, document, quality_issues)
 		service_type = (

@@ -1347,10 +1347,11 @@ class EVisaUploadDocumentsAPIView(APIView):
         if photo_file.size > 2 * 1024 * 1024:
             return api_error("applicant_photograph exceeds 2MB limit.", "VALIDATION_ERROR")
 
+        uploaded_documents = []
         for field_name, doc_type in [("passport_bio_page", "passport"), ("applicant_photograph", "photograph")]:
             file_obj = request.FILES.get(field_name)
             rel_path, stored_name = store_encrypted_file(file_obj, app.file_number, field_name)
-            Document.objects.create(
+            document = Document.objects.create(
                 application=app,
                 document_type=doc_type,
                 document_name=file_obj.name,
@@ -1363,10 +1364,11 @@ class EVisaUploadDocumentsAPIView(APIView):
                 mime_type=getattr(file_obj, "content_type", "application/octet-stream"),
                 verification_status="pending",
             )
+            uploaded_documents.append(document)
 
         for file_obj in request.FILES.getlist("supporting_documents"):
             rel_path, stored_name = store_encrypted_file(file_obj, app.file_number, "support")
-            Document.objects.create(
+            document = Document.objects.create(
                 application=app,
                 document_type="other",
                 document_name=file_obj.name,
@@ -1379,6 +1381,7 @@ class EVisaUploadDocumentsAPIView(APIView):
                 mime_type=getattr(file_obj, "content_type", "application/octet-stream"),
                 verification_status="pending",
             )
+            uploaded_documents.append(document)
 
         app.intended_arrival_date = request.data.get("intended_arrival_date") or None
         app.port_of_entry = request.data.get("port_of_entry", "")
@@ -1404,6 +1407,16 @@ class EVisaUploadDocumentsAPIView(APIView):
             app,
             reason="Auto-cancelled: customer re-uploaded documents.",
         )
+        from core.tasks import notify_document_upload_task
+        user_full_name = f"{app.user.first_name} {app.user.last_name}".strip() or app.user.email
+        for document in uploaded_documents:
+            notify_document_upload_task.delay(
+                application_id=app.id,
+                document_id=document.id,
+                document_type=document.document_type,
+                user_name=user_full_name,
+                file_number=app.file_number or app.reference_number,
+            )
 
         return api_success(
             "Documents uploaded and encrypted successfully.",
@@ -1494,6 +1507,15 @@ class EVisaCorrectionResubmitAPIView(APIView):
         _cancel_open_correction_followup_tasks(
             app,
             reason="Auto-cancelled: customer re-uploaded documents.",
+        )
+        from core.tasks import notify_document_upload_task
+        user_full_name = f"{app.user.first_name} {app.user.last_name}".strip() or app.user.email
+        notify_document_upload_task.delay(
+            application_id=app.id,
+            document_id=document.id,
+            document_type=document.document_type,
+            user_name=user_full_name,
+            file_number=app.file_number or app.reference_number,
         )
 
         return api_success(
