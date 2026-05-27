@@ -620,13 +620,33 @@ def _normalize_bool(value):
     return str(value).strip().lower() in {"true", "1", "yes", "on"}
 
 
-def _has_active_evisa_application(email: str):
-    return (
+def _normalize_full_name(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").strip()).lower()
+
+
+def _get_application_full_name(application: Application) -> str:
+    snapshot = _extract_registration_snapshot_from_notes(application.notes)
+    user_name = f"{(application.user.first_name or '').strip()} {(application.user.last_name or '').strip()}".strip()
+    return user_name or str(snapshot.get("full_name") or "").strip()
+
+
+def _has_active_evisa_application(email: str, full_name: str = ""):
+    active_applications = (
         Application.objects.filter(user__email=email, case_type="evisa")
         .exclude(current_stage="closed")
         .exclude(application_status__in=["completed", "rejected"])
-        .first()
+        .select_related("user")
     )
+
+    normalized_full_name = _normalize_full_name(full_name)
+    if not normalized_full_name:
+        return active_applications.first()
+
+    for active_app in active_applications:
+        if _normalize_full_name(_get_application_full_name(active_app)) == normalized_full_name:
+            return active_app
+
+    return None
 
 
 def _build_unique_username(base_value: str) -> str:
@@ -723,10 +743,10 @@ class EVisaRegisterAPIView(APIView):
         if not _normalize_bool(request.data.get("consent")):
             return api_error("Consent is mandatory.", "VALIDATION_ERROR")
 
-        active_app = _has_active_evisa_application(email)
+        active_app = _has_active_evisa_application(email, full_name)
         if active_app:
             return api_error(
-                f"User already exists with active e-visa case {active_app.file_number}.",
+                f"An active application already exists for {full_name} (case {active_app.file_number}).",
                 "USER_ALREADY_EXISTS",
                 status.HTTP_409_CONFLICT,
             )

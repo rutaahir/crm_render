@@ -320,6 +320,10 @@ def _send_ops_manager_alert_email(subject: str, message: str) -> None:
 			message=message,
 			from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 			recipient_list=recipients,
+			html_message=_render_email_html(
+				title=subject,
+				body_html="<p>" + message.replace("\n", "</p><p>") + "</p>",
+			),
 			fail_silently=not settings.DEBUG,
 		)
 	except Exception as exc:
@@ -426,10 +430,14 @@ def _send_payment_confirmed_upload_email(application: Application) -> None:
 			"Your payment is confirmed. Please upload your documents using the link below.\n"
 			f"Upload documents: {upload_link}"
 		),
-		html_message=(
-			f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-			"<p>Your payment is confirmed. Please upload your documents using the link below.</p>"
-			f"<p><a href=\"{upload_link}\">Upload Documents</a></p>"
+		html_message=_render_email_html(
+			title="Payment Confirmed",
+			body_html=(
+				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+				"<p>Your payment is confirmed. Please upload your documents using the link below.</p>"
+			),
+			cta_label="Upload Documents",
+			cta_url=upload_link,
 		),
 	)
 
@@ -444,9 +452,12 @@ def _send_submitted_confirmation_email(application: Application) -> None:
 			f"Reference number: {application.reference_number}\n"
 			"Your application has been submitted to the government authorities."
 		),
-		html_message=(
-			f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-			"<p>Your application has been submitted to the government authorities.</p>"
+		html_message=_render_email_html(
+			title="Application Submitted to Government",
+			body_html=(
+				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+				"<p>Your application has been submitted to the government authorities.</p>"
+			),
 		),
 	)
 	_append_audit_log(application, action="submitted_to_govt_email_sent", actor="system")
@@ -466,10 +477,14 @@ def _send_final_download_email(application: Application) -> None:
 			"Your final documents are ready to download.\n"
 			f"Download link: {download_link}"
 		),
-		html_message=(
-			f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-			"<p>Your final documents are ready to download.</p>"
-			f"<p><a href=\"{download_link}\">Download Documents</a></p>"
+		html_message=_render_email_html(
+			title="Final Documents Ready",
+			body_html=(
+				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+				"<p>Your final documents are ready to download.</p>"
+			),
+			cta_label="Download Documents",
+			cta_url=download_link,
 		),
 	)
 	_append_audit_log(application, action="final_document_email_sent", actor="system")
@@ -505,11 +520,15 @@ def _send_correction_requested_email(application: Application, reminder_hours: i
 			f"{findings_text}\n"
 			f"Upload link: {_payment_upload_link(application)}"
 		),
-		html_message=(
-			f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-			f"<p>{header_text}</p>"
-			f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
-			f"<p><a href=\"{_payment_upload_link(application)}\">Upload Corrected Documents</a></p>"
+		html_message=_render_email_html(
+			title=subject.replace("FlyOCI - ", ""),
+			body_html=(
+				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+				f"<p>{header_text}</p>"
+				f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
+			),
+			cta_label="Upload Corrected Documents",
+			cta_url=_payment_upload_link(application),
 		),
 	)
 
@@ -564,6 +583,14 @@ def _ensure_review_task_and_ops_notification(application: Application) -> None:
 				),
 				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 				recipient_list=[assignee.email],
+				html_message=_render_email_html(
+					title="Document Review Task Created",
+					body_html=(
+						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+						f"<p>Assigned ops user: <strong>{assignee.username}</strong></p>"
+						"<p>Customer finished document upload. Review due in 24 hours.</p>"
+					),
+				),
 				fail_silently=not settings.DEBUG,
 			)
 		except Exception as exc:
@@ -1261,6 +1288,65 @@ def _generate_secure_password() -> str:
 	return f"{secrets.token_urlsafe(24)}Aa1!"
 
 
+def _render_email_html(title: str, body_html: str, cta_label: str = "", cta_url: str = "") -> str:
+	cta_block = f"""
+	<div style="text-align:center;margin:32px 0;">
+	  <a href="{cta_url}" style="background:#1a3a6b;color:#ffffff;text-decoration:none;padding:14px 32px;border-radius:8px;font-size:15px;font-weight:600;display:inline-block;">{cta_label}</a>
+	</div>
+	""" if cta_label and cta_url else ""
+
+	return f"""
+	<!DOCTYPE html>
+	<html lang="en">
+	<head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+	<title>{title}</title></head>
+	<body style="margin:0;padding:0;background:#f0f4f8;font-family:Arial,Helvetica,sans-serif;">
+	  <table width="100%" cellpadding="0" cellspacing="0" style="background:#f0f4f8;padding:40px 0;">
+	    <tr><td align="center">
+	      <table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
+	        <tr>
+	          <td style="background:linear-gradient(135deg,#0f2f66 0%,#1a56db 100%);padding:32px 40px;text-align:center;">
+	            <div style="display:inline-flex;align-items:center;gap:10px;">
+	              <div style="background:#ffffff;border-radius:8px;padding:6px 10px;">
+	                <span style="font-size:20px;font-weight:800;color:#1a56db;letter-spacing:-0.5px;">Fly</span><span style="font-size:20px;font-weight:800;color:#0f2f66;">OCI</span>
+	              </div>
+	              <span style="color:#a8c4f0;font-size:13px;font-weight:500;margin-left:6px;">Independent Visa Services</span>
+	            </div>
+	          </td>
+	        </tr>
+	        <tr>
+	          <td style="background:#eef4ff;padding:20px 40px;border-bottom:1px solid #dde8f5;">
+	            <h1 style="margin:0;font-size:20px;font-weight:700;color:#0f2f66;">{title}</h1>
+	          </td>
+	        </tr>
+	        <tr>
+	          <td style="padding:32px 40px;color:#1d2f4f;font-size:15px;line-height:1.7;">
+	            {body_html}
+	            {cta_block}
+	          </td>
+	        </tr>
+	        <tr>
+	          <td style="padding:0 40px;"><hr style="border:none;border-top:1px solid #e5edf7;margin:0;"/></td>
+	        </tr>
+	        <tr>
+	          <td style="padding:24px 40px;background:#f8fafd;text-align:center;">
+	            <p style="margin:0 0 6px;font-size:13px;color:#6b7d92;">FlyOCI - Independent Private Visa Service</p>
+	            <p style="margin:0 0 6px;font-size:12px;color:#8da1b8;">Not affiliated with any government authority.</p>
+	            <p style="margin:0;font-size:12px;color:#8da1b8;">
+	              <a href="mailto:support@flyoci.com" style="color:#1a56db;text-decoration:none;">support@flyoci.com</a>
+	              &nbsp;·&nbsp;
+	              <a href="https://flyoci.com" style="color:#1a56db;text-decoration:none;">flyoci.com</a>
+	            </p>
+	          </td>
+	        </tr>
+	      </table>
+	    </td></tr>
+	  </table>
+	</body>
+	</html>
+	"""
+
+
 def _send_application_email(application: Application, subject: str, message: str, html_message: str = "") -> None:
 	recipient = (getattr(application.user, "email", "") or "").strip()
 	if not recipient:
@@ -1312,6 +1398,16 @@ def _notify_staff_docs_reuploaded(application: Application) -> None:
 			),
 			from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 			recipient_list=recipient_list,
+			html_message=_render_email_html(
+				title="Customer Re-uploaded Documents",
+				body_html=(
+					f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+					f"<p>Customer: <strong>{customer_name}</strong></p>"
+					"<p>Documents have been re-uploaded and are ready for second review.</p>"
+				),
+				cta_label="Open Admin Panel",
+				cta_url=f"{frontend_base}/admin/kanban",
+			),
 			fail_silently=not settings.DEBUG,
 		)
 	except Exception as exc:
@@ -1328,9 +1424,11 @@ def _send_payment_reminder_email(application: Application) -> None:
 			f"Amount due: GBP {amount_due_major}\n"
 			f"Pay now: {frontend_base}/dashboard"
 		),
-		html_message=(
-			f"<p>Amount due: <strong>GBP {amount_due_major}</strong></p>"
-			f"<p><a href=\"{frontend_base}/dashboard\">Pay Now</a></p>"
+		html_message=_render_email_html(
+			title="Complete Your Payment",
+			body_html=f"<p>Amount due: <strong>GBP {amount_due_major}</strong></p>",
+			cta_label="Pay Now",
+			cta_url=f"{frontend_base}/dashboard",
 		),
 	)
 
@@ -1344,9 +1442,11 @@ def _send_upload_reminder_email(application: Application) -> None:
 			"Payment confirmed. Please upload your required documents to continue.\n"
 			f"Upload now: {frontend_base}/dashboard"
 		),
-		html_message=(
-			"<p>Payment confirmed. Please upload your required documents to continue.</p>"
-			f"<p><a href=\"{frontend_base}/dashboard\">Upload Documents</a></p>"
+		html_message=_render_email_html(
+			title="Upload Your Documents",
+			body_html="<p>Payment confirmed. Please upload your required documents to continue.</p>",
+			cta_label="Upload Documents",
+			cta_url=f"{frontend_base}/dashboard",
 		),
 	)
 
@@ -1409,6 +1509,15 @@ def _notify_passport_quote_paid_ops(application: Application) -> None:
 			),
 			from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 			recipient_list=recipient_list,
+				html_message=_render_email_html(
+					title="Passport Renewal Quote Paid",
+					body_html=(
+						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+						f"<p>Customer: <strong>{customer_name}</strong></p>"
+						f"<p>Paid amount: <strong>GBP {Decimal(application.quoted_fee or 0):.2f}</strong></p>"
+						"<p>Status updated to PAID.</p>"
+					),
+				),
 			fail_silently=not settings.DEBUG,
 		)
 	except Exception as exc:
@@ -1943,6 +2052,16 @@ class RegisterAPIView(APIView):
 				),
 				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 				recipient_list=[email],
+				html_message=_render_email_html(
+					title="Registration Confirmed",
+					body_html=(
+						"<p>Your registration is complete.</p>"
+						f"<p>Application ID: <strong>{application_identifier}</strong></p>"
+						"<p>You can now continue in your FlyOCI dashboard.</p>"
+					),
+					cta_label="Open Dashboard",
+					cta_url=f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/dashboard",
+				),
 				fail_silently=not settings.DEBUG,
 			)
 		except Exception as exc:
@@ -1993,6 +2112,16 @@ class RequestSignupOTPAPIView(APIView):
 				message=f"Your FlyOCI signup OTP is {otp}. It expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes.",
 				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 				recipient_list=[email],
+				html_message=_render_email_html(
+					title="Signup OTP",
+					body_html=(
+						"<p>Your FlyOCI OTP code is:</p>"
+						"<div style=\"text-align:center;margin:24px 0;\">"
+						f"  <span style=\"font-size:36px;font-weight:800;letter-spacing:8px;color:#1a56db;background:#eef4ff;padding:16px 32px;border-radius:10px;display:inline-block;\">{otp}</span>"
+						"</div>"
+						f"<p style=\"color:#6b7d92;font-size:13px;\">Expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes. Do not share this code.</p>"
+					),
+				),
 				fail_silently=False,
 			)
 		except Exception:
@@ -2046,6 +2175,16 @@ class RequestLoginOTPAPIView(APIView):
 				message=f"Your FlyOCI login OTP is {otp}. It expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes.",
 				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 				recipient_list=[email],
+				html_message=_render_email_html(
+					title="Login OTP",
+					body_html=(
+						"<p>Your FlyOCI OTP code is:</p>"
+						"<div style=\"text-align:center;margin:24px 0;\">"
+						f"  <span style=\"font-size:36px;font-weight:800;letter-spacing:8px;color:#1a56db;background:#eef4ff;padding:16px 32px;border-radius:10px;display:inline-block;\">{otp}</span>"
+						"</div>"
+						f"<p style=\"color:#6b7d92;font-size:13px;\">Expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes. Do not share this code.</p>"
+					),
+				),
 				fail_silently=False,
 			)
 		except Exception:
@@ -2863,6 +3002,16 @@ class AdminStaffCreateAPIView(APIView):
 					),
 					from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 					recipient_list=[staff_user.email],
+					html_message=_render_email_html(
+						title="Staff Account Created",
+						body_html=(
+							f"<p>Hello {staff_user.full_name},</p>"
+							"<p>Your staff account has been created.</p>"
+							f"<p>Username: <strong>{staff_user.username}</strong></p>"
+							f"<p>Role: <strong>{staff_user.role}</strong></p>"
+							"<p>Your account is now active.</p>"
+						),
+					),
 					fail_silently=False,
 				)
 			except Exception:
@@ -3057,6 +3206,15 @@ class StaffForgotPasswordRequestAPIView(APIView):
 				),
 				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 				recipient_list=[staff_user.email],
+				html_message=_render_email_html(
+					title="Staff Password Reset",
+					body_html=(
+						f"<p>Hello {staff_user.full_name},</p>"
+						f"<p>This link expires in {STAFF_RESET_LINK_EXPIRY_MINUTES} minutes.</p>"
+					),
+					cta_label="Reset Password",
+					cta_url=reset_url,
+				),
 				fail_silently=False,
 			)
 		except Exception:
@@ -3514,21 +3672,24 @@ class AdminAlertListAPIView(APIView):
 				and alert.metadata.get("processed_by") == getattr(request.user, "username", "")
 			):
 				continue
-			notifications.append({
-					"id": f"alert-{alert.id}",
-					"type": alert.alert_type,
-					"type_label": get_alert_type_label(alert.alert_type),
-					"message": format_notification_message({
-						"action_type": alert.alert_type,
-						"metadata": alert.message or alert.metadata,
-						"actor": "System Admin",
-						"reference": alert.source_reference,
-					}),
-					"timestamp": alert.last_seen_at.isoformat() if alert.last_seen_at else None,
-					"is_read": alert.status == "acknowledged",
-					"severity": alert.severity,
-					"task_ids": alert.metadata.get("task_ids") if isinstance(alert.metadata, dict) else None,  # ✅ add this
-				})
+			message_payload = dict(
+				action_type=alert.alert_type,
+				metadata=alert.message or alert.metadata,
+				actor="System Admin",
+				reference=alert.source_reference,
+			)
+			notifications.append(
+				dict(
+					id=f"alert-{alert.id}",
+					type=alert.alert_type,
+					type_label=get_alert_type_label(alert.alert_type),
+					message=format_notification_message(message_payload),
+					timestamp=alert.last_seen_at.isoformat() if alert.last_seen_at else None,
+					is_read=alert.status == "acknowledged",
+					severity=alert.severity,
+					task_ids=alert.metadata.get("task_ids") if isinstance(alert.metadata, dict) else None,
+				)
+			)
 
 		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") == "admin":
 			recent_logs = (
@@ -3978,6 +4139,17 @@ class RequestForgotPasswordOTPAPIView(APIView):
 				message=f"Your FlyOCI password reset OTP is {otp}. It expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes. If you didn't request this, ignore this email.",
 				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 				recipient_list=[email],
+				html_message=_render_email_html(
+					title="Password Reset OTP",
+					body_html=(
+						"<p>Your FlyOCI OTP code is:</p>"
+						"<div style=\"text-align:center;margin:24px 0;\">"
+						f"  <span style=\"font-size:36px;font-weight:800;letter-spacing:8px;color:#1a56db;background:#eef4ff;padding:16px 32px;border-radius:10px;display:inline-block;\">{otp}</span>"
+						"</div>"
+						f"<p style=\"color:#6b7d92;font-size:13px;\">Expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes. Do not share this code.</p>"
+						"<p style=\"color:#6b7d92;font-size:13px;\">If you didn't request this, ignore this email.</p>"
+					),
+				),
 				fail_silently=False,
 			)
 		except Exception:
@@ -4069,6 +4241,17 @@ class RequestChangePasswordOTPAPIView(APIView):
 				message=f"Your FlyOCI change password OTP is {otp}. It expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes. If you didn't request this, ignore this email.",
 				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 				recipient_list=[email],
+				html_message=_render_email_html(
+					title="Change Password OTP",
+					body_html=(
+						"<p>Your FlyOCI OTP code is:</p>"
+						"<div style=\"text-align:center;margin:24px 0;\">"
+						f"  <span style=\"font-size:36px;font-weight:800;letter-spacing:8px;color:#1a56db;background:#eef4ff;padding:16px 32px;border-radius:10px;display:inline-block;\">{otp}</span>"
+						"</div>"
+						f"<p style=\"color:#6b7d92;font-size:13px;\">Expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes. Do not share this code.</p>"
+						"<p style=\"color:#6b7d92;font-size:13px;\">If you didn't request this, ignore this email.</p>"
+					),
+				),
 				fail_silently=False,
 			)
 		except Exception:
@@ -4474,9 +4657,12 @@ class ApplicationListCreateAPIView(APIView):
 				"Your application has been created successfully.\n"
 				f"Application ID: {app.reference_number}"
 			),
-			html_message=(
-				"<p>Your application has been created successfully.</p>"
-				f"<p><strong>Application ID:</strong> {app.reference_number}</p>"
+			html_message=_render_email_html(
+				title="Application Created",
+				body_html=(
+					"<p>Your application has been created successfully.</p>"
+					f"<p><strong>Application ID:</strong> {app.reference_number}</p>"
+				),
 			),
 		)
 		return api_success(
@@ -4520,9 +4706,12 @@ class ApplicationCreateAPIView(APIView):
 				"Your application has been created successfully.\n"
 				f"Application ID: {app.reference_number}"
 			),
-			html_message=(
-				"<p>Your application has been created successfully.</p>"
-				f"<p><strong>Application ID:</strong> {app.reference_number}</p>"
+			html_message=_render_email_html(
+				title="Application Created",
+				body_html=(
+					"<p>Your application has been created successfully.</p>"
+					f"<p><strong>Application ID:</strong> {app.reference_number}</p>"
+				),
 			),
 		)
 		return api_success(
@@ -5124,7 +5313,10 @@ class AdminApplicationMessageAPIView(APIView):
 			application,
 			subject=subject,
 			message=description,
-			html_message=f"<p>{description.replace(chr(10), '<br/>')}</p>",
+			html_message=_render_email_html(
+				title=subject,
+				body_html=f"<p>{description.replace(chr(10), '<br/>')}</p>",
+			),
 		)
 
 		_append_audit_log(
@@ -6210,13 +6402,17 @@ class AuditResultAdminAPIView(APIView):
 					f"Pay now: {dashboard_url}\n"
 					f"Audit credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}"
 				),
-				html_message=(
-					f"<p>Hi {customer_name},</p>"
-					f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-					"<p>Your documents have been verified.</p>"
-					f"<p>Please complete your payment of <strong>GBP {amount_due_major}</strong> to proceed.</p>"
-					f"<p><a href=\"{dashboard_url}\">Pay Now</a></p>"
-					f"<p>Audit credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}</p>"
+				html_message=_render_email_html(
+					title="Your Documents Are Approved",
+					body_html=(
+						f"<p>Hi {customer_name},</p>"
+						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+						"<p>Your documents have been verified.</p>"
+						f"<p>Please complete your payment of <strong>GBP {amount_due_major}</strong> to proceed.</p>"
+						f"<p>Audit credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}</p>"
+					),
+					cta_label="Pay Now",
+					cta_url=dashboard_url,
 				),
 			)
 			_send_correction_requested_email(application, reminder_hours=0)
@@ -6245,13 +6441,17 @@ class AuditResultAdminAPIView(APIView):
 					f"Dashboard: {dashboard_url}\n"
 					"Deadline: please upload within 72 hours."
 				),
-				html_message=(
-					f"<p>Hi {customer_name},</p>"
-					f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-					"<p>Please re-upload the following documents:</p>"
-					f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
-					f"<p><a href=\"{dashboard_url}\">Log In to Re-upload</a></p>"
-					"<p>Deadline: please upload within 72 hours.</p>"
+				html_message=_render_email_html(
+					title="Documents Need Correction",
+					body_html=(
+						f"<p>Hi {customer_name},</p>"
+						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+						"<p>Please re-upload the following documents:</p>"
+						f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
+						"<p>Deadline: please upload within 72 hours.</p>"
+					),
+					cta_label="Log In to Re-upload",
+					cta_url=dashboard_url,
 				),
 			)
 		elif application.audit_result == "red":
@@ -6267,12 +6467,15 @@ class AuditResultAdminAPIView(APIView):
 					f"Reason: {reason}\n"
 					"Please contact support@flyoci.com"
 				),
-				html_message=(
-					f"<p>Hi {customer_name},</p>"
-					f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-					"<p>Your application cannot proceed.</p>"
-					f"<p>Reason: {reason}</p>"
-					"<p>Please contact <a href=\"mailto:support@flyoci.com\">support@flyoci.com</a>.</p>"
+				html_message=_render_email_html(
+					title="Application Update",
+					body_html=(
+						f"<p>Hi {customer_name},</p>"
+						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+						"<p>Your application cannot proceed.</p>"
+						f"<p>Reason: {reason}</p>"
+						"<p>Please contact <a href=\"mailto:support@flyoci.com\">support@flyoci.com</a>.</p>"
+					),
 				),
 			)
 
@@ -6449,6 +6652,16 @@ class TaskAssignStaffAPIView(APIView):
 					),
 					from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 					recipient_list=[staff.email],
+					html_message=_render_email_html(
+						title="Task Assigned to You",
+						body_html=(
+							f"<p>Reference number: <strong>{task.application.reference_number}</strong></p>"
+							f"<p>Task type: <strong>{task.task_type}</strong></p>"
+							f"<p>Priority: <strong>{task.priority}</strong></p>"
+							f"<p>Description: {task.description}</p>"
+							f"<p>Deadline: {task.deadline}</p>"
+						),
+					),
 					fail_silently=True,
 				)
 			except Exception as exc:
@@ -6519,6 +6732,17 @@ class AdminTaskAssignDirectAPIView(APIView):
 					),
 					from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 					recipient_list=[staff.email],
+					html_message=_render_email_html(
+						title="Task Assigned to You (Admin Assignment)",
+						body_html=(
+							"<p>An admin has assigned a task to you.</p>"
+							f"<p>Reference number: <strong>{task.application.reference_number}</strong></p>"
+							f"<p>Task type: <strong>{task.task_type}</strong></p>"
+							f"<p>Priority: <strong>{task.priority}</strong></p>"
+							f"<p>Description: {task.description}</p>"
+							f"<p>Deadline: {task.deadline}</p>"
+						),
+					),
 					fail_silently=True,
 				)
 			except Exception as exc:
@@ -6954,14 +7178,18 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 				"We'll keep you updated via email and WhatsApp.\n\n"
 				f"Track your application: {getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/track?case={quote(application.reference_number)}"
 			),
-			html_message=(
-				f"<p>Dear {(getattr(application.user, 'first_name', '') or 'Customer')},</p>"
-				"<p>Payment received for your passport renewal.</p>"
-				f"<p><strong>File Number:</strong> {(application.file_number or application.reference_number or '').strip()}</p>"
-				f"<p><strong>Amount Paid:</strong> GBP {Decimal(application.quoted_fee or 0):.2f}</p>"
-				"<p>Our team will now begin processing your application. We'll keep you updated via email and WhatsApp.</p>"
-				f"<p>Track your application: {getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/track?case={quote(application.reference_number)}</p>"
-			),
+				html_message=_render_email_html(
+					title="Payment Confirmed - Passport Renewal",
+					body_html=(
+						f"<p>Dear {(getattr(application.user, 'first_name', '') or 'Customer')},</p>"
+						"<p>Payment received for your passport renewal.</p>"
+						f"<p><strong>File Number:</strong> {(application.file_number or application.reference_number or '').strip()}</p>"
+						f"<p><strong>Amount Paid:</strong> GBP {Decimal(application.quoted_fee or 0):.2f}</p>"
+						"<p>Our team will now begin processing your application. We'll keep you updated via email and WhatsApp.</p>"
+					),
+					cta_label="Track Application",
+					cta_url=f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/track?case={quote(application.reference_number)}",
+				),
 		)
 		_notify_passport_quote_paid_ops(application)
 		_upsert_admin_alert(
