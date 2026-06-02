@@ -3738,6 +3738,307 @@ class AdminAlertListAPIView(APIView):
 		return api_success("Admin alerts fetched successfully.", payload)
 
 
+class AdminLogsAPIView(APIView):
+	"""Unified admin logs feed (login attempts, staff audit events, activity logs)."""
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager"]
+
+	def get(self, request):
+		search = str(request.query_params.get("search") or "").strip().lower()
+		event_type = str(request.query_params.get("event_type") or "all").strip().lower()
+		date_from = str(request.query_params.get("date_from") or "").strip()
+		date_to = str(request.query_params.get("date_to") or "").strip()
+		try:
+			limit = min(max(int(request.query_params.get("limit", 200)), 1), 500)
+		except (TypeError, ValueError):
+			limit = 200
+		try:
+			offset = max(int(request.query_params.get("offset", 0)), 0)
+		except (TypeError, ValueError):
+			offset = 0
+
+		def _matches_search(row: dict) -> bool:
+			if not search:
+				return True
+			blob = " ".join(
+				[
+					str(row.get("event") or ""),
+					str(row.get("name") or ""),
+					str(row.get("ip_address") or ""),
+					str(row.get("website_visit_page") or ""),
+					str(row.get("target") or ""),
+				]
+			).lower()
+			return search in blob
+
+		def _normalize_page(value: str) -> str:
+			raw = str(value or "").strip()
+			if not raw:
+				return ""
+			# Strip URL scheme+domain when present.
+			if "://" in raw:
+				try:
+					raw = "/" + raw.split("://", 1)[1].split("/", 1)[1]
+				except Exception:
+					raw = "/"
+			# Keep only path segment (exclude query/hash) for cleaner logs table.
+			raw = raw.split("?", 1)[0].split("#", 1)[0].strip()
+			if raw and not raw.startswith("/"):
+				raw = f"/{raw}"
+			return raw
+
+		def _extract_page(target: str) -> str:
+			target_value = str(target or "").strip()
+			if not target_value:
+				return ""
+			if "page:" in target_value.lower():
+				parts = target_value.split("|")
+				for part in parts:
+					if part.lower().startswith("page:"):
+						return _normalize_page(part.split(":", 1)[1].strip())
+			if "/" in target_value:
+				return _normalize_page(target_value)
+			return ""
+
+		log_rows: list[dict] = []
+
+		login_attempts = StaffLoginAttempt.objects.all().order_by("-timestamp")[:600]
+		for item in login_attempts:
+			row = {
+				"id": f"staff-login-{item.id}",
+				"record_id": item.id,
+				"source": "staff_login_attempt",
+				"event_type": "login" if item.success else "failed_attempt",
+				"event": "login_success" if item.success else "login_failed",
+				"name": item.email or "Unknown",
+				"ip_address": item.ip_address or "",
+				"website_visit_page": "/admin/login",
+				"target": "Admin login",
+				"timestamp": item.timestamp.isoformat() if item.timestamp else None,
+			}
+			log_rows.append(row)
+
+		staff_audit_logs = StaffAuditLog.objects.select_related("staff_user").order_by("-timestamp")[:900]
+		for item in staff_audit_logs:
+			action = str(item.action or "").strip().lower()
+			target = str(item.target or "").strip()
+			page = _extract_page(target)
+			if action in {"login", "login_success", "logout"}:
+				derived_type = "login"
+			elif action in {"login_failed", "account_locked", "security_breach"}:
+				derived_type = "failed_attempt"
+			elif action in {"page_view", "page_visit"} or bool(page):
+				derived_type = "website_visit"
+			else:
+				derived_type = "event"
+
+			row = {
+				"id": f"staff-audit-{item.id}",
+				"record_id": item.id,
+				"source": "staff_audit_log",
+				"event_type": derived_type,
+				"event": action or "event",
+				"name": item.staff_user.full_name if item.staff_user and item.staff_user.full_name else (item.staff_user.username if item.staff_user else "System"),
+				"ip_address": item.ip_address or "",
+				"website_visit_page": page,
+				"target": target,
+				"timestamp": item.timestamp.isoformat() if item.timestamp else None,
+			}
+			log_rows.append(row)
+
+		activity_logs = ActivityLog.objects.select_related("user").order_by("-created_at")[:900]
+		for item in activity_logs:
+			action_type = str(item.action_type or "").strip().lower()
+			entity_type = str(item.entity_type or "").strip().lower()
+			change_description = str(item.change_description or "").strip()
+			website_page = _normalize_page(change_description) if "/" in change_description else ""
+			if action_type in {"login", "logout"}:
+				derived_type = "login"
+			elif bool(getattr(item, "failed_login_attempt", False)):
+				derived_type = "failed_attempt"
+			elif action_type == "view":
+				derived_type = "website_visit"
+			else:
+				derived_type = "event"
+
+			row = {
+				"id": f"activity-{item.id}",
+				"record_id": item.id,
+				"source": "activity_log",
+				"event_type": derived_type,
+				"event": f"{action_type}:{entity_type}" if entity_type else action_type,
+				"name": item.user.email if item.user else "System",
+				"ip_address": item.ip_address or "",
+				"website_visit_page": website_page,
+				"target": change_description,
+				"timestamp": item.created_at.isoformat() if item.created_at else None,
+			}
+			log_rows.append(row)
+
+		# KPI summary must remain stable regardless of active filter/search.
+		global_summary = {
+			"total": len(log_rows),
+			"login_count": sum(1 for row in log_rows if row.get("event_type") == "login"),
+			"failed_attempt_count": sum(1 for row in log_rows if row.get("event_type") == "failed_attempt"),
+			"website_visit_count": sum(1 for row in log_rows if row.get("event_type") == "website_visit"),
+			"event_count": sum(1 for row in log_rows if row.get("event_type") == "event"),
+		}
+
+		filtered_rows = log_rows
+		if event_type in {"login", "failed_attempt", "website_visit", "event"}:
+			filtered_rows = [row for row in filtered_rows if row.get("event_type") == event_type]
+		if search:
+			filtered_rows = [row for row in filtered_rows if _matches_search(row)]
+		if date_from or date_to:
+			from_day = None
+			to_day = None
+			try:
+				from_day = datetime.fromisoformat(date_from).date() if date_from else None
+			except Exception:
+				from_day = None
+			try:
+				to_day = datetime.fromisoformat(date_to).date() if date_to else None
+			except Exception:
+				to_day = None
+
+			def _in_date_range(row: dict) -> bool:
+				ts = row.get("timestamp")
+				if not ts:
+					return False
+				try:
+					ts_day = datetime.fromisoformat(str(ts).replace("Z", "+00:00")).date()
+				except Exception:
+					return False
+				if from_day and ts_day < from_day:
+					return False
+				if to_day and ts_day > to_day:
+					return False
+				return True
+
+			filtered_rows = [row for row in filtered_rows if _in_date_range(row)]
+
+		filtered_rows.sort(key=lambda row: row.get("timestamp") or "", reverse=True)
+		total_count = len(filtered_rows)
+		paginated = filtered_rows[offset:offset + limit]
+
+		return api_success(
+			"Admin logs fetched successfully.",
+			{
+				"results": paginated,
+				"summary": global_summary,
+				"pagination": {
+					"limit": limit,
+					"offset": offset,
+					"total": total_count,
+					"has_more": offset + limit < total_count,
+				},
+			},
+		)
+
+	def delete(self, request):
+		items = request.data.get("items", [])
+		if not isinstance(items, list) or not items:
+			return api_error(
+				"Provide items as a non-empty list.",
+				error_code="VALIDATION_ERROR",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		login_ids: list[int] = []
+		audit_ids: list[int] = []
+		activity_ids: list[int] = []
+
+		for row in items:
+			if not isinstance(row, dict):
+				continue
+			source = str(row.get("source") or "").strip()
+			record_id = row.get("record_id")
+			try:
+				record_id_int = int(record_id)
+			except (TypeError, ValueError):
+				continue
+			if record_id_int <= 0:
+				continue
+			if source == "staff_login_attempt":
+				login_ids.append(record_id_int)
+			elif source == "staff_audit_log":
+				audit_ids.append(record_id_int)
+			elif source == "activity_log":
+				activity_ids.append(record_id_int)
+
+		if not login_ids and not audit_ids and not activity_ids:
+			return api_error(
+				"No valid log rows selected.",
+				error_code="VALIDATION_ERROR",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		deleted = {
+			"staff_login_attempt": 0,
+			"staff_audit_log": 0,
+			"activity_log": 0,
+		}
+
+		with transaction.atomic():
+			if login_ids:
+				deleted["staff_login_attempt"], _ = StaffLoginAttempt.objects.filter(id__in=login_ids).delete()
+			if audit_ids:
+				deleted["staff_audit_log"], _ = StaffAuditLog.objects.filter(id__in=audit_ids).delete()
+			if activity_ids:
+				deleted["activity_log"], _ = ActivityLog.objects.filter(id__in=activity_ids).delete()
+
+		total_deleted = sum(deleted.values())
+		_log_staff_audit_action(
+			staff_user=request.user if isinstance(request.user, StaffUser) else None,
+			action="admin_logs_deleted",
+			target=f"total:{total_deleted}|login:{deleted['staff_login_attempt']}|audit:{deleted['staff_audit_log']}|activity:{deleted['activity_log']}",
+			ip_address=_get_client_ip(request),
+		)
+
+		return api_success(
+			"Selected logs deleted successfully.",
+			{
+				"deleted": deleted,
+				"total_deleted": total_deleted,
+			},
+		)
+
+
+class PageVisitLogAPIView(APIView):
+	"""Capture customer/public website page visits for central logs."""
+	permission_classes = [permissions.AllowAny]
+	authentication_classes = []
+
+	def post(self, request):
+		page_raw = str(request.data.get("page") or "").strip()
+		if not page_raw:
+			return api_error("page is required.", error_code="VALIDATION_ERROR")
+
+		page = page_raw.split("?", 1)[0].split("#", 1)[0].strip()
+		if page and not page.startswith("/"):
+			page = f"/{page}"
+		if not page:
+			return api_error("Invalid page path.", error_code="VALIDATION_ERROR")
+
+		user_obj = None
+		try:
+			if getattr(request, "user", None) and getattr(request.user, "is_authenticated", False):
+				user_obj = get_or_create_core_user(request.user)
+		except Exception:
+			user_obj = None
+
+		ActivityLog.objects.create(
+			user=user_obj,
+			action_type="view",
+			entity_type="application",
+			entity_id=None,
+			change_description=page,
+			ip_address=_get_client_ip(request),
+		)
+		return api_success("Page visit logged.", {"page": page})
+
+
 class AdminAlertStatusAPIView(APIView):
 	authentication_classes = [StaffJWTAuthentication]
 	permission_classes = [StaffRolePermission]

@@ -278,7 +278,7 @@ FlyOCI Team
                 "Use the magic link URL for tracking or the resume button to continue your application.",
         body_html,
                 secondary_cta_label="Resume Application",
-                secondary_cta_url=resume_link_url,
+                
     )
 
     try:
@@ -530,7 +530,7 @@ def _resolve_resume_route(app: Application) -> tuple[str, str]:
 
     # ✅ STEP 1: Email verification
     if not app.email_confirmed:
-        return "registration", f"/indian-e-visa?case={app.file_number}"
+        return "confirm_email", f"/indian-e-visa/confirm-email?case={app.file_number}"
 
     # ✅ STEP 2: Payment
     if not app.payment_confirmed:
@@ -1714,6 +1714,8 @@ class MagicLinkRequestAPIView(APIView):
                 "message": "Check your email for the passwordless login link",
             },
         )
+
+
 
 
 class MagicLinkVerifyAPIView(APIView):

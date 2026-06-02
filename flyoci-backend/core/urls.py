@@ -19,6 +19,7 @@ from core.evisa import (
 
 from core.views import (
     AdminAlertListAPIView,
+    AdminLogsAPIView,
     AdminAlertStatusAPIView,
     EasyFlyBookingDetailAPIView,
     EasyFlyBookingListAPIView,
@@ -41,6 +42,7 @@ from core.views import (
     AdminApplicationMessageAPIView,
     AdminApplicationReminderAPIView,
     AdminPassportRenewalPendingQuotesAPIView,
+    PageVisitLogAPIView,
     AdminPassportRenewalSetQuoteAPIView,
     AdminDocumentStatusAPIView,
     ApplicationDetailAPIView,
@@ -134,6 +136,7 @@ urlpatterns = [
     path("admin/login/", AdminLoginAPIView.as_view(), name="admin-login"),
     path("admin/dashboard/overview/", AdminDashboardOverviewAPIView.as_view(), name="admin-dashboard-overview"),
     path("admin/alerts/", AdminAlertListAPIView.as_view(), name="admin-alerts"),
+    path("admin/logs/", AdminLogsAPIView.as_view(), name="admin-logs"),
     path("admin/alerts/<int:alert_id>/status/", AdminAlertStatusAPIView.as_view(), name="admin-alert-status"),
     path("admin/easyfly/bookings/", EasyFlyBookingListAPIView.as_view(), name="admin-easyfly-bookings"),
     path("admin/easyfly/bookings/<int:booking_id>/", EasyFlyBookingDetailAPIView.as_view(), name="admin-easyfly-booking-detail"),
@@ -161,6 +164,7 @@ urlpatterns = [
     path("auth/refresh/", TokenRefreshView.as_view(), name="auth-refresh"),
     path("auth/logout/", LogoutAPIView.as_view(), name="auth-logout"),
     path("auth/me/", MeAPIView.as_view(), name="auth-me"),
+    path("activity/page-visit/", PageVisitLogAPIView.as_view(), name="activity-page-visit"),
     path("auth/forgot-password/request-otp/", RequestForgotPasswordOTPAPIView.as_view(), name="auth-forgot-password-request-otp"),
     path("auth/forgot-password/verify-otp/", VerifyForgotPasswordOTPAPIView.as_view(), name="auth-forgot-password-verify-otp"),
     path("auth/forgot-password/reset/", ForgotPasswordResetAPIView.as_view(), name="auth-forgot-password-reset"),
