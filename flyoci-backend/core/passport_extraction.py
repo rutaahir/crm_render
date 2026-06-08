@@ -10,8 +10,12 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from passporteye import read_mrz
 
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-
+import platform
+if platform.system() == "Windows":
+    pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+else:
+    pytesseract.pytesseract.tesseract_cmd = "/usr/bin/tesseract"
+    
 NATIONALITY_MAP = {
     "AFG": "Afghan", "AGO": "Angolan", "ALB": "Albanian", "AND": "Andorran",
     "ARE": "Emirati", "ARG": "Argentine", "ARM": "Armenian", "AUS": "Australian",
