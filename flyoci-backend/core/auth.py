@@ -135,7 +135,17 @@ class StaffRolePermission(permissions.BasePermission):
         if not allowed_roles:
             return True
 
-        return user.role in set(allowed_roles)
+        if user.role in set(allowed_roles):
+            return True
+
+        # Multi-role console views also accept dynamically defined roles.
+        if len(allowed_roles) > 1:
+            from core.models import ConsoleRoleDefinition
+
+            if ConsoleRoleDefinition.objects.filter(slug=user.role).exists():
+                return True
+
+        return False
 
 
 def staff_roles_required(*roles):

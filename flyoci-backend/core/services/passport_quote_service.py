@@ -136,7 +136,9 @@ def send_passport_quote_dashboard_email(application: Application) -> bool:
     if not recipient or quoted_fee is None:
         return False
 
-    frontend_base = getattr(settings, "FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
+    from core.email_branding import get_frontend_base_url, render_email_html
+
+    frontend_base = get_frontend_base_url()
     case_ref = (application.file_number or application.reference_number or "").strip()
     dashboard_link = f"{frontend_base}/dashboard/document-audit?reference={application.reference_number}&resume=1&focusQuote=1"
     quoted_fee_major = Decimal(quoted_fee).quantize(Decimal("0.01"))
@@ -162,12 +164,17 @@ def send_passport_quote_dashboard_email(application: Application) -> bool:
             ),
             from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
             recipient_list=[recipient],
-            html_message=(
-                "<p>Your passport renewal quote is now ready.</p>"
-                f"<p><strong>Reference:</strong> {application.reference_number}</p>"
-                f"<p><strong>File number:</strong> {case_ref}</p>"
-                f"<p><strong>Quoted fee:</strong> GBP {quoted_fee_major:.2f}</p>"
-                f"<p>Please <a href=\"{dashboard_link}\">log in to your dashboard</a> to review and pay.</p>"
+            html_message=render_email_html(
+                f"Your FlyOCI quote is ready - {case_ref}",
+                (
+                    "<p>Your passport renewal quote is now ready.</p>"
+                    f"<p><strong>Reference:</strong> {application.reference_number}</p>"
+                    f"<p><strong>File number:</strong> {case_ref}</p>"
+                    f"<p><strong>Quoted fee:</strong> GBP {quoted_fee_major:.2f}</p>"
+                    f"<p>Please log in to your dashboard to review and pay.</p>"
+                ),
+                cta_label="Review quote in dashboard",
+                cta_url=dashboard_link,
             ),
             fail_silently=not settings.DEBUG,
         )
@@ -193,7 +200,9 @@ def notify_customer_quote_ready(application_id: int) -> bool:
         or "Customer"
     )
     file_number = (application.file_number or application.reference_number or "").strip()
-    dashboard_base = getattr(settings, "FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
+    from core.email_branding import get_frontend_base_url, render_email_html
+
+    dashboard_base = get_frontend_base_url()
     dashboard_url = f"{dashboard_base}/dashboard/document-audit"
     quote_amount = _quote_amount_major_text(application)
     expires_at = application.quote_expires_at

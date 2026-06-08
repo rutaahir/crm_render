@@ -1,0 +1,229 @@
+"""Form review workload task + admin/ops notifications when a case enters Review Pending."""
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+
+from django.conf import settings
+from core.services.email_delivery_log_service import send_tracked_email
+from django.db import transaction
+from django.utils import timezone
+
+from core.models import Application, StaffUser, Task
+from core.services.task_notification_recipients import (
+    filter_emails_by_notification_module,
+    resolve_task_related_targets,
+)
+
+logger = logging.getLogger(__name__)
+
+PENDING_TASK_STATUSES = ["new", "in_progress", "blocked"]
+FORM_REVIEW_SLA_HOURS = 24
+FORM_REVIEW_ALERT_TYPE = "form_review_pending"
+FORM_REVIEW_NOTIFY_ROLES = ("admin", "ops_manager")
+
+
+def _form_review_task_marker(application_id: int, round_key: str) -> str:
+    return f"[review_task:form-review:{application_id}:{round_key}]"
+
+
+def _staff_emails(roles: tuple[str, ...]) -> list[str]:
+    return list(
+        StaffUser.objects.filter(is_active=True, role__in=roles)
+        .exclude(email__isnull=True)
+        .exclude(email="")
+        .values_list("email", flat=True)
+        .distinct()
+    )
+
+
+def _render_email_html(title: str, body_html: str) -> str:
+    from core.email_branding import render_email_html
+
+    return render_email_html(title, body_html, footer_tagline="Admin Console")
+
+
+def _cancel_other_open_form_review_tasks(application: Application, keep_marker: str) -> None:
+    now_ts = timezone.now()
+    others = Task.objects.filter(
+        application=application,
+        task_type="form_review",
+        status__in=PENDING_TASK_STATUSES,
+    ).exclude(description__icontains=keep_marker)
+    for task in others:
+        notes = (task.completion_notes or "").strip()
+        task.completion_notes = (
+            f"{notes}\nSuperseded by a new form review request.".strip()
+            if notes
+            else "Superseded by a new form review request."
+        )
+        task.status = "cancelled"
+        task.completed_at = now_ts
+        task.updated_at = now_ts
+        task.save(update_fields=["completion_notes", "status", "completed_at", "updated_at"])
+
+
+def notify_form_review_pending(
+    application: Application,
+    task: Task,
+    *,
+    submitted_by: StaffUser | None = None,
+) -> dict:
+    """In-console alert + email to admin and ops manager."""
+    reference = application.reference_number or f"APP-{application.id}"
+    file_number = (application.file_number or reference).strip()
+    customer = getattr(application.user, "email", "") or "Customer"
+    if application.user:
+        customer = (
+            f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip()
+            or getattr(application.user, "email", "")
+            or "Customer"
+        )
+    submitted_by_label = ""
+    if submitted_by:
+        submitted_by_label = (submitted_by.full_name or submitted_by.username or "").strip()
+
+    deadline_label = ""
+    if task.deadline:
+        deadline_label = timezone.localtime(task.deadline).strftime("%d %b %Y, %H:%M")
+
+    intro = (
+        f"{customer}'s application {file_number} ({reference}) was sent to Review Pending"
+        f"{f' by {submitted_by_label}' if submitted_by_label else ''}."
+    )
+    if deadline_label:
+        intro += f" Review deadline: {deadline_label}."
+
+    notify_targets = resolve_task_related_targets(application.id, prefer_task=task)
+    recipients = filter_emails_by_notification_module(
+        list(notify_targets.get("emails") or []),
+        "tasks",
+    )
+
+    emailed = 0
+    if recipients:
+        from core.email_branding import get_frontend_base_url
+
+        frontend_base = get_frontend_base_url()
+        plain = (
+            f"{intro}\n\n"
+            f"Reference: {reference}\n"
+            f"File number: {file_number}\n"
+            f"Customer: {customer}\n"
+            + (f"Submitted by: {submitted_by_label}\n" if submitted_by_label else "")
+            + (f"Review deadline: {deadline_label}\n" if deadline_label else "")
+            + f"\nAssign and review from Workload: {frontend_base}/admin/workload"
+        )
+        html = _render_email_html(
+            "Form Review Required",
+            (
+                f"<p>{intro}</p>"
+                f"<p><strong>Reference:</strong> {reference}<br/>"
+                f"<strong>File number:</strong> {file_number}<br/>"
+                f"<strong>Customer:</strong> {customer}"
+                + (f"<br/><strong>Submitted by:</strong> {submitted_by_label}" if submitted_by_label else "")
+                + (f"<br/><strong>Review deadline:</strong> {deadline_label}" if deadline_label else "")
+                + "</p>"
+                f'<p><a href="{frontend_base}/admin/workload">Open Workload</a></p>'
+            ),
+        )
+        try:
+            emailed = send_tracked_email(
+                subject=f"FlyOCI - Form review required ({file_number})",
+                message=plain,
+                recipient_list=recipients,
+                html_message=html,
+                recipient_type="staff",
+                context_label="form_review_pending",
+                application_reference=reference,
+                triggered_by=submitted_by_label or "system",
+                fail_silently=not settings.DEBUG,
+            )
+        except Exception as exc:
+            logger.warning("Form review pending notification email failed for %s: %s", reference, exc)
+
+    return {"task_id": task.id, "emailed": emailed, "reference": reference}
+
+
+def ensure_form_review_task(
+    application_id: int,
+    *,
+    submitted_by: StaffUser | None = None,
+) -> Task | None:
+    """
+    Create one open form_review task when staff sends a case to Review Pending.
+    Notifies admin + ops manager to assign and complete the review.
+    """
+    with transaction.atomic():
+        application = (
+            Application.objects.select_for_update()
+            .select_related("service", "user")
+            .filter(id=application_id)
+            .first()
+        )
+        if not application:
+            return None
+
+        round_key = f"pending-{int(timezone.now().timestamp())}"
+        task_marker = _form_review_task_marker(application.id, round_key)
+
+        existing = (
+            Task.objects.filter(
+                application=application,
+                task_type="form_review",
+                status__in=PENDING_TASK_STATUSES,
+            )
+            .order_by("-id")
+            .first()
+        )
+        if existing:
+            return existing
+
+        _cancel_other_open_form_review_tasks(application, task_marker)
+
+        now_ts = timezone.now()
+        deadline = now_ts + timedelta(hours=FORM_REVIEW_SLA_HOURS)
+        deadline_label = timezone.localtime(deadline).strftime("%Y-%m-%d %H:%M")
+        service_name = (
+            getattr(getattr(application, "service", None), "service_name", "")
+            or getattr(application, "service_type", "")
+            or "Application"
+        )
+
+        description = (
+            f"{task_marker} Case {application.reference_number}: Form review required "
+            f"({service_name}). Senior/admin review before submission approval. "
+            f"Review within {FORM_REVIEW_SLA_HOURS}h. Assign from Workload (admin or ops manager). "
+            f"Deadline: {deadline_label}."
+        )
+
+        task = Task.objects.create(
+            application=application,
+            assigned_staff=None,
+            created_by=application.user,
+            task_type="form_review",
+            description=description,
+            status="new",
+            priority="high",
+            deadline=deadline,
+            sla_hours=FORM_REVIEW_SLA_HOURS,
+        )
+
+        audit_logs = application.audit_logs if isinstance(application.audit_logs, list) else []
+        audit_logs.append(
+            {
+                "action": "form_review_task_created",
+                "actor": f"staff:{submitted_by.username}" if submitted_by else "system",
+                "timestamp": now_ts.isoformat(),
+                "metadata": {
+                    "marker": round_key,
+                    "task_id": task.id,
+                    "deadline": deadline.isoformat(),
+                },
+            }
+        )
+        application.audit_logs = audit_logs
+        application.save(update_fields=["audit_logs", "updated_at"])
+
+    notify_form_review_pending(application, task, submitted_by=submitted_by)
+    return task

@@ -8,7 +8,7 @@ from django.contrib.auth.models import User as AuthUser
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
-from core.utils.alert_formatters import format_alert_message, get_alert_type_label
+from core.utils.alert_formatters import format_notification_message, get_alert_type_label
 from core.models import (
     AdminAlert,
     Application,
@@ -109,14 +109,31 @@ class StaffUserPublicSerializer(serializers.ModelSerializer):
         ]
 
 
+def _validate_staff_role_slug(value: str) -> str:
+    from core.models import ConsoleRoleDefinition
+
+    normalized = (value or "").strip().lower()
+    if not normalized:
+        raise serializers.ValidationError("Role is required.")
+    if ConsoleRoleDefinition.objects.filter(slug=normalized).exists():
+        return normalized
+    valid = {choice[0] for choice in StaffUser.ROLE_CHOICES}
+    if normalized in valid:
+        return normalized
+    raise serializers.ValidationError("Unknown role. Add the role in Roles first.")
+
+
 class StaffUserCreateSerializer(serializers.Serializer):
     full_name = serializers.CharField(max_length=255)
     username = serializers.CharField(max_length=150)
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
     password = serializers.CharField(write_only=True, min_length=8, trim_whitespace=False)
-    role = serializers.ChoiceField(choices=StaffUser.ROLE_CHOICES)
+    role = serializers.CharField(max_length=50)
     access_scope = serializers.ChoiceField(choices=StaffUser.ACCESS_SCOPE_CHOICES, required=False, default="all")
+
+    def validate_role(self, value):
+        return _validate_staff_role_slug(value)
 
     def validate_username(self, value):
         normalized = value.strip().lower()
@@ -139,17 +156,29 @@ class StaffUserCreateSerializer(serializers.Serializer):
 
 class StaffUserUpdateSerializer(serializers.Serializer):
     full_name = serializers.CharField(max_length=255, required=False)
+    username = serializers.CharField(max_length=150, required=False)
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
-    role = serializers.ChoiceField(choices=StaffUser.ROLE_CHOICES, required=False)
+    role = serializers.CharField(max_length=50, required=False)
     access_scope = serializers.ChoiceField(choices=StaffUser.ACCESS_SCOPE_CHOICES, required=False)
     is_active = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
-        allowed = {"full_name", "email", "phone", "role", "access_scope", "is_active"}
+        allowed = {"full_name", "username", "email", "phone", "role", "access_scope", "is_active"}
         if not any(field in attrs for field in allowed):
-            raise serializers.ValidationError("At least one field is required: full_name, email, phone, role, access_scope, or is_active.")
+            raise serializers.ValidationError(
+                "At least one field is required: full_name, username, email, phone, role, access_scope, or is_active."
+            )
         return attrs
+
+    def validate_role(self, value):
+        return _validate_staff_role_slug(value)
+
+    def validate_username(self, value):
+        normalized = (value or "").strip().lower()
+        if not normalized:
+            raise serializers.ValidationError("Username cannot be empty.")
+        return normalized
 
     def validate_email(self, value):
         if not value:
@@ -192,13 +221,22 @@ class AdminAlertSerializer(serializers.ModelSerializer):
         return obj.resolved_by.full_name
 
     def get_formatted_message(self, obj):
-        return format_alert_message(
+        request = self.context.get("request")
+        viewer = getattr(request, "user", None) if request else None
+        metadata = getattr(obj, "metadata", {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        return format_notification_message(
             {
                 "action_type": getattr(obj, "alert_type", ""),
-                "metadata": getattr(obj, "message", "") or getattr(obj, "metadata", {}),
+                "metadata": metadata,
                 "actor": "System Admin",
                 "reference": getattr(obj, "source_reference", ""),
-            }
+                "title": getattr(obj, "title", ""),
+                "message": getattr(obj, "message", ""),
+            },
+            viewer_staff_id=getattr(viewer, "id", None),
+            viewer_role=(getattr(viewer, "role", "") or "") if viewer else "",
         )
 
     def get_alert_type_label(self, obj):
@@ -338,6 +376,11 @@ class ApplicationSerializer(serializers.ModelSerializer):
     customer_name = serializers.SerializerMethodField()
     assigned_staff = serializers.SerializerMethodField()
     document_count = serializers.SerializerMethodField()
+    latest_audit_id = serializers.SerializerMethodField()
+
+    def get_latest_audit_id(self, obj):
+        latest = obj.audit_reports.order_by("-created_at").only("id").first()
+        return latest.id if latest else None
 
     def get_customer_name(self, obj):
         first_name = (getattr(obj.user, "first_name", "") or "").strip()
@@ -371,6 +414,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "customer_name",
             "assigned_staff",
             "document_count",
+            "latest_audit_id",
             "application_status",
             "application_date",
             "submission_date",
@@ -670,6 +714,9 @@ class TaskListSerializer(serializers.ModelSerializer):
     assigned_staff_role = serializers.CharField(source='assigned_staff.role', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
     customer_name = serializers.SerializerMethodField()
+    effective_status = serializers.SerializerMethodField()
+    application_stage = serializers.CharField(source='application.current_stage', read_only=True)
+    application_status = serializers.CharField(source='application.application_status', read_only=True)
 
     class Meta:
         model = Task
@@ -682,11 +729,23 @@ class TaskListSerializer(serializers.ModelSerializer):
             'assigned_staff_role',
             'customer_name',
             'task_type',
+            'description',
             'status',
+            'effective_status',
+            'application_stage',
+            'application_status',
             'priority',
             'deadline',
+            'completion_notes',
             'created_at',
+            'updated_at',
+            'completed_at',
         ]
+
+    def get_effective_status(self, obj):
+        from core.services.task_completion_service import resolve_task_effective_status
+
+        return resolve_task_effective_status(obj, getattr(obj, "application", None))
 
     def get_customer_name(self, obj):
         first_name = (getattr(obj.application.user, "first_name", "") or "").strip()

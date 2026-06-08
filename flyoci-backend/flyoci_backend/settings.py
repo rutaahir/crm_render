@@ -102,6 +102,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "core.security.BlockedIpMiddleware",
     "core.security.AntiScrapingMiddleware",
     "core.security.SanitizeResponseMiddleware",
     "core.security.SecurityHeadersMiddleware",
@@ -244,6 +245,7 @@ EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "true").lower() == "true"
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER or "no-reply@flyoci.local")
+FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "https://flyoci.com").rstrip("/")
 OTP_EXPIRY_MINUTES = _env_int("OTP_EXPIRY_MINUTES", 10, 1)
 OTP_RESEND_COOLDOWN_MINUTES = _env_int("OTP_RESEND_COOLDOWN_MINUTES", 1, 1)
 MAX_EMAIL_OTP_RESENDS = _env_int("MAX_EMAIL_OTP_RESENDS", 1, 0)

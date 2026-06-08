@@ -1,0 +1,333 @@
+"""
+Auto-complete workload tasks when staff finish case actions (audit, stage moves).
+"""
+from __future__ import annotations
+
+from core.models import Application, StaffUser, Task
+from core.services.task_notification_service import notify_admins_task_status_change
+from django.utils import timezone
+
+PENDING_TASK_STATUSES = ["new", "in_progress", "blocked"]
+TERMINAL_STAGES = {"closed", "decision_received"}
+TERMINAL_STATUSES = {"completed", "approved", "rejected", "dispatched"}
+TERMINAL_KANBAN = {"DELIVERED"}
+KANBAN_PROGRESSION = [
+    "NEW_LEAD",
+    "PASSPORT_QUOTE_PENDING",
+    "AUDIT_PENDING",
+    "AUDIT_COMPLETED",
+    "DOCUMENTS_REQUIRED",
+    "PAYMENT_PENDING",
+    "DOCUMENT_UPLOAD_PENDING",
+    "FORM_FILLING",
+    "REVIEW_PENDING",
+    "READY_FOR_SUBMISSION",
+    "SUBMITTED",
+    "DELIVERED",
+]
+
+
+def _normalized_app_state(application: Application) -> dict[str, str]:
+    return {
+        "stage": (application.current_stage or "").strip().lower(),
+        "status": (application.application_status or "").strip().lower(),
+        "kanban": (application.kanban_stage or "").strip().upper(),
+    }
+
+
+def _kanban_at_or_past(kanban: str, threshold: str) -> bool:
+    normalized = (kanban or "").strip().upper()
+    target = (threshold or "").strip().upper()
+    if not normalized or not target:
+        return False
+    try:
+        return KANBAN_PROGRESSION.index(normalized) >= KANBAN_PROGRESSION.index(target)
+    except ValueError:
+        return False
+
+
+def _is_apostille_case(application: Application) -> bool:
+    try:
+        from core.apostille_support import is_apostille_application
+
+        return is_apostille_application(application)
+    except Exception:
+        return (getattr(application, "case_type", "") or "").strip().lower() == "apostille"
+
+
+def _apostille_needs_active_work(application: Application) -> bool:
+    state = _normalized_app_state(application)
+    stage = state["stage"]
+    status = state["status"]
+    if stage == "initial_review" and status in {"under_review", "draft"}:
+        return True
+    if stage == "correction_requested" or status in {"rejected", "correction_requested"}:
+        return True
+    if status == "under_review":
+        return True
+    return False
+
+
+def is_case_terminal(application: Application) -> bool:
+    state = _normalized_app_state(application)
+    if _is_apostille_case(application):
+        return state["stage"] in {"closed"} or state["status"] in {"completed", "dispatched"}
+    return (
+        state["stage"] in TERMINAL_STAGES
+        or state["status"] in TERMINAL_STATUSES
+        or state["kanban"] in TERMINAL_KANBAN
+    )
+
+
+def is_open_task_obsolete(task: Task, application: Application | None = None) -> bool:
+    """Return True when an open task's work was already finished on the case."""
+    app = application or getattr(task, "application", None)
+    if not app:
+        return False
+
+    status = (task.status or "").strip().lower()
+    if status not in PENDING_TASK_STATUSES:
+        return False
+
+    if is_case_terminal(app):
+        return True
+
+    state = _normalized_app_state(app)
+    stage = state["stage"]
+    app_status = state["status"]
+    kanban = state["kanban"]
+    task_type = (task.task_type or "").strip().lower()
+
+    if task_type in {"document_review", "audit"}:
+        if _is_apostille_case(app):
+            if _apostille_needs_active_work(app):
+                return False
+            if stage in {"payment_pending", "final_submission_pending", "in_preparation", "closed"}:
+                return True
+            if app_status in {"approved", "payment_pending", "processing", "completed", "dispatched"}:
+                return True
+            return False
+
+        if stage in {"payment_pending", "correction_requested"} or app_status == "correction_requested":
+            return True
+        if stage in {"in_preparation", "submitted", "decision_received", "closed"}:
+            return True
+        if _kanban_at_or_past(kanban, "REVIEW_PENDING"):
+            return True
+
+    if task_type == "form_filling":
+        if _kanban_at_or_past(kanban, "REVIEW_PENDING") or stage == "submitted":
+            return True
+
+    if task_type == "form_review":
+        if _kanban_at_or_past(kanban, "READY_FOR_SUBMISSION") or stage == "submitted":
+            return True
+
+    if task_type == "submission":
+        if kanban == "SUBMITTED" or stage == "submitted":
+            return True
+
+    if task_type in {"delivery_follow_up", "other"}:
+        if _is_apostille_case(app):
+            return stage in {"closed"} or app_status in {"completed", "dispatched"}
+        if stage in {"submitted", "decision_received", "closed"}:
+            return True
+        if _kanban_at_or_past(kanban, "SUBMITTED"):
+            return True
+
+    return False
+
+
+def resolve_task_effective_status(task: Task, application: Application | None = None) -> str:
+    status = (task.status or "").strip().lower()
+    if status in {"completed", "cancelled"}:
+        return status
+    if is_open_task_obsolete(task, application):
+        return "completed"
+    return status or "new"
+
+
+def ensure_apostille_open_review_tasks() -> int:
+    """Backfill open document-review tasks for apostille cases that still need staff action."""
+    from core.services.review_task_service import ensure_document_review_task, resolve_upload_round
+
+    created = 0
+    queryset = Application.objects.filter(case_type="apostille").only(
+        "id",
+        "current_stage",
+        "application_status",
+        "updated_at",
+        "application_date",
+        "correction_requested_at",
+        "correction_resubmitted_at",
+    )
+    for app in queryset:
+        if not _apostille_needs_active_work(app):
+            continue
+        has_open = Task.objects.filter(
+            application_id=app.id,
+            task_type="document_review",
+            status__in=PENDING_TASK_STATUSES,
+        ).exists()
+        if has_open:
+            continue
+        is_reupload = (app.current_stage or "").strip().lower() == "correction_requested" or (
+            app.application_status or ""
+        ).strip().lower() in {"rejected", "correction_requested"}
+        round_key = resolve_upload_round(app, is_reupload=is_reupload)
+        task = ensure_document_review_task(app.id, upload_round=round_key, is_reupload=is_reupload)
+        if task:
+            created += 1
+    return created
+
+
+def sync_obsolete_open_tasks(*, tasks: list[Task] | None = None, actor: StaffUser | None = None) -> int:
+    """Persist completion only for open tasks that are individually obsolete."""
+    if not tasks:
+        return 0
+
+    now_ts = timezone.now()
+    synced = 0
+    for task in tasks:
+        app = getattr(task, "application", None)
+        if not app:
+            continue
+        status = (task.status or "").strip().lower()
+        if status not in PENDING_TASK_STATUSES:
+            continue
+        if not is_open_task_obsolete(task, app):
+            continue
+
+        previous_status = task.status
+        notes = (task.completion_notes or "").strip()
+        reason = "Auto-completed: case work already finished."
+        task.completion_notes = f"{notes}\n{reason}".strip() if notes else reason
+        task.status = "completed"
+        task.completed_at = now_ts
+        task.updated_at = now_ts
+        task.save(
+            update_fields=["completion_notes", "status", "completed_at", "updated_at"]
+        )
+        notify_admins_task_status_change(
+            task,
+            previous_status=previous_status,
+            new_status="completed",
+            actor=actor,
+        )
+        synced += 1
+    return synced
+
+
+def complete_pending_tasks(
+    application: Application,
+    *,
+    reason: str,
+    task_types: list[str] | None = None,
+    actor: StaffUser | None = None,
+) -> int:
+    """Mark matching open tasks completed for one application."""
+    queryset = Task.objects.filter(
+        application=application,
+        status__in=PENDING_TASK_STATUSES,
+    ).select_related("assigned_staff", "application")
+    if task_types:
+        queryset = queryset.filter(task_type__in=task_types)
+
+    now_ts = timezone.now()
+    completed_count = 0
+    for task in queryset:
+        previous_status = task.status
+        notes = (task.completion_notes or "").strip()
+        task.completion_notes = f"{notes}\n{reason}".strip() if notes else reason
+        task.status = "completed"
+        task.completed_at = now_ts
+        task.updated_at = now_ts
+        task.save(
+            update_fields=["completion_notes", "status", "completed_at", "updated_at"]
+        )
+        notify_admins_task_status_change(
+            task,
+            previous_status=previous_status,
+            new_status="completed",
+            actor=actor,
+        )
+        completed_count += 1
+    return completed_count
+
+
+def auto_complete_tasks_after_audit(application: Application, *, actor: StaffUser | None = None) -> int:
+    """Document review / audit tasks finish when audit result is saved."""
+    return complete_pending_tasks(
+        application,
+        reason="Auto-completed: audit review submitted.",
+        task_types=["document_review", "audit"],
+        actor=actor,
+    )
+
+
+def auto_complete_tasks_for_stage(
+    application: Application,
+    *,
+    stage_after: str,
+    status_after: str,
+    kanban_stage: str | None = None,
+    actor: StaffUser | None = None,
+) -> int:
+    """Complete workload tasks when kanban/backend stage advances."""
+    stage = (stage_after or "").strip().lower()
+    status = (status_after or "").strip().lower()
+    kanban = (kanban_stage or "").strip().upper()
+    total = 0
+
+    if stage in {"payment_pending", "correction_requested"} or status == "correction_requested":
+        total += complete_pending_tasks(
+            application,
+            reason="Auto-completed: document review finished.",
+            task_types=["document_review", "audit"],
+            actor=actor,
+        )
+
+    if kanban == "REVIEW_PENDING":
+        total += complete_pending_tasks(
+            application,
+            reason="Auto-completed: form filling finished, sent to review.",
+            task_types=["form_filling"],
+            actor=actor,
+        )
+
+    if kanban in {"READY_FOR_SUBMISSION", "FORM_FILLING"}:
+        total += complete_pending_tasks(
+            application,
+            reason="Auto-completed: form review finished.",
+            task_types=["form_review"],
+            actor=actor,
+        )
+
+    if kanban == "READY_FOR_SUBMISSION":
+        total += complete_pending_tasks(
+            application,
+            reason="Auto-completed: case ready for submission.",
+            task_types=["form_filling"],
+            actor=actor,
+        )
+
+    if stage == "submitted" or kanban == "SUBMITTED":
+        total += complete_pending_tasks(
+            application,
+            reason="Auto-completed: application submitted.",
+            task_types=["form_filling", "form_review", "submission"],
+            actor=actor,
+        )
+
+    if (
+        stage in {"closed", "decision_received"}
+        or status in {"completed", "approved", "rejected"}
+        or kanban == "DELIVERED"
+    ):
+        total += complete_pending_tasks(
+            application,
+            reason="Auto-completed: case reached final stage.",
+            actor=actor,
+        )
+
+    return total

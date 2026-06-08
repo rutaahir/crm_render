@@ -55,11 +55,19 @@ def create_staff_otp(*, staff_user: StaffUser, action_type: str) -> StaffLoginOT
         message = (
             f"Your FlyOCI OTP is {otp_code}. It expires in {_resolve_expiry_minutes(action_type)} minutes."
         )
+        from core.email_branding import render_email_html
+
+        html_message = render_email_html(
+            subject,
+            f"<p>Your one-time verification code is:</p><p style=\"font-size:28px;font-weight:800;letter-spacing:4px;color:#041020;\">{otp_code}</p><p>This code expires in {_resolve_expiry_minutes(action_type)} minutes.</p>",
+            footer_tagline="Staff Security",
+        )
         send_mail(
             subject=subject,
             message=message,
             from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
             recipient_list=[recipient],
+            html_message=html_message,
             fail_silently=False,
         )
 

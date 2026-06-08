@@ -63,11 +63,18 @@ def _send_admin_lockout_email(staff_user: StaffUser, ip_address: str | None) -> 
         return
 
     message = f"{staff_user.full_name} locked after 3 failed attempts from IP: {ip_address or 'unknown'}"
+    from core.email_branding import render_email_html
+
     send_mail(
         subject="FlyOCI security breach alert",
         message=message,
         from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
         recipient_list=recipients,
+        html_message=render_email_html(
+            "FlyOCI security breach alert",
+            f"<p>{message}</p>",
+            footer_tagline="Security Alert",
+        ),
         fail_silently=False,
     )
 
@@ -141,11 +148,18 @@ def unlock_staff_account(*, staff_user: StaffUser, unlocked_by: StaffUser, ip_ad
         ip_address=ip_address,
     )
     if staff_user.email:
+        from core.email_branding import render_email_html
+
         send_mail(
             subject="FlyOCI account unlocked",
             message="Your FlyOCI staff account has been unlocked.",
             from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
             recipient_list=[staff_user.email],
+            html_message=render_email_html(
+                "FlyOCI account unlocked",
+                "<p>Your FlyOCI staff account has been unlocked. You can sign in again.</p>",
+                footer_tagline="Staff Security",
+            ),
             fail_silently=False,
         )
 

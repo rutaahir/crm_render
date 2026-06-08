@@ -552,6 +552,7 @@ class Task(models.Model):
         ('audit', 'Audit'),
         ('document_review', 'Document Review'),
         ('form_filling', 'Form Filling'),
+        ('form_review', 'Form Review'),
         ('submission', 'Submission'),
         ('delivery_follow_up', 'Delivery Follow-up'),
         ('other', 'Other'),
@@ -617,6 +618,43 @@ class InternalChat(models.Model):
 
     def __str__(self):
         return f"Chat - {self.application.reference_number} by {self.sent_by.email if self.sent_by else 'Unknown'}"
+
+
+class StaffInternalMessage(models.Model):
+    application = models.ForeignKey(
+        Application,
+        on_delete=models.CASCADE,
+        related_name="staff_internal_messages",
+    )
+    sender = models.ForeignKey(
+        "StaffUser",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="sent_staff_internal_messages",
+        db_constraint=False,
+    )
+    recipient = models.ForeignKey(
+        "StaffUser",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="received_staff_internal_messages",
+        db_constraint=False,
+        help_text="Null = visible to all console staff",
+    )
+    message_text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "staff_internal_messages"
+        verbose_name_plural = "Staff Internal Messages"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        recipient_label = self.recipient.full_name if self.recipient else "All team"
+        sender_label = self.sender.full_name if self.sender else "Unknown"
+        return f"Staff note - {self.application.reference_number} ({sender_label} → {recipient_label})"
 
 
 class ActivityLog(models.Model):
@@ -1123,6 +1161,40 @@ class StaffAuditLog(models.Model):
         return f"{self.action} by {staff_identifier}"
 
 
+class EmailDeliveryLog(models.Model):
+    RECIPIENT_TYPE_CHOICES = [
+        ("staff", "Staff"),
+        ("user", "Customer/User"),
+        ("other", "Other"),
+    ]
+    STATUS_CHOICES = [
+        ("sent", "Sent"),
+        ("failed", "Failed"),
+    ]
+
+    recipient_email = models.EmailField()
+    recipient_type = models.CharField(max_length=20, choices=RECIPIENT_TYPE_CHOICES, default="other")
+    subject = models.CharField(max_length=255)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="sent")
+    error_message = models.TextField(blank=True)
+    context_label = models.CharField(max_length=120, blank=True)
+    application_reference = models.CharField(max_length=64, blank=True)
+    triggered_by = models.CharField(max_length=100, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "email_delivery_logs"
+        verbose_name_plural = "Email Delivery Logs"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["recipient_type", "status"]),
+            models.Index(fields=["created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.recipient_email} — {self.subject} ({self.status})"
+
+
 class StaffPerformanceLog(models.Model):
     ACTION_TYPE_CHOICES = [
         ("audit", "Audit"),
@@ -1294,6 +1366,8 @@ class AdminAlert(models.Model):
         ("follow_up_required", "Follow Up Required"),
         ("lead_converted", "Lead Converted"),
         ("staff_idle", "Staff Idle"),
+        ("form_review_pending", "Form Review Pending"),
+        ("submission_ready", "Submission Ready"),
         ("system", "System"),
     ]
 
@@ -1347,5 +1421,156 @@ class AdminAlert(models.Model):
         return f"{self.get_severity_display()} - {self.title} ({self.status})"
 
 
+class ConsoleRoleDefinition(models.Model):
+    """Dynamic admin role catalogue (slug assigned on staff users)."""
+
+    slug = models.SlugField(max_length=50, unique=True)
+    label = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    is_system = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "console_role_definitions"
+        verbose_name_plural = "Console Role Definitions"
+        ordering = ["label"]
+
+    def __str__(self):
+        return self.label
+
+
+class ConsoleNotificationModule(models.Model):
+    """Dynamic notification categories for admin console."""
+
+    key = models.SlugField(max_length=50, unique=True)
+    label = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    is_system = models.BooleanField(default=False)
+    admin_default_enabled = models.BooleanField(default=True)
+    alert_types = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "console_notification_modules"
+        verbose_name_plural = "Console Notification Modules"
+        ordering = ["label"]
+
+    def __str__(self):
+        return self.label
+
+
+class ConsolePermissionModule(models.Model):
+    """Dynamic permission modules for admin console access."""
+
+    key = models.SlugField(max_length=50, unique=True)
+    label = models.CharField(max_length=120)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "console_permission_modules"
+        verbose_name_plural = "Console Permission Modules"
+        ordering = ["label"]
+
+    def __str__(self):
+        return self.label
+
+
+class StaffModulePermission(models.Model):
+    """Per-staff module access overrides."""
+
+    staff_user = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="module_permissions",
+        db_constraint=False,
+    )
+    module_key = models.CharField(max_length=50)
+    allowed = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "staff_module_permissions"
+        verbose_name_plural = "Staff Module Permissions"
+        unique_together = [["staff_user", "module_key"]]
+        indexes = [models.Index(fields=["staff_user", "module_key"])]
+
+    def __str__(self):
+        return f"{self.staff_user_id}:{self.module_key}={'allow' if self.allowed else 'deny'}"
+
+
+class RoleModulePermission(models.Model):
+    """Per-role access to admin console modules."""
+
+    role = models.CharField(max_length=30, choices=StaffUser.ROLE_CHOICES)
+    module_key = models.CharField(max_length=50)
+    allowed = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "role_module_permissions"
+        verbose_name_plural = "Role Module Permissions"
+        unique_together = [["role", "module_key"]]
+        indexes = [models.Index(fields=["role", "module_key"])]
+
+    def __str__(self):
+        return f"{self.role}:{self.module_key}={'allow' if self.allowed else 'deny'}"
+
+
+class StaffNotificationPreference(models.Model):
+    """Per-staff notification toggles by module/category."""
+
+    staff_user = models.OneToOneField(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="notification_preferences",
+        db_constraint=False,
+    )
+    modules = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "staff_notification_preferences"
+        verbose_name_plural = "Staff Notification Preferences"
+
+    def __str__(self):
+        return f"Notification prefs for {self.staff_user_id}"
+
+
+class IpSecuritySettings(models.Model):
+    """Singleton-style settings for IP rate limiting and alerts."""
+
+    daily_request_threshold = models.PositiveIntegerField(default=25)
+    alerts_enabled = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "ip_security_settings"
+        verbose_name_plural = "IP Security Settings"
+
+    def __str__(self):
+        return f"IP security (threshold={self.daily_request_threshold}/day)"
+
+
+class BlockedIpAddress(models.Model):
+    ip_address = models.GenericIPAddressField(unique=True)
+    reason = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    blocked_by_staff_id = models.BigIntegerField(null=True, blank=True)
+    blocked_by_name = models.CharField(max_length=255, blank=True)
+    blocked_at = models.DateTimeField(default=timezone.now)
+    unblocked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "blocked_ip_addresses"
+        verbose_name_plural = "Blocked IP Addresses"
+        ordering = ["-blocked_at"]
+
+    def __str__(self):
+        return f"Blocked {self.ip_address}"
 
 

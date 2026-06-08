@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -56,14 +58,25 @@ def generate_apostille_file_number() -> str:
 
 def map_apostille_document_type(slug: str) -> str:
     normalized = (slug or "").strip().lower().replace("-", "_")
+    standard_types = {
+        "passport",
+        "proof_of_address",
+        "old_oci",
+        "birth_certificate",
+        "marriage_certificate",
+        "divorce_decree",
+        "photograph",
+        "signature",
+        "affidavit",
+        "apostille",
+        "other",
+    }
+    if normalized in standard_types:
+        return normalized
     mapping = {
-        "birth_certificate": "birth_certificate",
-        "marriage_certificate": "marriage_certificate",
         "degree_certificate": "other",
-        "affidavit": "affidavit",
         "police_certificate": "other",
         "power_of_attorney": "other",
-        "other": "other",
     }
     return mapping.get(normalized, "other")
 
@@ -162,6 +175,8 @@ def get_or_create_user_for_apostille(email: str, full_name: str, phone: str, cou
 def is_apostille_application(app: Application | None) -> bool:
     if not app:
         return False
+    if (getattr(app, "case_type", "") or "").strip().lower() == "apostille":
+        return True
     st = (getattr(getattr(app, "service", None), "service_type", "") or "").strip().lower()
     return "apostille" in st or "apostille" in str(app.notes or "").lower()
 
@@ -283,6 +298,165 @@ def quoted_fee_decimal(app: Application) -> Decimal | None:
     if app.quote_amount_pence is not None:
         return Decimal(app.quote_amount_pence) / Decimal(100)
     return None
+
+
+def _audit_log_timestamp(app: Application, action: str) -> str | None:
+    logs = app.audit_logs if isinstance(getattr(app, "audit_logs", []), list) else []
+    for entry in reversed(logs):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("action") or "").strip() != action:
+            continue
+        ts = str(entry.get("timestamp") or "").strip()
+        if ts:
+            return ts
+    return None
+
+
+def _extract_government_reference(notes: str) -> str:
+    text = (notes or "").strip()
+    if not text:
+        return ""
+    patterns = (
+        r"(?:Govt|Government)\s+ref(?:erence)?\s*:\s*(.+)",
+        r"Portal\s+reference\s*:\s*(.+)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return match.group(1).strip().splitlines()[0].strip()
+    return ""
+
+
+def _customer_stage_label(app: Application) -> str:
+    status = (app.application_status or "").strip().lower()
+    kanban = (app.kanban_stage or "").strip().upper()
+    stage = (app.current_stage or "").strip().lower()
+    if status in {"completed", "dispatched"} or kanban == "DELIVERED" or stage == "closed":
+        return "Delivered" if status == "dispatched" or kanban == "DELIVERED" else "Completed"
+    if app.completion_date:
+        return "Delivered"
+    if app.submission_date or kanban == "SUBMITTED" or stage == "submitted":
+        return "Submitted to authority"
+    if kanban == "READY_FOR_SUBMISSION":
+        return "Ready for submission"
+    if status == "processing" or kanban in {"REVIEW_PENDING", "FORM_FILLING"}:
+        return "Processing"
+    if status in {"payment_pending", "approved"}:
+        return "Payment required"
+    if status in {"rejected", "correction_requested"}:
+        return "Correction required"
+    if app.final_submission_completed and payment_verified_for_public(app):
+        return "Processing"
+    if payment_verified_for_public(app) and not app.final_submission_completed:
+        return "Final details required"
+    if status == "under_review":
+        return "Under expert review"
+    return format_apostille_status_label(status)
+
+
+def format_apostille_status_label(status: str) -> str:
+    labels = {
+        "draft": "Draft",
+        "under_review": "Under expert review",
+        "approved": "Approved",
+        "payment_pending": "Payment required",
+        "final_submission_pending": "Final details required",
+        "processing": "Processing",
+        "completed": "Completed",
+        "dispatched": "Dispatched",
+        "rejected": "Correction required",
+        "correction_requested": "Correction required",
+    }
+    normalized = (status or "").strip().lower()
+    if normalized in labels:
+        return labels[normalized]
+    return normalized.replace("_", " ").title() if normalized else "Unknown"
+
+
+def _iso_or_none(value) -> str | None:
+    if not value:
+        return None
+    try:
+        return value.isoformat()
+    except AttributeError:
+        return str(value)
+
+
+def build_apostille_public_case_summary(app: Application) -> dict[str, Any]:
+    precheck_at = _audit_log_timestamp(app, "apostille_precheck_submitted") or _iso_or_none(app.application_date)
+    payment_at = _iso_or_none(app.full_payment_paid_at)
+    final_at = _audit_log_timestamp(app, "apostille_final_submission")
+    government_submitted_at = _iso_or_none(app.submission_date)
+    delivered_at = _iso_or_none(app.completion_date)
+    fee = quoted_fee_decimal(app)
+    paid = payment_verified_for_public(app)
+
+    expected_delivery_at: str | None = None
+    if app.completion_date:
+        expected_delivery_at = delivered_at
+    elif app.submission_date:
+        expected_delivery_at = _iso_or_none(app.submission_date + timedelta(days=14))
+    elif final_at:
+        try:
+            from django.utils.dateparse import parse_datetime
+
+            parsed = parse_datetime(final_at)
+            if parsed:
+                if timezone.is_naive(parsed):
+                    parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
+                expected_delivery_at = _iso_or_none(parsed + timedelta(days=21))
+        except Exception:
+            expected_delivery_at = None
+
+    gov_ref = _extract_government_reference(app.notes or "")
+    if not gov_ref and government_submitted_at and app.reference_number:
+        gov_ref = app.reference_number
+
+    return {
+        "reference_number": app.reference_number or "",
+        "file_number": app.file_number or "",
+        "document_type": apostille_document_type_from_logs(app) or "",
+        "status": app.application_status or "",
+        "stage_label": _customer_stage_label(app),
+        "current_stage": app.current_stage or "",
+        "kanban_stage": app.kanban_stage or "",
+        "precheck_submitted_at": precheck_at,
+        "payment_paid_at": payment_at if paid else None,
+        "payment_amount": str(fee) if paid and fee is not None else None,
+        "payment_currency": (app.quote_currency or "GBP").strip() or "GBP",
+        "payment_verified": paid,
+        "final_submission_at": final_at if app.final_submission_completed else None,
+        "government_submitted_at": government_submitted_at,
+        "government_reference": gov_ref or None,
+        "expected_delivery_at": expected_delivery_at,
+        "delivered_at": delivered_at,
+        "review_note": (app.review_note or "").strip() or None,
+    }
+
+
+def document_type_label(document_type: str) -> str:
+    normalized = (document_type or "").strip().lower()
+    labels = {
+        "passport": "Passport",
+        "proof_of_address": "Proof of address",
+        "birth_certificate": "Birth certificate",
+        "marriage_certificate": "Marriage certificate",
+        "death_certificate": "Death certificate",
+        "affidavit": "Affidavit",
+        "other": "Other",
+    }
+    if normalized in labels:
+        return labels[normalized]
+    if normalized.startswith("main_document"):
+        return "Main document"
+    if normalized.startswith("additional_document"):
+        return "Additional document"
+    if normalized.startswith("supporting_document"):
+        return "Supporting document"
+    if normalized.startswith("identification_document"):
+        return "Identification document"
+    return normalized.replace("_", " ").title() if normalized else "Document"
 
 
 def resolve_document_full_path(file_path: str) -> Path:

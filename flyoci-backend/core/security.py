@@ -126,6 +126,29 @@ class SecurityHeadersMiddleware:
         return response
 
 
+class BlockedIpMiddleware:
+    """Reject requests from IPs on the admin block list."""
+
+    TRUSTED_IPS = {"127.0.0.1", "::1", "localhost"}
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        from core.services.ip_security_service import is_ip_blocked
+
+        forwarded = str(request.META.get("HTTP_X_FORWARDED_FOR") or "").split(",")[0].strip()
+        remote_addr = forwarded or str(request.META.get("REMOTE_ADDR") or "").strip()
+        if remote_addr and remote_addr not in self.TRUSTED_IPS and is_ip_blocked(remote_addr):
+            from django.http import JsonResponse
+
+            return JsonResponse(
+                {"error": "Access denied. Your IP address has been blocked."},
+                status=403,
+            )
+        return self.get_response(request)
+
+
 class AntiScrapingMiddleware:
     """
     Prevent automated scraping and enumeration attacks.

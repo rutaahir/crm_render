@@ -8,5 +8,6 @@ mysqlclient
 celery
 razorpay
 Pillow
+passporteye
 gunicorn
 python-dotenv

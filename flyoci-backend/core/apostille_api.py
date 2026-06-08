@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.core.mail import send_mail
+
+from core.services.email_delivery_log_service import send_tracked_email
 from django.db import transaction
 from django.http import HttpResponse
 from django.utils import timezone
@@ -21,7 +23,9 @@ from rest_framework.views import APIView
 from core.apostille_support import (
     append_audit_log,
     apostille_document_type_from_logs,
+    build_apostille_public_case_summary,
     build_precheck_notes,
+    document_type_label,
     extract_messages_from_audit_logs,
     generate_apostille_file_number,
     generate_fo_reference_number,
@@ -38,6 +42,7 @@ from core.apostille_support import (
 from core.auth import StaffJWTAuthentication
 from core.encryption import decrypt_file
 from core.models import AdminAlert, Application, Document, StaffUser
+from core.services.task_completion_service import auto_complete_tasks_for_stage
 from core.views import _decrypt_bytes_aes256, _send_ops_manager_alert_email
 from core.razorpay_helper import create_razorpay_order, to_minor_units, verify_razorpay_signature
 from core.serializers import ApostillePreCheckSerializer, ApostilleTrackLookupSerializer
@@ -126,8 +131,157 @@ def _upsert_apostille_alert(
     return alert
 
 
-def _notify_apostille_admins(subject: str, message: str) -> None:
-    _send_ops_manager_alert_email(subject, message)
+def _notify_apostille_task_stakeholders(
+    app: Application,
+    *,
+    subject: str,
+    message: str,
+    event: str = "apostille_task_event",
+    alert_key: str | None = None,
+    alert_title: str | None = None,
+    alert_message: str | None = None,
+    task_types: tuple[str, ...] = ("document_review", "audit", "form_review", "submission", "delivery_follow_up"),
+) -> None:
+    """Email assignee when a task is assigned; otherwise admin + ops_manager only."""
+    from core.services.task_notification_recipients import (
+        apply_targets_to_alert_metadata,
+        resolve_task_related_targets,
+    )
+
+    targets = resolve_task_related_targets(app.id, task_types=task_types)
+    reference = app.file_number or app.reference_number or ""
+
+    if alert_key:
+        metadata = apply_targets_to_alert_metadata(
+            {
+                "application_id": app.id,
+                "file_number": app.file_number,
+                "reference_number": app.reference_number,
+                "event": event,
+            },
+            targets,
+        )
+        _upsert_apostille_alert(
+            key=alert_key,
+            title=alert_title or subject,
+            message=alert_message or message,
+            severity="medium",
+            source_reference=reference,
+            metadata=metadata,
+        )
+
+    recipients = list(targets.get("emails") or [])
+    if not recipients:
+        _send_ops_manager_alert_email(subject, message)
+        return
+
+    body_html = "<p>" + message.replace("\n", "</p><p>") + "</p>"
+    from core.email_branding import render_email_html
+
+    html = render_email_html(subject, body_html, footer_tagline="Admin Console")
+    try:
+        send_tracked_email(
+            subject=subject,
+            message=message,
+            recipient_list=recipients,
+            html_message=html,
+            recipient_type="staff",
+            context_label="apostille_notification",
+            application_reference=reference,
+            triggered_by="system",
+            fail_silently=not settings.DEBUG,
+        )
+    except Exception as exc:
+        logger.warning("Apostille task stakeholder notification email failed: %s", exc)
+
+
+def _handle_apostille_document_request(
+    app: Application,
+    *,
+    actor: StaffUser | None,
+    flagged_items: list[dict],
+) -> None:
+    """Workload task, customer track message, and targeted staff notification."""
+    from core.services.review_task_service import ensure_document_review_task, resolve_upload_round
+    from core.views import _normalize_flagged_documents
+
+    if not flagged_items:
+        return
+
+    round_key = resolve_upload_round(app, is_reupload=True)
+    ensure_document_review_task(app.id, upload_round=round_key, is_reupload=True)
+
+    flagged = _normalize_flagged_documents(app)
+    doc_lines: list[str] = []
+    for item in flagged:
+        label = str(item.get("document_name") or item.get("document_type") or "Document").strip()
+        reason = str(item.get("issue_reason") or "").strip()
+        if reason:
+            doc_lines.append(f"• {label}: {reason}")
+        else:
+            doc_lines.append(f"• {label}")
+
+    request_lines = "\n".join(doc_lines) if doc_lines else "• Please upload corrected documents."
+    message_body = (
+        "Please re-upload the following document(s) from your tracking page:\n"
+        f"{request_lines}"
+    )
+    actor_label = (actor.username if actor else "staff").strip()
+    append_audit_log(
+        app,
+        action="application_message",
+        actor=f"staff:{actor_label}",
+        metadata={
+            "message_id": str(uuid4()),
+            "thread_id": f"application-{app.id}",
+            "sender": "admin",
+            "message_body": message_body,
+            "subject": f"FlyOCI Apostille - Documents requested ({app.file_number})",
+            "is_read": False,
+        },
+    )
+    app.save(update_fields=["audit_logs", "updated_at"])
+
+    staff_message = (
+        f"Documents requested for apostille case {app.file_number}:\n"
+        f"{request_lines}"
+    )
+    _notify_apostille_task_stakeholders(
+        app,
+        subject=f"FlyOCI Apostille - Documents requested ({app.file_number})",
+        message=staff_message,
+        event="documents_requested",
+        alert_key=f"apostille:{app.file_number}:documents_requested:{int(timezone.now().timestamp())}",
+        alert_title="Apostille documents requested",
+        alert_message=staff_message,
+        task_types=("document_review",),
+    )
+
+    _send_apostille_user_email(
+        app.user.email,
+        subject=f"FlyOCI Apostille - Documents requested ({app.file_number})",
+        message=(
+            f"Dear {app.user.first_name or 'Customer'},\n\n"
+            f"Your Apostille case {app.file_number} requires corrected documents:\n"
+            f"{request_lines}\n\n"
+            f"Upload from your tracking page: {_frontend_base()}/track-apostille\n"
+        ),
+    )
+
+
+def _notify_apostille_document_reupload(application: Application, document_ids: list[int]) -> None:
+    if not document_ids:
+        return
+    from core.services.document_upload_notification_service import flush_document_upload_notification
+
+    user_name = f"{application.user.first_name or ''} {application.user.last_name or ''}".strip() or application.user.email
+    flush_document_upload_notification(
+        application_id=application.id,
+        document_ids=document_ids,
+        user_name=user_name,
+        file_number=application.file_number or application.reference_number,
+        is_reupload=True,
+    )
 
 
 def _send_apostille_user_email(recipient_email: str, subject: str, message: str) -> None:
@@ -176,7 +330,64 @@ def _get_client_ip(request) -> str:
 
 
 def _frontend_base() -> str:
-    return (getattr(settings, "FRONTEND_BASE_URL", "") or "").rstrip("/") or "http://localhost:3000"
+    from core.email_branding import get_frontend_base_url
+
+    return get_frontend_base_url()
+
+
+def _normalize_flagged_documents_input(raw_items) -> list[dict]:
+    payload: list[dict] = []
+    if not isinstance(raw_items, list):
+        return payload
+    for index, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            name_value = str(item).strip()
+            if not name_value:
+                continue
+            payload.append(
+                {
+                    "doc_id": f"flagged-{index + 1}",
+                    "doc_name": name_value,
+                    "issue": f"{name_value} requires correction.",
+                    "required_action": f"Please upload a corrected {name_value}.",
+                    "status": "needs_fix",
+                }
+            )
+            continue
+        doc_type = str(item.get("doc_id") or item.get("document_type") or "").strip()
+        doc_name = str(item.get("doc_name") or item.get("document_name") or "").strip()
+        issue = str(item.get("issue") or item.get("issue_reason") or "").strip()
+        required_action = str(item.get("required_action") or issue).strip()
+        if not (doc_type or doc_name or issue):
+            continue
+        payload.append(
+            {
+                "doc_id": doc_type or f"flagged-{index + 1}",
+                "doc_name": doc_name or doc_type.replace("_", " ").title(),
+                "issue": issue or f"{doc_name or doc_type} requires correction.",
+                "required_action": required_action or "Please upload a corrected version.",
+                "status": str(item.get("status") or "needs_fix"),
+            }
+        )
+    return payload
+
+
+def _serve_apostille_document_file(document: Document):
+    full_path = resolve_document_full_path(document.file_path)
+    if not full_path or not full_path.exists():
+        return api_error("File not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+    raw = full_path.read_bytes()
+    if document.is_encrypted and (document.encryption_algorithm or "").strip() == "Fernet":
+        try:
+            raw = decrypt_file(raw)
+        except Exception as exc:
+            return api_error(str(exc), error_code="DECRYPT_ERROR", http_status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    elif document.is_encrypted:
+        raw = _decrypt_bytes_aes256(raw)
+    name = (document.original_filename or document.stored_filename or f"doc-{document.id}").strip()
+    resp = HttpResponse(raw, content_type=document.mime_type or "application/octet-stream")
+    resp["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name)}"
+    return resp
 
 
 def _lookup_apostille_by_file_and_email(file_number: str, email: str) -> Application | None:
@@ -192,14 +403,44 @@ def _lookup_apostille_by_file_and_email(file_number: str, email: str) -> Applica
 
 
 def _public_track_payload(app: Application) -> dict:
+    from core.views import _all_flagged_documents_reuploaded, _build_uploaded_requested_overview, _normalize_flagged_documents
+
     mark_admin_messages_read(app)
-    app.refresh_from_db(fields=["audit_logs", "updated_at"])
+    app.refresh_from_db(
+        fields=[
+            "audit_logs",
+            "updated_at",
+            "flagged_documents",
+            "correction_requested_at",
+            "submission_date",
+            "completion_date",
+            "kanban_stage",
+            "current_stage",
+            "full_payment_paid_at",
+            "payment_confirmed",
+            "full_payment_status",
+            "notes",
+            "review_note",
+            "final_submission_completed",
+            "application_date",
+        ]
+    )
     fee = quoted_fee_decimal(app)
     docs = [
-        {"id": d.id, "name": (d.original_filename or d.document_name or d.stored_filename or "").strip()}
+        {
+            "id": d.id,
+            "name": (d.original_filename or d.document_name or d.stored_filename or "").strip(),
+            "document_type": d.document_type,
+            "document_type_label": document_type_label(d.document_type),
+            "uploaded_at": d.upload_date.isoformat() if d.upload_date else None,
+            "downloadable": True,
+        }
         for d in Document.objects.filter(application=app).order_by("id")
     ]
     full_name = f"{app.user.first_name or ''} {app.user.last_name or ''}".strip() or (app.user.email or "")
+    flagged_documents = _normalize_flagged_documents(app)
+    _, reuploaded_documents, pending_documents = _all_flagged_documents_reuploaded(app)
+    document_overview = _build_uploaded_requested_overview(app)
     return {
         "file_number": app.file_number or "",
         "full_name": full_name,
@@ -210,11 +451,27 @@ def _public_track_payload(app: Application) -> dict:
         "quote_currency": (app.quote_currency or "GBP").strip() or "GBP",
         "payment_verified": payment_verified_for_public(app),
         "final_submission_completed": bool(app.final_submission_completed),
+        "correction_requested_at": app.correction_requested_at.isoformat() if app.correction_requested_at else None,
         "created_at": app.application_date.isoformat() if app.application_date else None,
         "updated_at": app.updated_at.isoformat() if app.updated_at else None,
         "messages": extract_messages_from_audit_logs(app),
         "status_logs": public_status_logs(app),
         "documents": docs,
+        "flagged_documents": flagged_documents,
+        "pending_documents": pending_documents,
+        "reuploaded_documents": reuploaded_documents,
+        "document_overview": document_overview,
+        "delivery": {
+            "delivery_name": app.delivery_name,
+            "delivery_address_line1": app.delivery_address_line1,
+            "delivery_address_line2": app.delivery_address_line2,
+            "delivery_city": app.delivery_city,
+            "delivery_postcode": app.delivery_postcode,
+            "delivery_country": app.delivery_country,
+            "delivery_special_instructions": app.delivery_special_instructions,
+        },
+        "reference_number": app.reference_number or "",
+        "case_summary": build_apostille_public_case_summary(app),
     }
 
 
@@ -307,27 +564,25 @@ class ApostillePreCheckAPIView(APIView):
                     metadata={"file_number": file_number, "document_type": document_type or "other"},
                 )
                 app.save(update_fields=["audit_logs", "updated_at"])
-                _upsert_apostille_alert(
-                    key=f"apostille:{file_number}:precheck",
-                    title="New apostille pre-check submitted",
-                    message=f"{full_name} submitted an apostille pre-check for {document_type or 'other'}.",
-                    severity="medium",
-                    source_reference=file_number,
-                    metadata={
-                        "application_id": app.id,
-                        "file_number": file_number,
-                        "reference_number": app.reference_number,
-                        "notify_roles": APOSTILLE_ALERT_ROLES,
-                        "event": "precheck_submitted",
-                    },
-                )
-                _notify_apostille_admins(
+                _notify_apostille_task_stakeholders(
+                    app,
                     subject=f"Apostille pre-check submitted - {file_number}",
                     message=f"{full_name} submitted an apostille pre-check for {document_type or 'other'} ({file_number}).",
+                    event="precheck_submitted",
+                    alert_key=f"apostille:{file_number}:precheck",
+                    alert_title="New apostille pre-check submitted",
+                    alert_message=f"{full_name} submitted an apostille pre-check for {document_type or 'other'}.",
                 )
         except Exception as exc:
             logger.exception("Apostille pre-check failed: %s", exc)
             return api_error("Could not submit pre-check.", error_code="SERVER_ERROR", http_status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        try:
+            from core.views import _trigger_audit_submission_workload
+
+            _trigger_audit_submission_workload(app, core_user)
+        except Exception as exc:
+            logger.warning("Apostille pre-check task creation failed for %s: %s", file_number, exc)
 
         recipient = email
         try:
@@ -512,6 +767,7 @@ class ApostillePaymentVerifyAPIView(APIView):
         )
         app.application_status = "final_submission_pending"
         app.current_stage = _apostille_status_to_stage(app.application_status)
+        app.kanban_stage = "FORM_FILLING"
         append_audit_log(
             app,
             action="apostille_status_change",
@@ -527,27 +783,19 @@ class ApostillePaymentVerifyAPIView(APIView):
                 "full_payment_paid_at",
                 "application_status",
                 "current_stage",
+                "kanban_stage",
                 "audit_logs",
                 "updated_at",
             ]
         )
-        _upsert_apostille_alert(
-            key=f"apostille:{app.file_number}:payment",
-            title="Apostille payment verified",
-            message=f"Payment was verified for apostille case {app.file_number}. Final submission is next.",
-            severity="high",
-            source_reference=app.file_number or app.reference_number,
-            metadata={
-                "application_id": app.id,
-                "file_number": app.file_number,
-                "reference_number": app.reference_number,
-                "notify_roles": APOSTILLE_ALERT_ROLES,
-                "event": "payment_verified",
-            },
-        )
-        _notify_apostille_admins(
+        _notify_apostille_task_stakeholders(
+            app,
             subject=f"Apostille payment verified - {app.file_number}",
             message=f"Payment was verified for apostille case {app.file_number}. Final submission is next.",
+            event="payment_verified",
+            alert_key=f"apostille:{app.file_number}:payment",
+            alert_title="Apostille payment verified",
+            alert_message=f"Payment was verified for apostille case {app.file_number}. Final submission is next.",
         )
         try:
             send_mail(
@@ -559,6 +807,11 @@ class ApostillePaymentVerifyAPIView(APIView):
             )
         except Exception as exc:
             logger.warning("Payment confirmation email failed: %s", exc)
+
+        # Auto-create a processing task now that payment is confirmed.
+        from core.views import _ensure_payment_confirmed_processing_task
+        _ensure_payment_confirmed_processing_task(app)
+
         return api_success("Payment verified.", {"status": app.application_status})
 
 
@@ -581,21 +834,35 @@ class ApostilleFinalSubmissionAPIView(APIView):
         app.delivery_postcode = (request.POST.get("delivery_postcode") or "").strip()
         app.delivery_country = (request.POST.get("delivery_country") or "").strip()
         app.delivery_special_instructions = (request.POST.get("delivery_special_instructions") or "").strip()
+        is_correction_reupload = bool(app.correction_requested_at) or app.current_stage == "correction_requested"
+        uploaded_doc_ids: list[int] = []
         for fkey, label in (
             ("supporting_document", "supporting_document"),
             ("identification_document", "identification_document"),
         ):
             up = request.FILES.get(fkey)
             if up:
-                save_apostille_document(app, up, label=label, document_type_slug="other", friendly_name=getattr(up, "name", "") or label)
+                saved_doc = save_apostille_document(
+                    app,
+                    up,
+                    label=label,
+                    document_type_slug="other",
+                    friendly_name=getattr(up, "name", "") or label,
+                )
+                uploaded_doc_ids.append(saved_doc.id)
         app.final_submission_completed = True
         app.application_status = "processing"
         app.current_stage = _apostille_status_to_stage(app.application_status)
+        app.kanban_stage = "REVIEW_PENDING"
         append_audit_log(
             app,
             action="apostille_final_submission",
             actor=f"customer:{email}",
-            metadata={"delivery_country": app.delivery_country},
+            metadata={
+                "delivery_country": app.delivery_country,
+                "delivery_name": app.delivery_name,
+                "delivery_city": app.delivery_city,
+            },
         )
         app.save(
             update_fields=[
@@ -609,28 +876,21 @@ class ApostilleFinalSubmissionAPIView(APIView):
                 "final_submission_completed",
                 "application_status",
                 "current_stage",
+                "kanban_stage",
                 "audit_logs",
                 "updated_at",
             ]
         )
-        _upsert_apostille_alert(
-            key=f"apostille:{app.file_number}:final_submission",
-            title="Apostille final submission completed",
-            message=f"Final submission details were completed for apostille case {app.file_number}.",
-            severity="medium",
-            source_reference=app.file_number or app.reference_number,
-            metadata={
-                "application_id": app.id,
-                "file_number": app.file_number,
-                "reference_number": app.reference_number,
-                "notify_roles": APOSTILLE_ALERT_ROLES,
-                "event": "final_submission_completed",
-            },
-        )
-        _notify_apostille_admins(
-            subject=f"Apostille final submission completed - {app.file_number}",
-            message=f"Final submission details were completed for apostille case {app.file_number}.",
-        )
+        if not is_correction_reupload:
+            _notify_apostille_task_stakeholders(
+                app,
+                subject=f"Apostille final submission completed - {app.file_number}",
+                message=f"Final submission details were completed for apostille case {app.file_number}.",
+                event="final_submission_completed",
+                alert_key=f"apostille:{app.file_number}:final_submission",
+                alert_title="Apostille final submission completed",
+                alert_message=f"Final submission details were completed for apostille case {app.file_number}.",
+            )
         _send_apostille_user_email(
             email,
             subject=f"FlyOCI Apostille - Final submission received ({app.file_number})",
@@ -640,6 +900,10 @@ class ApostilleFinalSubmissionAPIView(APIView):
                 f"We will review it shortly. You can track your case here: {_frontend_base()}/track-apostille\n"
             ),
         )
+
+        if is_correction_reupload and uploaded_doc_ids:
+            _notify_apostille_document_reupload(app, uploaded_doc_ids)
+
         return api_success("Final details saved.", {"status": app.application_status})
 
 
@@ -671,23 +935,14 @@ class ApostillePublicMessageAPIView(APIView):
             },
         )
         app.save(update_fields=["audit_logs", "updated_at"])
-        _upsert_apostille_alert(
-            key=f"apostille:{app.file_number}:customer_message",
-            title="New apostille customer message",
-            message=f"A customer message was added for apostille case {app.file_number}.",
-            severity="medium",
-            source_reference=app.file_number or app.reference_number,
-            metadata={
-                "application_id": app.id,
-                "file_number": app.file_number,
-                "reference_number": app.reference_number,
-                "notify_roles": ["admin", "ops_manager", "case_processor", "reviewer"],
-                "event": "customer_message",
-            },
-        )
-        _notify_apostille_admins(
+        _notify_apostille_task_stakeholders(
+            app,
             subject=f"New apostille customer message - {app.file_number}",
             message=f"A customer message was added for apostille case {app.file_number}.",
+            event="customer_message",
+            alert_key=f"apostille:{app.file_number}:customer_message",
+            alert_title="New apostille customer message",
+            alert_message=f"A customer message was added for apostille case {app.file_number}.",
         )
         return api_success("Message sent.", {}, http_status=status.HTTP_201_CREATED)
 
@@ -739,19 +994,40 @@ class AdminApostilleDetailAPIView(APIView):
         if not app or not is_apostille_application(app):
             return api_error("Not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
         prev_status = app.application_status
+        flagged_docs_requested = False
+        quoted_fee_updated = False
+        normalized_flagged: list[dict] = []
         if "application_status" in request.data:
             app.application_status = str(request.data.get("application_status") or "").strip()
         if "quoted_fee" in request.data and request.data.get("quoted_fee") not in (None, ""):
             try:
                 app.quoted_fee = Decimal(str(request.data.get("quoted_fee")))
+                app.quote_currency = (app.quote_currency or "GBP").strip() or "GBP"
+                quoted_fee_updated = True
             except Exception:
                 return api_error("Invalid quoted_fee.", error_code="VALIDATION_ERROR")
         if "review_note" in request.data:
             app.review_note = str(request.data.get("review_note") or "")
         if "internal_admin_notes" in request.data:
             app.internal_admin_notes = str(request.data.get("internal_admin_notes") or "")
-        if app.quoted_fee and app.application_status == "approved":
+        if "flagged_documents" in request.data:
+            normalized_flagged = _normalize_flagged_documents_input(request.data.get("flagged_documents") or [])
+            app.flagged_documents = normalized_flagged
+            flagged_docs_requested = bool(normalized_flagged)
+            if normalized_flagged and "application_status" not in request.data:
+                app.application_status = "rejected"
+        if quoted_fee_updated and app.quoted_fee is not None and app.quoted_fee > 0:
             app.application_status = "payment_pending"
+            app.kanban_stage = "PAYMENT_PENDING"
+            app.quote_amount_pence = to_minor_units(app.quoted_fee, app.quote_currency or "GBP")
+            app.correction_requested_at = None
+        elif app.quoted_fee is not None and (app.application_status or "").strip().lower() in {
+            "under_review",
+            "approved",
+        }:
+            app.application_status = "payment_pending"
+            app.kanban_stage = "PAYMENT_PENDING"
+            app.quote_amount_pence = to_minor_units(app.quoted_fee, app.quote_currency or "GBP")
         app.current_stage = _apostille_status_to_stage(app.application_status)
         if prev_status != app.application_status:
             append_audit_log(
@@ -764,38 +1040,86 @@ class AdminApostilleDetailAPIView(APIView):
             app.correction_requested_at = timezone.now()
         elif app.correction_requested_at:
             app.correction_requested_at = None
-        app.save(update_fields=["application_status", "current_stage", "correction_requested_at", "review_note", "internal_admin_notes", "quoted_fee", "audit_logs", "updated_at"])
-        if prev_status != app.application_status:
-            _upsert_apostille_alert(
-                key=f"apostille:{app.file_number}:status:{app.application_status}",
-                title="Apostille status updated",
-                message=f"Apostille case {app.file_number} changed from {prev_status or 'unknown'} to {app.application_status}.",
-                severity="medium",
-                source_reference=app.file_number or app.reference_number,
-                metadata={
-                    "application_id": app.id,
-                    "file_number": app.file_number,
-                    "reference_number": app.reference_number,
-                    "from_status": prev_status,
-                    "to_status": app.application_status,
-                    "notify_roles": APOSTILLE_ALERT_ROLES,
-                    "event": "status_change",
-                },
+        update_fields = [
+            "application_status",
+            "current_stage",
+            "kanban_stage",
+            "correction_requested_at",
+            "review_note",
+            "internal_admin_notes",
+            "quoted_fee",
+            "quote_currency",
+            "quote_amount_pence",
+            "audit_logs",
+            "updated_at",
+        ]
+        if "flagged_documents" in request.data:
+            update_fields.append("flagged_documents")
+        app.save(update_fields=update_fields)
+        auto_complete_tasks_for_stage(
+            app,
+            stage_after=app.current_stage,
+            status_after=app.application_status,
+            kanban_stage=app.kanban_stage,
+            actor=request.user if isinstance(request.user, StaffUser) else None,
+        )
+        staff_actor = request.user if isinstance(request.user, StaffUser) else None
+        if flagged_docs_requested:
+            _handle_apostille_document_request(
+                app,
+                actor=staff_actor,
+                flagged_items=normalized_flagged,
             )
-            _notify_apostille_admins(
+        elif prev_status != app.application_status:
+            _notify_apostille_task_stakeholders(
+                app,
                 subject=f"Apostille status updated - {app.file_number}",
                 message=f"Apostille case {app.file_number} changed from {prev_status or 'unknown'} to {app.application_status}.",
+                event="status_change",
+                alert_key=f"apostille:{app.file_number}:status:{app.application_status}",
+                alert_title="Apostille status updated",
+                alert_message=f"Apostille case {app.file_number} changed from {prev_status or 'unknown'} to {app.application_status}.",
             )
             if app.current_stage == "correction_requested":
-                _send_apostille_user_email(
-                    app.user.email,
-                    subject=f"FlyOCI Apostille - Correction requested ({app.file_number})",
-                    message=(
-                        f"Dear {app.user.first_name or 'Customer'},\n\n"
-                        f"Your Apostille case {app.file_number} requires corrections.\n"
-                        f"Please review the case and re-submit the required details from your tracking page: {_frontend_base()}/track-apostille\n"
-                    ),
-                )
+                from core.views import _ensure_correction_reminder_tasks, _normalize_flagged_documents
+
+                flagged = _normalize_flagged_documents(app)
+                if flagged:
+                    _send_apostille_user_email(
+                        app.user.email,
+                        subject=f"FlyOCI Apostille - Correction requested ({app.file_number})",
+                        message=(
+                            f"Dear {app.user.first_name or 'Customer'},\n\n"
+                            f"Your Apostille case {app.file_number} requires corrections.\n"
+                            f"Please review the case and re-submit the required details from your tracking page: {_frontend_base()}/track-apostille\n"
+                        ),
+                    )
+                    _ensure_correction_reminder_tasks(app)
+
+            if app.current_stage == "payment_pending" and prev_status != app.application_status:
+                fee = quoted_fee_decimal(app)
+                currency = (app.quote_currency or "GBP").strip() or "GBP"
+                if fee is not None:
+                    track_url = f"{_frontend_base()}/track-apostille?file={quote(app.file_number or '')}&email={quote(app.user.email or '')}"
+                    _send_apostille_user_email(
+                        app.user.email,
+                        subject=f"FlyOCI Apostille - Payment ready ({app.file_number})",
+                        message=(
+                            f"Dear {app.user.first_name or 'Customer'},\n\n"
+                            f"Your Apostille pre-check for case {app.file_number} has been reviewed.\n"
+                            f"Approved fee: {currency} {fee:.2f}\n\n"
+                            f"Please complete payment from your tracking page:\n{track_url}\n"
+                        ),
+                    )
+
+            if app.current_stage == "submitted" and app.application_status in {
+                "processing",
+                "completed",
+                "dispatched",
+            }:
+                from core.views import _ensure_submitted_monitoring_task
+                _ensure_submitted_monitoring_task(app)
+
         docs = _admin_document_rows(app)
         return api_success("Updated.", _admin_apostille_detail(app, docs))
 
@@ -816,6 +1140,13 @@ def _admin_document_rows(app: Application):
 
 
 def _admin_apostille_detail(app: Application, docs: list) -> dict:
+    from core.views import _build_uploaded_requested_overview, _normalize_flagged_documents
+
+    flagged_documents = _normalize_flagged_documents(app)
+    fee = quoted_fee_decimal(app)
+    amount_due_pence = None
+    if not payment_verified_for_public(app) and fee is not None and fee > 0:
+        amount_due_pence = to_minor_units(fee, app.quote_currency or "GBP")
     return {
         "file_number": app.file_number,
         "reference_number": app.reference_number,
@@ -823,13 +1154,21 @@ def _admin_apostille_detail(app: Application, docs: list) -> dict:
         "application_status": app.application_status,
         "quoted_fee": str(app.quoted_fee) if app.quoted_fee is not None else None,
         "quote_currency": app.quote_currency,
+        "quote_amount_pence": amount_due_pence,
+        "amount_due_pence": amount_due_pence,
+        "kanban_stage": app.kanban_stage,
         "review_note": app.review_note,
         "internal_admin_notes": app.internal_admin_notes,
         "notes": app.notes,
         "payment_confirmed": app.payment_confirmed,
         "full_payment_order_id": app.full_payment_order_id,
         "full_payment_id": app.full_payment_id,
+        "full_payment_status": app.full_payment_status,
+        "full_payment_paid_at": app.full_payment_paid_at.isoformat() if app.full_payment_paid_at else None,
         "final_submission_completed": app.final_submission_completed,
+        "correction_requested_at": app.correction_requested_at.isoformat() if app.correction_requested_at else None,
+        "flagged_documents": flagged_documents,
+        "document_overview": _build_uploaded_requested_overview(app),
         "delivery": {
             "delivery_name": app.delivery_name,
             "delivery_address_line1": app.delivery_address_line1,
@@ -843,6 +1182,97 @@ def _admin_apostille_detail(app: Application, docs: list) -> dict:
         "messages": extract_messages_from_audit_logs(app),
         "audit_logs": app.audit_logs if isinstance(app.audit_logs, list) else [],
     }
+
+
+class ApostilleCorrectionUploadAPIView(APIView):
+    permission_classes = [permissions.AllowAny]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        file_number = (request.POST.get("file_number") or "").strip()
+        email = (request.POST.get("email") or "").strip().lower()
+        flagged_document_type = (request.POST.get("flagged_document_type") or request.POST.get("document_type") or "").strip()
+        flagged_document_name = (request.POST.get("flagged_document_name") or request.POST.get("document_name") or "").strip()
+        uploaded = request.FILES.get("document") or request.FILES.get("file")
+        app = _lookup_apostille_by_file_and_email(file_number, email)
+        if not app or not is_apostille_application(app):
+            return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+        if not uploaded:
+            return api_error("document file is required.", error_code="VALIDATION_ERROR")
+        if app.current_stage != "correction_requested" and (app.application_status or "").strip().lower() not in {
+            "rejected",
+            "correction_requested",
+        }:
+            return api_error("No correction is pending for this case.", error_code="INVALID_STATE", http_status=status.HTTP_400_BAD_REQUEST)
+
+        from core.views import _all_flagged_documents_reuploaded
+
+        _, matched_documents, _ = _all_flagged_documents_reuploaded(app)
+        requested_type = (flagged_document_type or "").strip().lower()
+        requested_name = (flagged_document_name or "").strip().lower()
+        for matched in matched_documents:
+            matched_type = str(matched.get("document_type") or "").strip().lower()
+            matched_name = str(matched.get("document_name") or "").strip().lower()
+            if (
+                (requested_type and matched_type == requested_type)
+                or (requested_name and matched_name == requested_name)
+            ):
+                return api_error(
+                    "This document was already uploaded. Upload is not allowed again.",
+                    error_code="ALREADY_UPLOADED",
+                    http_status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        label_slug = (flagged_document_type or "correction").strip().lower().replace(" ", "_")
+        display_name = flagged_document_name or label_slug.replace("_", " ").title()
+        saved_doc = save_apostille_document(
+            app,
+            uploaded,
+            label=f"correction_{label_slug}",
+            document_type_slug=label_slug,
+            friendly_name=display_name,
+        )
+        now_ts = timezone.now()
+        app.last_reuploaded_at = now_ts
+        append_audit_log(
+            app,
+            action="apostille_correction_upload",
+            actor=f"customer:{email}",
+            metadata={
+                "document_id": saved_doc.id,
+                "document_type": label_slug,
+                "document_name": display_name,
+            },
+        )
+
+        all_reuploaded, _, pending_documents = _all_flagged_documents_reuploaded(app)
+        _notify_apostille_document_reupload(app, [saved_doc.id])
+        if all_reuploaded:
+            if payment_verified_for_public(app):
+                app.application_status = "processing"
+            else:
+                app.application_status = "under_review"
+            app.current_stage = _apostille_status_to_stage(app.application_status)
+            app.correction_requested_at = None
+
+        app.save(
+            update_fields=[
+                "last_reuploaded_at",
+                "application_status",
+                "current_stage",
+                "correction_requested_at",
+                "audit_logs",
+                "updated_at",
+            ]
+        )
+        payload = _public_track_payload(app)
+        payload["uploaded_document_id"] = saved_doc.id
+        payload["all_corrections_submitted"] = all_reuploaded
+        return api_success(
+            "Correction uploaded.",
+            payload,
+            http_status=status.HTTP_201_CREATED,
+        )
 
 
 class AdminApostilleStaffMessageAPIView(APIView):
@@ -876,23 +1306,14 @@ class AdminApostilleStaffMessageAPIView(APIView):
             },
         )
         app.save(update_fields=["audit_logs", "updated_at"])
-        _upsert_apostille_alert(
-            key=f"apostille:{app.file_number}:staff_message",
-            title="New apostille staff message",
-            message=f"Staff sent a message on apostille case {app.file_number}.",
-            severity="medium",
-            source_reference=app.file_number or app.reference_number,
-            metadata={
-                "application_id": app.id,
-                "file_number": app.file_number,
-                "reference_number": app.reference_number,
-                "notify_roles": APOSTILLE_ALERT_ROLES,
-                "event": "staff_message",
-            },
-        )
-        _notify_apostille_admins(
+        _notify_apostille_task_stakeholders(
+            app,
             subject=f"New apostille staff message - {app.file_number}",
             message=f"Staff sent a message on apostille case {app.file_number}.",
+            event="staff_message",
+            alert_key=f"apostille:{app.file_number}:staff_message",
+            alert_title="New apostille staff message",
+            alert_message=f"Staff sent a message on apostille case {app.file_number}.",
         )
         track_url = f"{_frontend_base()}/track-apostille"
         try:
@@ -908,6 +1329,28 @@ class AdminApostilleStaffMessageAPIView(APIView):
         return api_success("Message recorded and email sent.", {})
 
 
+class ApostillePublicDocumentDownloadAPIView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        file_number = (request.data.get("file_number") or "").strip()
+        email = (request.data.get("email") or "").strip().lower()
+        doc_id = request.data.get("document_id")
+        if not file_number or not email or not doc_id:
+            return api_error("file_number, email, and document_id are required.", error_code="VALIDATION_ERROR")
+        try:
+            doc_id_int = int(doc_id)
+        except (TypeError, ValueError):
+            return api_error("document_id must be an integer.", error_code="VALIDATION_ERROR")
+        app = _lookup_apostille_by_file_and_email(file_number, email)
+        if not app or not is_apostille_application(app):
+            return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+        document = Document.objects.filter(id=doc_id_int, application=app).first()
+        if not document:
+            return api_error("Document not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+        return _serve_apostille_document_file(document)
+
+
 class AdminApostilleDocumentDownloadAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [permissions.IsAuthenticated]
@@ -918,18 +1361,4 @@ class AdminApostilleDocumentDownloadAPIView(APIView):
         document = Document.objects.select_related("application", "application__service").filter(id=doc_id).first()
         if not document or not is_apostille_application(document.application):
             return api_error("Document not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-        full_path = resolve_document_full_path(document.file_path)
-        if not full_path or not full_path.exists():
-            return api_error("File not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-        raw = full_path.read_bytes()
-        if document.is_encrypted and (document.encryption_algorithm or "").strip() == "Fernet":
-            try:
-                raw = decrypt_file(raw)
-            except Exception as exc:
-                return api_error(str(exc), error_code="DECRYPT_ERROR", http_status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        elif document.is_encrypted:
-            raw = _decrypt_bytes_aes256(raw)
-        name = (document.original_filename or document.stored_filename or f"doc-{document.id}").strip()
-        resp = HttpResponse(raw, content_type=document.mime_type or "application/octet-stream")
-        resp["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name)}"
-        return resp
+        return _serve_apostille_document_file(document)

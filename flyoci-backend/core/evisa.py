@@ -178,12 +178,15 @@ def generate_otp() -> str:
 
 
 def _frontend_base_url() -> str:
-        frontend_base_url = (getattr(settings, "FRONTEND_BASE_URL", "") or "").rstrip("/")
-        return frontend_base_url or "http://localhost:3000"
+    from core.email_branding import get_frontend_base_url
+
+    return get_frontend_base_url()
 
 
 def _flyoci_logo_url(frontend_base_url: str) -> str:
-        return f"{frontend_base_url}/logo.png"
+    from core.email_branding import get_logo_url
+
+    return get_logo_url()
 
 
 def _render_email_shell(
@@ -1427,16 +1430,16 @@ class EVisaUploadDocumentsAPIView(APIView):
             app,
             reason="Auto-cancelled: customer re-uploaded documents.",
         )
-        from core.tasks import notify_document_upload_task
+        from core.services.document_upload_notification_service import queue_document_upload_notification
+
         user_full_name = f"{app.user.first_name} {app.user.last_name}".strip() or app.user.email
-        for document in uploaded_documents:
-            notify_document_upload_task.delay(
-                application_id=app.id,
-                document_id=document.id,
-                document_type=document.document_type,
-                user_name=user_full_name,
-                file_number=app.file_number or app.reference_number,
-            )
+        queue_document_upload_notification(
+            application_id=app.id,
+            document_ids=[document.id for document in uploaded_documents],
+            user_name=user_full_name,
+            file_number=app.file_number or app.reference_number,
+            is_reupload=False,
+        )
 
         return api_success(
             "Documents uploaded and encrypted successfully.",
@@ -1450,6 +1453,67 @@ class EVisaUploadDocumentsAPIView(APIView):
 
 
 # // FLYOCI-FIX: BUG-5
+def _resolve_evisa_correction_document(
+    flagged_document_name: str,
+    flagged_document_type: str = "",
+) -> tuple[str, str, str]:
+    """
+    Map a flagged correction request to (document_type, display_name, storage_label).
+    Accepts slugs ("proof_of_address") or labels ("Proof of Address").
+    """
+    type_slug = (flagged_document_type or "").strip().lower()
+    name_raw = (flagged_document_name or "").strip()
+    name_norm = name_raw.lower().replace(" ", "_")
+
+    known_types = {choice[0]: choice[1] for choice in Document.DOCUMENT_TYPES}
+
+    if type_slug in known_types:
+        return type_slug, known_types[type_slug], f"{type_slug}_correction"
+
+    if name_norm in known_types:
+        return name_norm, known_types[name_norm], f"{name_norm}_correction"
+
+    for slug, label in known_types.items():
+        if name_raw.lower() == label.lower():
+            return slug, label, f"{slug}_correction"
+
+    aliases: dict[str, tuple[str, str]] = {
+        "passport_bio_page": ("passport", "Passport"),
+        "passport bio page": ("passport", "Passport"),
+        "passport": ("passport", "Passport"),
+        "applicant_photograph": ("photograph", "Photograph"),
+        "applicant photograph": ("photograph", "Photograph"),
+        "photo": ("photograph", "Photograph"),
+        "photograph": ("photograph", "Photograph"),
+        "proof of address": ("proof_of_address", "Proof of Address"),
+        "proof_of_address": ("proof_of_address", "Proof of Address"),
+        "old oci": ("old_oci", "Old OCI Card"),
+        "old oci card": ("old_oci", "Old OCI Card"),
+        "old_oci": ("old_oci", "Old OCI Card"),
+        "birth certificate": ("birth_certificate", "Birth Certificate"),
+        "birth_certificate": ("birth_certificate", "Birth Certificate"),
+        "marriage certificate": ("marriage_certificate", "Marriage Certificate"),
+        "marriage_certificate": ("marriage_certificate", "Marriage Certificate"),
+        "divorce decree": ("divorce_decree", "Divorce Decree"),
+        "divorce_decree": ("divorce_decree", "Divorce Decree"),
+        "signature": ("signature", "Signature"),
+        "affidavit": ("affidavit", "Affidavit"),
+        "apostille": ("apostille", "Apostille"),
+    }
+
+    alias_key = name_raw.lower()
+    if alias_key in aliases:
+        slug, label = aliases[alias_key]
+        return slug, label, f"{slug}_correction"
+
+    if name_norm in aliases:
+        slug, label = aliases[name_norm]
+        return slug, label, f"{slug}_correction"
+
+    fallback_label = name_raw or "Uploaded Document"
+    return "other", fallback_label, "support_correction"
+
+
 class EVisaCorrectionResubmitAPIView(APIView):
     permission_classes = [permissions.AllowAny]
     parser_classes = [MultiPartParser, FormParser]
@@ -1459,14 +1523,15 @@ class EVisaCorrectionResubmitAPIView(APIView):
         case_number = request.data.get("case_number", "").strip()
         email = request.data.get("email", "").strip()
         flagged_document_name = request.data.get("flagged_document_name", "").strip()
+        flagged_document_type = request.data.get("flagged_document_type", "").strip()
         uploaded_file = request.FILES.get("document")
 
         if not case_number:
             return api_error("case_number is required.", "VALIDATION_ERROR")
         if not _is_valid_email(email):
             return api_error("A valid email is required.", "VALIDATION_ERROR")
-        if not flagged_document_name:
-            return api_error("flagged_document_name is required.", "VALIDATION_ERROR")
+        if not flagged_document_name and not flagged_document_type:
+            return api_error("flagged_document_name or flagged_document_type is required.", "VALIDATION_ERROR")
         if not uploaded_file:
             return api_error("document is required.", "VALIDATION_ERROR")
 
@@ -1478,23 +1543,17 @@ class EVisaCorrectionResubmitAPIView(APIView):
         if app.current_stage != "correction_requested":
             return api_error("Case is not in correction requested stage.", "INVALID_STAGE", status.HTTP_400_BAD_REQUEST)
 
-        flagged_name_normalized = flagged_document_name.strip().lower()
-        if flagged_name_normalized in {"passport_bio_page", "passport", "passport bio page"}:
-            document_type = "passport"
-            storage_label = "passport_correction"
-        elif flagged_name_normalized in {"applicant_photograph", "photo", "photograph", "applicant photograph"}:
-            document_type = "photograph"
-            storage_label = "photograph_correction"
-        else:
-            document_type = "other"
-            storage_label = "support_correction"
+        document_type, display_name, storage_label = _resolve_evisa_correction_document(
+            flagged_document_name,
+            flagged_document_type,
+        )
 
         rel_path, stored_name = store_encrypted_file(uploaded_file, app.file_number, storage_label)
         uploaded_file_name = Path(uploaded_file.name).name
         document = Document.objects.create(
             application=app,
             document_type=document_type,
-            document_name=uploaded_file_name,
+            document_name=display_name,
             original_filename=uploaded_file_name,
             stored_filename=stored_name,
             file_path=rel_path,
@@ -1506,44 +1565,81 @@ class EVisaCorrectionResubmitAPIView(APIView):
         )
 
         now_ts = timezone.now()
-        app.current_stage = "audit_pending"
-        app.application_status = "reuploaded_pending_review"
-        app.audit_result = "pending"
         app.last_reuploaded_at = now_ts
-        app.correction_resubmitted_at = now_ts
-        app.kanban_stage = None
-        app.save(
-            update_fields=[
+
+        from core.views import _all_flagged_documents_reuploaded
+
+        all_reuploaded, uploaded_docs, missing_docs = _all_flagged_documents_reuploaded(app)
+        app.flagged_documents = [*uploaded_docs, *missing_docs]
+
+        if all_reuploaded:
+            app.current_stage = "audit_pending"
+            app.application_status = "reuploaded_pending_review"
+            app.audit_result = "pending"
+            app.correction_resubmitted_at = now_ts
+            app.kanban_stage = None
+            save_fields = [
                 "current_stage",
                 "application_status",
                 "audit_result",
                 "last_reuploaded_at",
                 "correction_resubmitted_at",
                 "kanban_stage",
+                "flagged_documents",
                 "updated_at",
             ]
-        )
+            _cancel_open_correction_followup_tasks(
+                app,
+                reason="Auto-cancelled: customer re-uploaded documents.",
+            )
+        else:
+            app.current_stage = "correction_requested"
+            app.application_status = "correction_requested"
+            save_fields = [
+                "current_stage",
+                "application_status",
+                "last_reuploaded_at",
+                "flagged_documents",
+                "updated_at",
+            ]
 
-        _cancel_open_correction_followup_tasks(
-            app,
-            reason="Auto-cancelled: customer re-uploaded documents.",
-        )
-        from core.tasks import notify_document_upload_task
+        app.save(update_fields=save_fields)
+
+        from core.services.document_upload_notification_service import flush_document_upload_notification
+
         user_full_name = f"{app.user.first_name} {app.user.last_name}".strip() or app.user.email
-        notify_document_upload_task.delay(
+        reupload_doc_ids: list[int] = [document.id]
+        if app.correction_requested_at:
+            reupload_doc_ids = list(
+                Document.objects.filter(
+                    application=app,
+                    upload_date__gt=app.correction_requested_at,
+                ).values_list("id", flat=True)
+            ) or [document.id]
+
+        flush_document_upload_notification(
             application_id=app.id,
-            document_id=document.id,
-            document_type=document.document_type,
+            document_ids=reupload_doc_ids,
             user_name=user_full_name,
             file_number=app.file_number or app.reference_number,
+            is_reupload=True,
+        )
+
+        success_message = (
+            "All correction documents resubmitted successfully."
+            if all_reuploaded
+            else f"Document saved. Please upload {len(missing_docs)} remaining document(s)."
         )
 
         return api_success(
-            "Correction document resubmitted successfully.",
+            success_message,
             {
                 "case_number": app.file_number,
                 "application_status": app.application_status,
                 "current_stage": app.current_stage,
+                "all_reuploaded": all_reuploaded,
+                "remaining_count": len(missing_docs),
+                "remaining_documents": missing_docs,
                 "flagged_document_name": flagged_document_name,
                 "document": {
                     "id": document.id,

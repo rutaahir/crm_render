@@ -19,7 +19,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.cache import cache
 from django.core.mail import send_mail
 from django.db import transaction
-from django.db.models import Avg, Count, Max, OuterRef, Q, Subquery, Sum
+from django.db.models import Avg, Case, Count, IntegerField, Max, OuterRef, Q, Subquery, Sum, When
 from django.db.models.functions import TruncDate, TruncMonth
 from django.http import HttpResponse
 from django.utils import timezone
@@ -70,6 +70,16 @@ from core.serializers import (
 )
 from core.encryption import encrypt_text_aes256
 import core.services.task_assignment_service as task_assignment_service
+from core.services.staff_revenue_service import calculate_staff_revenue_metrics, calculate_staff_revenue_dashboard
+from core.services.team_performance_service import build_staff_team_performance, resolve_team_period
+from core.services.sla_notification_service import (
+	notify_application_stage_sla_breaches,
+	process_overdue_task_sla_notifications,
+)
+from core.services.task_notification_service import (
+	notify_admins_task_status_change,
+	notify_staff_task_assigned,
+)
 from core.models import (
 	ActivityLog,
 	AdminAlert,
@@ -87,6 +97,7 @@ from core.models import (
 	StaffLoginAttempt,
 	StaffPerformanceLog,
 	StaffUser,
+	StaffInternalMessage,
 	SupportTicket,
 	Task,
 	Testimonial,
@@ -121,6 +132,12 @@ from core.services.security_service import (
 	scan_idle_staff,
 )
 from core.utils.alert_formatters import format_notification_message, get_alert_type_label
+from core.admin_console_api import _get_staff_notification_prefs
+from core.admin_console_config import (
+	AUDIT_ACTION_TO_NOTIFICATION_MODULE,
+	alert_notification_module,
+	notification_module_enabled,
+)
 from core.accuracy import (
 	calculate_accuracy_score,
 	calculate_rank_for_period,
@@ -151,6 +168,7 @@ OPS_MANAGER_DEFAULT_ALERT_TYPES = {
 	"follow_up_required",
 	"lead_converted",
 	"staff_idle",
+	"task_activity",
 }
 
 STAFF_MAX_FAILED_ATTEMPTS = 5
@@ -2357,6 +2375,10 @@ def _log_staff_login_attempt(email: str, ip_address: str | None, success: bool) 
 			},
 		)
 
+	from core.services.ip_security_service import evaluate_ip_after_request
+
+	evaluate_ip_after_request(ip_address)
+
 
 def _staff_lock_cache_key(username: str) -> str:
 	return f"staff_login_lock:{(username or '').strip().lower()}"
@@ -2434,10 +2456,27 @@ def _extract_alert_target_roles(alert: AdminAlert) -> set[str]:
 	return set()
 
 
+def _extract_alert_target_staff_id(alert: AdminAlert) -> int | None:
+	metadata = getattr(alert, "metadata", {})
+	if not isinstance(metadata, dict):
+		return None
+	raw = metadata.get("notify_staff_id")
+	if raw is None:
+		return None
+	try:
+		return int(raw)
+	except (TypeError, ValueError):
+		return None
+
+
 def _can_staff_view_admin_alert(staff_user: StaffUser, alert: AdminAlert) -> bool:
 	role = (getattr(staff_user, "role", "") or "").strip().lower()
 	if role not in {"admin", "ops_manager", "case_processor", "reviewer", "support_agent"}:
 		return False
+
+	target_staff_id = _extract_alert_target_staff_id(alert)
+	if target_staff_id is not None:
+		return staff_user.id == target_staff_id
 
 	explicit_target_roles = _extract_alert_target_roles(alert)
 	if explicit_target_roles:
@@ -2536,6 +2575,8 @@ def _refresh_system_admin_alerts() -> None:
 	today = timezone.localdate()
 
 	active_sla_keys: set[str] = set()
+	active_stage_staff_keys: set[str] = set()
+	active_stage_unassigned_keys: set[str] = set()
 	stage_alert_definitions = [
 		("audit_pending", "audit", "Audit stage aging breach"),
 		("docs_received", "document_review", "Document review stage aging breach"),
@@ -2553,7 +2594,14 @@ def _refresh_system_admin_alerts() -> None:
 			age_hours = max((now_ts - (reference_time or app.created_at)).total_seconds() / 3600, 0)
 			threshold_hours = _stage_alert_threshold_hours(app, stage_alert_name)
 			if age_hours >= threshold_hours:
-				breached.append({"reference_number": app.reference_number, "age_hours": round(age_hours, 1)})
+				breached.append(
+					{
+						"reference_number": app.reference_number,
+						"age_hours": round(age_hours, 1),
+						"threshold_hours": threshold_hours,
+						"application_id": app.id,
+					}
+				)
 		if not breached:
 			continue
 
@@ -2569,10 +2617,29 @@ def _refresh_system_admin_alerts() -> None:
 				"Thresholds are service-type specific."
 			),
 			source_reference=f"stage:{stage_key}",
-			metadata={"stage": stage_key, "breached_count": len(breached), "examples": breached[:5]},
+			metadata={
+				"stage": stage_key,
+				"breached_count": len(breached),
+				"examples": breached[:5],
+				"notify_roles": ["admin", "ops_manager"],
+			},
 		)
+		representative_threshold = breached[0].get("threshold_hours", ALERT_BREACH_HOURS_THRESHOLD)
+		stage_keys = notify_application_stage_sla_breaches(
+			stage_key=stage_key,
+			stage_alert_name=stage_alert_name,
+			breached_apps=breached,
+			threshold_hours=int(representative_threshold),
+		)
+		for key in stage_keys:
+			if key.startswith("sla-breach:stage-unassigned:"):
+				active_stage_unassigned_keys.add(key)
+			else:
+				active_stage_staff_keys.add(key)
 
 	_resolve_stale_admin_alerts("sla:", active_sla_keys)
+	_resolve_stale_admin_alerts("sla-breach:stage-staff:", active_stage_staff_keys)
+	_resolve_stale_admin_alerts("sla-breach:stage-unassigned:", active_stage_unassigned_keys)
 
 	active_payment_keys: set[str] = set()
 	failed_applications = Application.objects.filter(
@@ -2735,10 +2802,9 @@ def _refresh_system_admin_alerts() -> None:
 			metadata={"count": high_priority_count, "task_ids": examples},
 		)
 	else:
-		_resolve_stale_admin_alerts("tasks:", {"tasks:high-priority-overdue"})
+		_resolve_stale_admin_alerts("tasks:", set())
 
-
-
+	process_overdue_task_sla_notifications(now_ts=now_ts)
 
 def _issue_staff_tokens(staff_user: StaffUser) -> dict:
 	refresh = AdminRefreshToken() if staff_user.role == "admin" else StaffRefreshToken()
@@ -3029,10 +3095,10 @@ class AdminStaffCreateAPIView(APIView):
 class AdminStaffListAPIView(APIView):
 	authentication_classes = [StaffJWTAuthentication]
 	permission_classes = [StaffRolePermission]
-	allowed_staff_roles = ["admin"]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
 
 	def get(self, request):
-		queryset = StaffUser.objects.all().order_by("-created_at")
+		queryset = StaffUser.objects.filter(is_active=True).order_by("full_name")
 		return api_success("Staff users fetched successfully.", StaffUserPublicSerializer(queryset, many=True).data)
 
 
@@ -3503,73 +3569,21 @@ class AdminDashboardOverviewAPIView(APIView):
 		if not is_admin_viewer:
 			staff_rows = staff_rows.exclude(role="admin")
 		staff_rows = staff_rows.order_by("full_name")
-		staff_members = []
 
-		activity_window_start = timezone.now() - timedelta(days=30)
-		for row in staff_rows:
-				staff_tasks = Task.objects.filter(
-					assigned_staff=row,
-					created_at__gte=activity_window_start
-				)
-
-				assigned = staff_tasks.count()
-				completed = staff_tasks.filter(status='completed').count()
-				pending = staff_tasks.filter(status__in=['new', 'in_progress', 'blocked']).count()
-
-				# SLA breach — from deadline field
-				sla_breach = staff_tasks.filter(
-					deadline__isnull=False,
-					deadline__lt=now_ts
-				).exclude(status='completed').count()
-
-				# ✅ FIX: Avg time — use updated_at since completed_at is always None
-				completed_tasks = staff_tasks.filter(
-					status='completed',
-				).only('created_at', 'updated_at')
-
-				total_minutes = 0.0
-				timed_count = 0
-				for task in completed_tasks:
-					diff_minutes = (task.updated_at - task.created_at).total_seconds() / 60
-					if diff_minutes >= 0:
-						total_minutes += diff_minutes
-						timed_count += 1
-
-				avg_minutes = (total_minutes / timed_count) if timed_count else 0.0
-				avg_hours_int = int(avg_minutes // 60)
-				avg_minutes_int = int(avg_minutes % 60)
-
-				# ✅ Accuracy — based on task completion rate (no staff link in AuditReport)
-				total_assigned = assigned  # already calculated above
-				accuracy = round((completed / total_assigned) * 100, 1) if total_assigned else 0
-
-				# ✅ Audits passed/failed — based on document_review tasks
-				audit_tasks = staff_tasks.filter(task_type='document_review')
-				staff_audits_passed = audit_tasks.filter(status='completed').count()
-				staff_audits_failed = audit_tasks.exclude(status='completed').count()
-				
-				if pending >= 8:
-					load_status = "Overloaded"
-				elif pending >= 3:
-					load_status = "Busy"
-				else:
-					load_status = "Active" if row.is_active else "Inactive"
-
-				staff_members.append({
-					"id": row.id,
-					"name": row.full_name,
-					"initials": "".join([part[:1].upper() for part in row.full_name.split()[:2]]) or row.username[:2].upper(),
-					"role": row.get_role_display(),
-					"assigned": assigned,
-					"completed": completed,
-					"pending": pending,
-					"avgTime": f"{avg_hours_int}h {avg_minutes_int:02d}m",
-					"slaBreach": sla_breach,
-					"accuracy": accuracy,
-					"auditsPassed": staff_audits_passed,
-					"auditsFailed": staff_audits_failed,
-					"loadStatus": load_status,
-				})
+		period_key, window_start, window_days, period_label = resolve_team_period(
+			request.query_params.get("team_period")
+		)
+		staff_revenue_by_id, staff_revenue_summary = calculate_staff_revenue_metrics(window_days=window_days)
+		staff_members = build_staff_team_performance(
+			staff_rows,
+			window_start=window_start,
+			revenue_by_id=staff_revenue_by_id,
+		)
+		team_performance_meta = {
+			"period": period_key,
+			"label": period_label,
+			"window_days": window_days,
+		}
 
 
 		top_service = service_revenue_breakdown[0]["name"] if service_revenue_breakdown else "N/A"
@@ -3615,6 +3629,8 @@ class AdminDashboardOverviewAPIView(APIView):
 				{"label": "Revenue per service", "value": top_service, "note": "Top contributor", "icon": "Workflow"},
 			],
 			"staff_members": staff_members,
+			"team_performance": team_performance_meta,
+			"staff_revenue_summary": staff_revenue_summary,
 			"failed_logins": failed_logins,
 			"access_logs": access_logs,
 			"alerts_summary": {
@@ -3623,6 +3639,30 @@ class AdminDashboardOverviewAPIView(APIView):
 				"critical": get_critical_alerts_count(),
 			},
 		}
+
+		staff_dashboard_roles = {"case_processor", "reviewer", "support_agent"}
+		if viewer_role in staff_dashboard_roles and getattr(request.user, "id", None):
+			my_revenue = calculate_staff_revenue_dashboard(request.user.id, window_days=30)
+			payload = {
+				"view_mode": "staff",
+				"my_revenue": my_revenue,
+				"kpi_snapshot": my_revenue["kpi_snapshot"],
+				"daily_revenue": my_revenue["daily_revenue"],
+				"service_revenue_breakdown": my_revenue["service_revenue_breakdown"],
+				"monthly_revenue": [],
+				"pipeline_overview": [],
+				"health_metrics": {},
+				"revenue_insights": [],
+				"staff_members": [],
+				"staff_revenue_summary": {
+					"attribution_note": my_revenue.get("attribution_note", ""),
+				},
+				"failed_logins": 0,
+				"access_logs": [],
+				"alerts_summary": payload.get("alerts_summary"),
+			}
+		else:
+			payload["view_mode"] = "admin"
 
 		return api_success("Admin dashboard overview fetched successfully.", payload)
 
@@ -3635,6 +3675,7 @@ class AdminAlertListAPIView(APIView):
 	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
 
 	def get(self, request):
+		_refresh_system_admin_alerts()
 		alerts_qs = AdminAlert.objects.filter(status__in=["open", "acknowledged"]).order_by("-last_seen_at")
 		visible_alerts = [
 			alert for alert in alerts_qs
@@ -3661,9 +3702,18 @@ class AdminAlertListAPIView(APIView):
 				]
 		alerts_data = AdminAlertSerializer(visible_alerts, many=True).data
 		notifications = []
+		staff_prefs = (
+			_get_staff_notification_prefs(request.user)
+			if isinstance(request.user, StaffUser)
+			else None
+		)
+		staff_role = getattr(request.user, "role", "") if isinstance(request.user, StaffUser) else ""
 
 		for alert in visible_alerts[:12]:
 			if alert.alert_type == "system":
+				continue
+			mod_key = alert_notification_module(alert.alert_type)
+			if mod_key and staff_prefs is not None and not notification_module_enabled(staff_prefs, mod_key, staff_role):
 				continue
 			if (
 				alert.alert_type == "lead_converted"
@@ -3672,11 +3722,16 @@ class AdminAlertListAPIView(APIView):
 				and alert.metadata.get("processed_by") == getattr(request.user, "username", "")
 			):
 				continue
+			task_ids_meta = alert.metadata.get("task_ids") if isinstance(alert.metadata, dict) else None
+			if task_ids_meta and staff_prefs is not None and not notification_module_enabled(staff_prefs, "tasks", staff_role):
+				continue
 			message_payload = dict(
 				action_type=alert.alert_type,
-				metadata=alert.message or alert.metadata,
+				metadata=alert.metadata if isinstance(alert.metadata, dict) and alert.metadata else alert.message,
 				actor="System Admin",
 				reference=alert.source_reference,
+				title=alert.title,
+				message=alert.message,
 			)
 			notifications.append(
 				dict(
@@ -3688,6 +3743,8 @@ class AdminAlertListAPIView(APIView):
 					is_read=alert.status == "acknowledged",
 					severity=alert.severity,
 					task_ids=alert.metadata.get("task_ids") if isinstance(alert.metadata, dict) else None,
+					application_id=alert.metadata.get("application_id") if isinstance(alert.metadata, dict) else None,
+					task_id=alert.metadata.get("task_id") if isinstance(alert.metadata, dict) else None,
 				)
 			)
 
@@ -3700,6 +3757,9 @@ class AdminAlertListAPIView(APIView):
 			)
 			# ✅ renamed to audit_log to avoid clash with alert loop variable
 			for audit_log in recent_logs:
+				log_mod = AUDIT_ACTION_TO_NOTIFICATION_MODULE.get(str(audit_log.action or "").strip().lower())
+				if log_mod and staff_prefs is not None and not notification_module_enabled(staff_prefs, log_mod, staff_role):
+					continue
 				actor_name = audit_log.staff_user.full_name if audit_log.staff_user else "System Admin"
 				notifications.append({
 					"id": f"log-{audit_log.id}",
@@ -3922,6 +3982,8 @@ class AdminLogsAPIView(APIView):
 		total_count = len(filtered_rows)
 		paginated = filtered_rows[offset:offset + limit]
 
+		from core.services.ip_security_service import serialize_ip_security_payload
+
 		return api_success(
 			"Admin logs fetched successfully.",
 			{
@@ -3933,6 +3995,7 @@ class AdminLogsAPIView(APIView):
 					"total": total_count,
 					"has_more": offset + limit < total_count,
 				},
+				"ip_security": serialize_ip_security_payload(),
 			},
 		)
 
@@ -4028,15 +4091,122 @@ class PageVisitLogAPIView(APIView):
 		except Exception:
 			user_obj = None
 
+		ip_address = _get_client_ip(request)
 		ActivityLog.objects.create(
 			user=user_obj,
 			action_type="view",
 			entity_type="application",
 			entity_id=None,
 			change_description=page,
+			ip_address=ip_address,
+		)
+		from core.services.ip_security_service import evaluate_ip_after_request
+
+		evaluate_ip_after_request(ip_address)
+		return api_success("Page visit logged.", {"page": page})
+
+
+class AdminIpSecurityAPIView(APIView):
+	"""IP threshold settings and block list management."""
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager"]
+
+	def patch(self, request):
+		from core.services.ip_security_service import get_ip_security_settings, serialize_ip_security_payload
+
+		config = get_ip_security_settings()
+		threshold = request.data.get("daily_request_threshold")
+		alerts_enabled = request.data.get("alerts_enabled")
+
+		update_fields = ["updated_at"]
+		if threshold is not None:
+			try:
+				threshold_int = int(threshold)
+			except (TypeError, ValueError):
+				return api_error("daily_request_threshold must be a number.", error_code="VALIDATION_ERROR")
+			if threshold_int < 1 or threshold_int > 10000:
+				return api_error("daily_request_threshold must be between 1 and 10000.", error_code="VALIDATION_ERROR")
+			config.daily_request_threshold = threshold_int
+			update_fields.append("daily_request_threshold")
+		if alerts_enabled is not None:
+			config.alerts_enabled = bool(alerts_enabled)
+			update_fields.append("alerts_enabled")
+
+		if len(update_fields) > 1:
+			config.save(update_fields=update_fields)
+
+		_log_staff_audit_action(
+			staff_user=request.user if isinstance(request.user, StaffUser) else None,
+			action="ip_security_settings_updated",
+			target=f"threshold:{config.daily_request_threshold}|alerts:{config.alerts_enabled}",
 			ip_address=_get_client_ip(request),
 		)
-		return api_success("Page visit logged.", {"page": page})
+		return api_success("IP security settings updated.", serialize_ip_security_payload())
+
+	def post(self, request):
+		from core.services.ip_security_service import (
+			block_ip_address,
+			serialize_ip_security_payload,
+			unblock_ip_address,
+		)
+
+		action = str(request.data.get("action") or "").strip().lower()
+		ip_address = str(request.data.get("ip_address") or "").strip()
+		reason = str(request.data.get("reason") or "").strip()
+
+		if not ip_address:
+			return api_error("ip_address is required.", error_code="VALIDATION_ERROR")
+
+		if action == "block":
+			block_ip_address(
+				ip_address=ip_address,
+				reason=reason,
+				blocked_by=request.user if isinstance(request.user, StaffUser) else None,
+			)
+			_upsert_admin_alert(
+				key=f"ip-blocked:{ip_address}",
+				alert_type="security",
+				severity="high",
+				title=f"IP blocked by admin — {ip_address}",
+				message=reason or f"IP {ip_address} was blocked from accessing the site.",
+				source_reference=ip_address,
+				metadata={"ip_address": ip_address, "blocked": True},
+			)
+			_log_staff_audit_action(
+				staff_user=request.user if isinstance(request.user, StaffUser) else None,
+				action="ip_blocked",
+				target=ip_address,
+				ip_address=_get_client_ip(request),
+			)
+		elif action == "unblock":
+			if not unblock_ip_address(ip_address=ip_address):
+				return api_error("IP is not currently blocked.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+			_log_staff_audit_action(
+				staff_user=request.user if isinstance(request.user, StaffUser) else None,
+				action="ip_unblocked",
+				target=ip_address,
+				ip_address=_get_client_ip(request),
+			)
+		else:
+			return api_error("action must be 'block' or 'unblock'.", error_code="VALIDATION_ERROR")
+
+		return api_success(f"IP {action} completed.", serialize_ip_security_payload())
+
+
+class PublicIpStatusAPIView(APIView):
+	"""Public check used by frontend middleware to deny blocked visitors."""
+	permission_classes = [permissions.AllowAny]
+	authentication_classes = []
+
+	def get(self, request):
+		from core.services.ip_security_service import is_ip_blocked
+
+		ip_address = _get_client_ip(request)
+		return api_success(
+			"IP status fetched.",
+			{"ip_address": ip_address, "blocked": is_ip_blocked(ip_address)},
+		)
 
 
 class AdminAlertStatusAPIView(APIView):
@@ -5514,6 +5684,113 @@ class AdminApplicationNotesAPIView(APIView):
 		return api_success("Application notes updated successfully.", response_data)
 
 
+def _serialize_staff_internal_message(message):
+	application = message.application
+	customer_name = ""
+	if application and application.user_id:
+		user = application.user
+		customer_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or user.email or ""
+	return {
+		"id": message.id,
+		"application_id": message.application_id,
+		"application_reference": application.reference_number if application else "",
+		"customer_name": customer_name,
+		"sender_id": message.sender_id,
+		"sender_name": message.sender.full_name if message.sender else "Unknown",
+		"recipient_id": message.recipient_id,
+		"recipient_name": message.recipient.full_name if message.recipient else "All team",
+		"message_text": message.message_text,
+		"created_at": message.created_at.isoformat() if message.created_at else None,
+	}
+
+
+def _staff_internal_messages_queryset_for_user(staff_user):
+	queryset = (
+		StaffInternalMessage.objects
+		.select_related("application", "application__user", "sender", "recipient")
+		.order_by("-created_at")
+	)
+	if staff_user.role in {"admin", "ops_manager"}:
+		return queryset
+	return queryset.filter(
+		Q(recipient_id=staff_user.id)
+		| Q(recipient__isnull=True)
+		| Q(sender_id=staff_user.id)
+	)
+
+
+class AdminApplicationInternalMessagesAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated, StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+
+	def get(self, request, application_id):
+		application = Application.objects.filter(id=application_id).first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		messages = _staff_internal_messages_queryset_for_user(request.user).filter(application_id=application_id)[:100]
+		return api_success(
+			"Internal messages retrieved successfully.",
+			[_serialize_staff_internal_message(message) for message in messages],
+		)
+
+	def post(self, request, application_id):
+		if not isinstance(request.user, StaffUser):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		application = Application.objects.filter(id=application_id).first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		message_text = str(request.data.get("message_text", "")).strip()
+		if not message_text:
+			return api_error("message_text is required.", error_code="VALIDATION_ERROR", http_status=status.HTTP_400_BAD_REQUEST)
+
+		recipient_staff_id = request.data.get("recipient_staff_id")
+		recipient = None
+		if recipient_staff_id not in (None, "", "all", "team"):
+			try:
+				recipient_id = int(recipient_staff_id)
+			except (TypeError, ValueError):
+				return api_error("recipient_staff_id must be a valid staff id.", error_code="VALIDATION_ERROR", http_status=status.HTTP_400_BAD_REQUEST)
+			recipient = StaffUser.objects.filter(id=recipient_id, is_active=True).first()
+			if not recipient:
+				return api_error("Recipient staff member not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		message = StaffInternalMessage.objects.create(
+			application=application,
+			sender=request.user,
+			recipient=recipient,
+			message_text=message_text,
+		)
+		message = (
+			StaffInternalMessage.objects
+			.select_related("application", "application__user", "sender", "recipient")
+			.filter(id=message.id)
+			.first()
+		)
+		return api_success("Internal message sent successfully.", _serialize_staff_internal_message(message))
+
+
+class AdminInternalMessagesFeedAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated, StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+
+	def get(self, request):
+		try:
+			limit = min(max(int(request.query_params.get("limit", 30)), 1), 100)
+		except (TypeError, ValueError):
+			limit = 30
+
+		messages = _staff_internal_messages_queryset_for_user(request.user)[:limit]
+		return api_success(
+			"Internal messages feed retrieved successfully.",
+			[_serialize_staff_internal_message(message) for message in messages],
+		)
+
+
 class AdminDocumentStatusAPIView(APIView):
 	authentication_classes = [StaffJWTAuthentication]
 	permission_classes = [permissions.IsAuthenticated]
@@ -6507,8 +6784,9 @@ class AuditResultAdminAPIView(APIView):
 		# FLYOCI-FIX: BUG-REUPLOAD-4
 		application.flagged_documents = normalized_flagged_documents
 		if application.audit_result == "green":
-			application.current_stage = "payment_pending"
-			application.application_status = "payment_pending"
+			if not (application.payment_confirmed or application.full_payment_status == "paid"):
+				application.current_stage = "payment_pending"
+				application.application_status = "payment_pending"
 			application.correction_requested_at = None
 			application.completion_date = None
 			application.kanban_stage = None
@@ -6688,97 +6966,97 @@ class AuditResultAdminAPIView(APIView):
 				verified_date=now,
 			)
 
-		if application.audit_result == "green":
-			customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
-			amount_due_major = to_major_units(application.amount_due_pence or 0, _audit_currency())
-			dashboard_url = f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/dashboard"
-			_send_application_email(
-				application,
-				subject="FlyOCI - Your Documents Are Approved",
-				message=(
-					f"Hi {customer_name},\n\n"
-					f"Reference number: {application.reference_number}\n"
-					"Your documents have been verified.\n"
-					f"Please log in and complete your payment of GBP {amount_due_major} to proceed.\n"
-					f"Pay now: {dashboard_url}\n"
-					f"Audit credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}"
-				),
-				html_message=_render_email_html(
-					title="Your Documents Are Approved",
-					body_html=(
-						f"<p>Hi {customer_name},</p>"
-						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-						"<p>Your documents have been verified.</p>"
-						f"<p>Please complete your payment of <strong>GBP {amount_due_major}</strong> to proceed.</p>"
-						f"<p>Audit credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}</p>"
+		if not (application.payment_confirmed or application.full_payment_status == "paid"):
+			if application.audit_result == "green":
+				customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
+				amount_due_major = to_major_units(application.amount_due_pence or 0, _audit_currency())
+				dashboard_url = f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/dashboard"
+				_send_application_email(
+					application,
+					subject="FlyOCI - Your Documents Are Approved",
+					message=(
+						f"Hi {customer_name},\n\n"
+						f"Reference number: {application.reference_number}\n"
+						"Your documents have been verified.\n"
+						f"Please log in and complete your payment of GBP {amount_due_major} to proceed.\n"
+						f"Pay now: {dashboard_url}\n"
+						f"Audit credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}"
 					),
-					cta_label="Pay Now",
-					cta_url=dashboard_url,
-				),
-			)
-			_send_correction_requested_email(application, reminder_hours=0)
-		elif application.audit_result == "amber":
-			customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
-			dashboard_url = f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/dashboard"
-			findings_lines = []
-			for finding in audit_report.findings.select_related("document").all().order_by("-created_at"):
-				document_label = "Document"
-				if finding.document:
-					document_label = finding.document.document_name or finding.document.original_filename or finding.document.document_type
-				findings_lines.append(
-					f"- {document_label}: {finding.finding_description}"
-					f" | Action: {finding.required_action or 'Please re-upload a corrected version.'}"
+					html_message=_render_email_html(
+						title="Your Documents Are Approved",
+						body_html=(
+							f"<p>Hi {customer_name},</p>"
+							f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+							"<p>Your documents have been verified.</p>"
+							f"<p>Please complete your payment of <strong>GBP {amount_due_major}</strong> to proceed.</p>"
+							f"<p>Audit credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}</p>"
+						),
+						cta_label="Pay Now",
+						cta_url=dashboard_url,
+					),
 				)
-			findings_text = "\n".join(findings_lines) if findings_lines else "- Please review and re-upload the required documents."
-			_send_application_email(
-				application,
-				subject="FlyOCI - Documents Need Correction",
-				message=(
-					f"Hi {customer_name},\n\n"
-					f"Reference number: {application.reference_number}\n"
-					"Please re-upload the following documents:\n"
-					f"{findings_text}\n\n"
-					"Log in to your dashboard to re-upload.\n"
-					f"Dashboard: {dashboard_url}\n"
-					"Deadline: please upload within 72 hours."
-				),
-				html_message=_render_email_html(
-					title="Documents Need Correction",
-					body_html=(
-						f"<p>Hi {customer_name},</p>"
-						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-						"<p>Please re-upload the following documents:</p>"
-						f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
-						"<p>Deadline: please upload within 72 hours.</p>"
+			elif application.audit_result == "amber":
+				customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
+				dashboard_url = f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/dashboard"
+				findings_lines = []
+				for finding in audit_report.findings.select_related("document").all().order_by("-created_at"):
+					document_label = "Document"
+					if finding.document:
+						document_label = finding.document.document_name or finding.document.original_filename or finding.document.document_type
+					findings_lines.append(
+						f"- {document_label}: {finding.finding_description}"
+						f" | Action: {finding.required_action or 'Please re-upload a corrected version.'}"
+					)
+				findings_text = "\n".join(findings_lines) if findings_lines else "- Please review and re-upload the required documents."
+				_send_application_email(
+					application,
+					subject="FlyOCI - Documents Need Correction",
+					message=(
+						f"Hi {customer_name},\n\n"
+						f"Reference number: {application.reference_number}\n"
+						"Please re-upload the following documents:\n"
+						f"{findings_text}\n\n"
+						"Log in to your dashboard to re-upload.\n"
+						f"Dashboard: {dashboard_url}\n"
+						"Deadline: please upload within 72 hours."
 					),
-					cta_label="Log In to Re-upload",
-					cta_url=dashboard_url,
-				),
-			)
-		elif application.audit_result == "red":
-			customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
-			reason = auditor_notes or "Please contact support for details."
-			_send_application_email(
-				application,
-				subject="FlyOCI - Application Update",
-				message=(
-					f"Hi {customer_name},\n\n"
-					f"Reference number: {application.reference_number}\n"
-					"Your application cannot proceed.\n"
-					f"Reason: {reason}\n"
-					"Please contact support@flyoci.com"
-				),
-				html_message=_render_email_html(
-					title="Application Update",
-					body_html=(
-						f"<p>Hi {customer_name},</p>"
-						f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-						"<p>Your application cannot proceed.</p>"
-						f"<p>Reason: {reason}</p>"
-						"<p>Please contact <a href=\"mailto:support@flyoci.com\">support@flyoci.com</a>.</p>"
+					html_message=_render_email_html(
+						title="Documents Need Correction",
+						body_html=(
+							f"<p>Hi {customer_name},</p>"
+							f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+							"<p>Please re-upload the following documents:</p>"
+							f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
+							"<p>Deadline: please upload within 72 hours.</p>"
+						),
+						cta_label="Log In to Re-upload",
+						cta_url=dashboard_url,
 					),
-				),
-			)
+				)
+			elif application.audit_result == "red":
+				customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
+				reason = auditor_notes or "Please contact support for details."
+				_send_application_email(
+					application,
+					subject="FlyOCI - Application Update",
+					message=(
+						f"Hi {customer_name},\n\n"
+						f"Reference number: {application.reference_number}\n"
+						"Your application cannot proceed.\n"
+						f"Reason: {reason}\n"
+						"Please contact support@flyoci.com"
+					),
+					html_message=_render_email_html(
+						title="Application Update",
+						body_html=(
+							f"<p>Hi {customer_name},</p>"
+							f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
+							"<p>Your application cannot proceed.</p>"
+							f"<p>Reason: {reason}</p>"
+							"<p>Please contact <a href=\"mailto:support@flyoci.com\">support@flyoci.com</a>.</p>"
+						),
+					),
+				)
 
 		payload = DocumentAuditSerializer(audit_report).data
 		payload["checklist_items"] = _build_audit_checklist(application, audit_report)
@@ -6855,6 +7133,16 @@ class FullPaymentCreateOrderAPIView(APIView):
 		return api_success("Full payment order created successfully.", response_data, http_status=status.HTTP_201_CREATED)
 
 
+PRIORITY_RANK = Case(
+	When(priority='urgent', then=4),
+	When(priority='high', then=3),
+	When(priority='medium', then=2),
+	When(priority='low', then=1),
+	default=0,
+	output_field=IntegerField(),
+)
+
+
 # ============================================
 # TASK MANAGEMENT API VIEWS
 # ============================================
@@ -6870,7 +7158,12 @@ class TaskListAPIView(APIView):
 		status_filter = request.query_params.get('status')
 		limit = int(request.query_params.get('limit', 50))
 
-		tasks = Task.objects.select_related('application', 'assigned_staff').order_by('-priority', 'deadline')
+		tasks = (
+			Task.objects
+			.select_related('application', 'assigned_staff')
+			.annotate(priority_rank=PRIORITY_RANK)
+			.order_by('-priority_rank', 'deadline')
+		)
 
 		if assigned_staff_id:
 			tasks = tasks.filter(assigned_staff_id=assigned_staff_id)
@@ -6897,9 +7190,11 @@ class TaskDetailAPIView(APIView):
 		return api_success("Task retrieved successfully.", serializer.data)
 
 	def patch(self, request, task_id):
-		task = Task.objects.filter(id=task_id).first()
+		task = Task.objects.filter(id=task_id).select_related("application", "assigned_staff").first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		previous_status = task.status
 
 		# Only allow updating specific fields
 		allowed_fields = ['status', 'priority', 'completion_notes', 'completed_at', 'is_sla_breached']
@@ -6907,8 +7202,20 @@ class TaskDetailAPIView(APIView):
 			if field in request.data:
 				setattr(task, field, request.data[field])
 
+		if "status" in request.data and str(request.data["status"]).strip().lower() == "completed" and not task.completed_at:
+			task.completed_at = timezone.now()
+
 		task.updated_at = timezone.now()
 		task.save()
+
+		if "status" in request.data:
+			actor = request.user if isinstance(request.user, StaffUser) else None
+			notify_admins_task_status_change(
+				task,
+				previous_status=previous_status,
+				new_status=str(request.data["status"]),
+				actor=actor,
+			)
 
 		serializer = TaskSerializer(task)
 		return api_success("Task updated successfully.", serializer.data)
@@ -6927,7 +7234,7 @@ class TaskAssignStaffAPIView(APIView):
 		if not task_id or not staff_id:
 			return api_error("task_id and staff_id are required.", error_code="VALIDATION_ERROR")
 
-		task = Task.objects.filter(id=task_id).first()
+		task = Task.objects.filter(id=task_id).select_related("application").first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -6937,36 +7244,10 @@ class TaskAssignStaffAPIView(APIView):
 
 		task.assigned_staff = staff
 		task.updated_at = timezone.now()
-		task.save()
+		task.save(update_fields=["assigned_staff", "updated_at"])
 
-		# Send notification email
-		if staff.email:
-			try:
-				send_mail(
-					subject="FlyOCI - Task Assigned to You",
-					message=(
-						f"Reference number: {task.application.reference_number}\n"
-						f"Task type: {task.task_type}\n"
-						f"Priority: {task.priority}\n"
-						f"Description: {task.description}\n"
-						f"Deadline: {task.deadline}"
-					),
-					from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
-					recipient_list=[staff.email],
-					html_message=_render_email_html(
-						title="Task Assigned to You",
-						body_html=(
-							f"<p>Reference number: <strong>{task.application.reference_number}</strong></p>"
-							f"<p>Task type: <strong>{task.task_type}</strong></p>"
-							f"<p>Priority: <strong>{task.priority}</strong></p>"
-							f"<p>Description: {task.description}</p>"
-							f"<p>Deadline: {task.deadline}</p>"
-						),
-					),
-					fail_silently=True,
-				)
-			except Exception as exc:
-				logger.warning(f"Failed to notify staff user {staff.id} about task assignment: {exc}")
+		assigned_by = request.user if isinstance(request.user, StaffUser) else None
+		notify_staff_task_assigned(task, assigned_by=assigned_by, assignment_source="manual")
 
 		serializer = TaskSerializer(task)
 		return api_success("Task assigned successfully.", serializer.data)
@@ -6980,14 +7261,30 @@ class TaskAutoAssignAPIView(APIView):
 
 	def post(self, request):
 		result = task_assignment_service.auto_assign_unassigned_tasks()
-		
+		assigned_count = int(result.get('assigned_count') or 0)
+
+		if assigned_count == 0:
+			reason = result.get('reason') or 'NO_UNASSIGNED_TASKS'
+			if reason == 'NO_ELIGIBLE_STAFF':
+				message = 'No active case processor, reviewer, or ops manager available to assign tasks.'
+			else:
+				message = (
+					'No unassigned pending tasks in the queue. '
+					'Every pending task already has an active staff member.'
+				)
+		else:
+			message = f"Auto-assigned {assigned_count} task(s)."
+
 		return api_success(
-			f"Auto-assigned {result['assigned_count']} tasks.",
+			message,
 			{
-				'assigned_count': result['assigned_count'],
-				'staff_assignments': result['staff_assignments']
+				'assigned_count': assigned_count,
+				'staff_assignments': result.get('staff_assignments') or {},
+				'unassigned_pending_count': result.get('unassigned_pending_count', 0),
+				'eligible_staff_count': result.get('eligible_staff_count', 0),
+				'reason': result.get('reason'),
 			},
-			http_status=status.HTTP_200_OK
+			http_status=status.HTTP_200_OK,
 		)
 
 
@@ -7006,7 +7303,7 @@ class AdminTaskAssignDirectAPIView(APIView):
 		if not task_id or not staff_id:
 			return api_error("task_id and staff_id are required.", error_code="VALIDATION_ERROR")
 
-		task = Task.objects.filter(id=task_id).first()
+		task = Task.objects.filter(id=task_id).select_related("application").first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -7016,38 +7313,10 @@ class AdminTaskAssignDirectAPIView(APIView):
 
 		task.assigned_staff = staff
 		task.updated_at = timezone.now()
-		task.save()
+		task.save(update_fields=["assigned_staff", "updated_at"])
 
-		# Send notification email
-		if staff.email:
-			try:
-				send_mail(
-					subject="FlyOCI - Task Assigned to You (Admin Assignment)",
-					message=(
-						f"An admin has assigned a task to you.\n\n"
-						f"Reference number: {task.application.reference_number}\n"
-						f"Task type: {task.task_type}\n"
-						f"Priority: {task.priority}\n"
-						f"Description: {task.description}\n"
-						f"Deadline: {task.deadline}"
-					),
-					from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
-					recipient_list=[staff.email],
-					html_message=_render_email_html(
-						title="Task Assigned to You (Admin Assignment)",
-						body_html=(
-							"<p>An admin has assigned a task to you.</p>"
-							f"<p>Reference number: <strong>{task.application.reference_number}</strong></p>"
-							f"<p>Task type: <strong>{task.task_type}</strong></p>"
-							f"<p>Priority: <strong>{task.priority}</strong></p>"
-							f"<p>Description: {task.description}</p>"
-							f"<p>Deadline: {task.deadline}</p>"
-						),
-					),
-					fail_silently=True,
-				)
-			except Exception as exc:
-				logger.warning(f"Failed to notify staff user {staff.id} about admin task assignment: {exc}")
+		assigned_by = request.user if isinstance(request.user, StaffUser) else None
+		notify_staff_task_assigned(task, assigned_by=assigned_by, assignment_source="admin")
 
 		serializer = TaskSerializer(task)
 		return api_success("Task assigned by admin successfully.", serializer.data)
