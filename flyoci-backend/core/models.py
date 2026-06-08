@@ -226,6 +226,8 @@ class Application(models.Model):
     approval_date = models.DateTimeField(null=True, blank=True)
     completion_date = models.DateTimeField(null=True, blank=True)
     notes = models.TextField(blank=True)
+    documents_deleted = models.BooleanField(default=False)
+    documents_deleted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1309,6 +1311,7 @@ class EasyFlyBooking(models.Model):
     amount_paid = models.PositiveIntegerField(default=0)
     amount_received = models.PositiveIntegerField(default=0)
     amount_due = models.PositiveIntegerField(default=0)
+    payment_due_date = models.DateField(null=True, blank=True)
     refund_status = models.CharField(max_length=20, choices=REFUND_STATUS_CHOICES, default="none")
     schedule_change = models.CharField(max_length=20, choices=SCHEDULE_CHANGE_CHOICES, default="none")
     payment_mode = models.CharField(max_length=20, choices=PAYMENT_MODE_CHOICES, default="card")
@@ -1323,6 +1326,7 @@ class EasyFlyBooking(models.Model):
     payment_screenshot_file = models.FileField(upload_to="easyfly/payment/screenshots/", blank=True, null=True)
     receipt_file = models.FileField(upload_to="easyfly/payment/receipts/", blank=True, null=True)
     transfer_screenshot_file = models.FileField(upload_to="easyfly/payment/transfer/", blank=True, null=True)
+    ticket_file = models.FileField(upload_to="easyfly/docs/ticket/", blank=True, null=True)
     attachment_name_tokens = models.JSONField(default=dict, blank=True)
     razorpay_order_id = models.CharField(max_length=255, blank=True)
     razorpay_payment_id = models.CharField(max_length=255, blank=True)
@@ -1354,6 +1358,116 @@ class EasyFlyBooking(models.Model):
 
     def __str__(self):
         return f"{self.sr_no} - {self.pnr}"
+
+
+class EasyFlyPassenger(models.Model):
+    PASSENGER_TYPE_CHOICES = [
+        ("adult", "Adult"),
+        ("youth", "Youth"),
+        ("child", "Child"),
+        ("infant", "Infant"),
+    ]
+
+    booking = models.ForeignKey(EasyFlyBooking, on_delete=models.CASCADE, related_name="passengers")
+    passenger_type = models.CharField(max_length=20, choices=PASSENGER_TYPE_CHOICES, default="adult")
+    first_name = models.CharField(max_length=100, blank=True, default="")
+    last_name = models.CharField(max_length=100, blank=True, default="")
+    dob = models.DateField(null=True, blank=True)
+    passport_expiry = models.DateField(null=True, blank=True)
+    passport_file = models.FileField(upload_to="easyfly/docs/passport/", blank=True, null=True)
+
+    class Meta:
+        db_table = "easyfly_passengers"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.first_name} {self.last_name}".strip() or f"Passenger #{self.id}"
+
+
+class EasyFlyPaymentLedger(models.Model):
+    PAYMENT_METHOD_CHOICES = [
+        ("cash", "Cash"),
+        ("card", "Card"),
+        ("bank_transfer", "Bank Transfer"),
+        ("payment_link", "Payment Link"),
+        ("other", "Other"),
+    ]
+
+    STATUS_CHOICES = [
+        ("unverified", "Unverified"),
+        ("verified", "Verified"),
+    ]
+
+    booking = models.ForeignKey(
+        EasyFlyBooking,
+        on_delete=models.CASCADE,
+        related_name="payment_ledger",
+    )
+    date = models.DateField()
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    method = models.CharField(max_length=20, choices=PAYMENT_METHOD_CHOICES, default="cash")
+    proof_file = models.FileField(upload_to="easyfly/payment/ledger/", blank=True, null=True)
+    attachment_name_tokens = models.JSONField(default=dict, blank=True)
+    entered_by = models.CharField(max_length=255, blank=True, default="")
+    entered_by_staff_id = models.PositiveIntegerField(null=True, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="unverified")
+    verified_by = models.CharField(max_length=255, blank=True, default="")
+    verified_by_staff_id = models.PositiveIntegerField(null=True, blank=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "easyfly_payment_ledger"
+        ordering = ["date", "created_at"]
+
+    def __str__(self):
+        return f"{self.booking.sr_no} — {self.method} {self.amount} ({self.status})"
+
+
+class EasyFlyStaffRevenueEntry(models.Model):
+    PAYMENT_MODE_CHOICES = [
+        ("cash", "Cash"),
+        ("card", "Card"),
+        ("bank_transfer", "Bank Transfer"),
+    ]
+
+    STATUS_CHOICES = [
+        ("pending_review", "Pending Review"),
+        ("approved", "Approved"),
+        ("rejected", "Rejected"),
+    ]
+
+    booking_reference = models.CharField(max_length=100)
+    customer_name = models.CharField(max_length=255)
+    supplier = models.CharField(max_length=255)
+    amount_paid = models.DecimalField(max_digits=10, decimal_places=2)
+    amount_received = models.DecimalField(max_digits=10, decimal_places=2)
+    payment_mode = models.CharField(max_length=20, choices=PAYMENT_MODE_CHOICES, default="cash")
+    receipt_file = models.FileField(upload_to="easyfly/revenue/receipts/", blank=True, null=True)
+    attachment_name_tokens = models.JSONField(default=dict, blank=True)
+    notes = models.TextField(blank=True, default="")
+    entry_date = models.DateField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="pending_review")
+    entered_by = models.CharField(max_length=255, blank=True, default="")
+    entered_by_staff_id = models.PositiveIntegerField(null=True, blank=True)
+    reviewed_by = models.CharField(max_length=255, blank=True, default="")
+    reviewed_by_staff_id = models.PositiveIntegerField(null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "easyfly_staff_revenue_entries"
+        ordering = ["-entry_date", "-created_at"]
+        indexes = [
+            models.Index(fields=["entry_date", "status"]),
+            models.Index(fields=["entered_by_staff_id", "entry_date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.booking_reference} — {self.entry_date} ({self.status})"
 
 
 class AdminAlert(models.Model):

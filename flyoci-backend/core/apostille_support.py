@@ -13,7 +13,7 @@ from typing import Any
 from django.conf import settings
 from django.utils import timezone
 
-from core.encryption import encrypt_file
+from core.evisa import encrypt_bytes_aes256
 from core.models import Application, Document, User
 
 logger = logging.getLogger(__name__)
@@ -86,10 +86,10 @@ def _store_apostille_encrypted_file(uploaded_file, folder: str, label: str) -> t
     base_dir.mkdir(parents=True, exist_ok=True)
     file_name = Path(getattr(uploaded_file, "name", "") or "upload").name
     safe_name = file_name.replace(" ", "_")
-    out_name = f"{label}_{timezone.now().strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(8)}_{safe_name}.apostille.enc"
+    out_name = f"{label}_{timezone.now().strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(8)}_{safe_name}.enc"
     full_path = base_dir / out_name
     raw = uploaded_file.read()
-    enc = encrypt_file(raw)
+    enc = encrypt_bytes_aes256(raw)
     full_path.write_bytes(enc)
     media_resolved = Path(settings.MEDIA_ROOT).resolve()
     full_resolved = full_path.resolve()
@@ -121,7 +121,7 @@ def save_apostille_document(
         stored_filename=stored_name,
         file_path=storage_path,
         is_encrypted=True,
-        encryption_algorithm="Fernet",
+        encryption_algorithm="AES-256-GCM",
         file_size=size,
         mime_type=getattr(uploaded_file, "content_type", "") or "",
         verification_status="pending",

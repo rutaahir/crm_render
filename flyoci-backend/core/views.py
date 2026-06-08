@@ -36,6 +36,8 @@ from core.serializers import (
 	AdminAlertSerializer,
 	AdminAlertStatusUpdateSerializer,
 	EasyFlyBookingSerializer,
+	EasyFlyPaymentLedgerSerializer,
+	EasyFlyStaffRevenueEntrySerializer,
 	AdminPassportRenewalSetQuoteSerializer,
 	ApplicationSerializer,
 	AuditFindingSerializer,
@@ -88,6 +90,8 @@ from core.models import (
 	AuditReport,
 	CookieConsent,
 	EasyFlyBooking,
+	EasyFlyPaymentLedger,
+	EasyFlyStaffRevenueEntry,
 	Document,
 	Order,
 	Lead,
@@ -4260,6 +4264,8 @@ class EasyFlyBookingListAPIView(APIView):
 	parser_classes = [JSONParser, FormParser, MultiPartParser]
 
 	def get(self, request):
+		from core.easyfly.utils.booking_visibility import build_permissions, get_bookings_for_user
+
 		bookings = EasyFlyBooking.objects.all().order_by("-dep_date", "-created_at")
 
 		search = str(request.GET.get("search") or "").strip().lower()
@@ -4290,12 +4296,29 @@ class EasyFlyBookingListAPIView(APIView):
 			bookings = bookings.filter(dep_date__lte=dep_to)
 		if created_by.isdigit():
 			bookings = bookings.filter(created_by_staff_id=int(created_by))
-		elif isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin":
-			bookings = bookings.filter(created_by_staff_id=request.user.id)
 
-		return api_success("EasyFly bookings fetched successfully.", EasyFlyBookingSerializer(bookings, many=True).data)
+		bookings = get_bookings_for_user(request.user, bookings)
+
+		return api_success(
+			"EasyFly bookings fetched successfully.",
+			{
+				"bookings": EasyFlyBookingSerializer(bookings, many=True).data,
+				"total": bookings.count(),
+				"permissions": build_permissions(request.user),
+			},
+		)
 
 	def post(self, request):
+		from core.easyfly.utils.booking_visibility import READ_ONLY_ROLES
+
+		role = getattr(request.user, "role", "")
+		if role in READ_ONLY_ROLES:
+			return api_error(
+				"Your role does not allow creating bookings.",
+				error_code="FORBIDDEN",
+				http_status=status.HTTP_403_FORBIDDEN,
+			)
+
 		if not isinstance(request.user, StaffUser):
 			return api_error("You are not allowed to create bookings.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
 
@@ -4408,10 +4431,11 @@ class EasyFlyBookingDetailAPIView(APIView):
 		"payment_screenshot_file": "payment_screenshot_file",
 		"receipt_file": "receipt_file",
 		"transfer_screenshot_file": "transfer_screenshot_file",
+		"ticket_file": "ticket_file",
 	}
 
 	def get_object(self, booking_id: int) -> EasyFlyBooking | None:
-		return EasyFlyBooking.objects.filter(id=booking_id).first()
+		return EasyFlyBooking.objects.prefetch_related("payment_ledger").filter(id=booking_id).first()
 
 	def get(self, request, booking_id: int):
 		booking = self.get_object(booking_id)
@@ -4419,7 +4443,7 @@ class EasyFlyBookingDetailAPIView(APIView):
 			return api_error("EasyFly booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
 			return api_error("You are not allowed to view this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
-		return api_success("EasyFly booking fetched successfully.", EasyFlyBookingSerializer(booking).data)
+		return api_success("EasyFly booking fetched successfully.", EasyFlyBookingSerializer(booking, context={"request": request}).data)
 
 	def patch(self, request, booking_id: int):
 		booking = self.get_object(booking_id)
@@ -4456,6 +4480,301 @@ class EasyFlyBookingDetailAPIView(APIView):
 		booking.delete()
 		return api_success("EasyFly booking deleted successfully.", {"booking_id": booking_id})
 
+
+class EasyFlyAIVerifyAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+
+	def post(self, request, booking_id):
+		booking = EasyFlyBooking.objects.filter(id=booking_id).first()
+		if not booking:
+			return api_error("Booking not found.", error_code="NOT_FOUND", http_status=404)
+
+		passengers = list(booking.passengers.all())
+		checks = []
+		risk = "green"
+
+		# Check 1 — ticket uploaded
+		ticket_uploaded = bool(booking.ticket_file)
+		checks.append({
+			"check": "Ticket uploaded",
+			"result": "pass" if ticket_uploaded else "fail",
+		})
+		if not ticket_uploaded:
+			risk = "red"
+
+		# Check 2 — passport uploaded for all passengers
+		if passengers:
+			all_passports = all(bool(p.passport_file) for p in passengers)
+			checks.append({
+				"check": "Passport uploaded for all passengers",
+				"result": "pass" if all_passports else "fail",
+			})
+			if not all_passports:
+				risk = "red"
+		else:
+			checks.append({
+				"check": "Passport uploaded for all passengers",
+				"result": "fail",
+			})
+			risk = "red"
+
+		# Check 3 — DOB present for children and infants
+		if passengers:
+			dob_ok = all(
+				p.dob is not None
+				for p in passengers
+				if p.passenger_type in ("child", "infant")
+			)
+			checks.append({
+				"check": "DOB present for children/infants",
+				"result": "pass" if dob_ok else "fail",
+			})
+			if not dob_ok:
+				risk = "red"
+
+		# Check 4 — passport expiry valid for travel date
+		expiry_ok = True
+		for p in passengers:
+			if p.passport_expiry and p.passport_expiry < booking.dep_date:
+				expiry_ok = False
+				break
+		checks.append({
+			"check": "Passport expiry valid for travel",
+			"result": "pass" if expiry_ok else "warning",
+		})
+		if not expiry_ok and risk == "green":
+			risk = "amber"
+
+		# Check 5 — passenger names complete
+		if passengers:
+			names_ok = all(
+				p.first_name.strip() and p.last_name.strip()
+				for p in passengers
+			)
+			checks.append({
+				"check": "Passenger names complete",
+				"result": "pass" if names_ok else "fail",
+			})
+			if not names_ok:
+				risk = "red"
+
+		# Check 6 — no passengers added at all
+		if not passengers:
+			risk = "red"
+			checks = [{"check": "No passengers added to booking", "result": "fail"}]
+
+		return api_success("AI verification complete.", {
+			"risk_score": risk,
+			"checks": checks,
+		})
+
+
+class EasyFlyPaymentLedgerListAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+	def get_booking(self, booking_id):
+		return EasyFlyBooking.objects.filter(id=booking_id).first()
+
+	def get(self, request, booking_id):
+		booking = self.get_booking(booking_id)
+		if not booking:
+			return api_error("Booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		entries = booking.payment_ledger.all()
+		return api_success(
+			"Payment ledger fetched.",
+			EasyFlyPaymentLedgerSerializer(entries, many=True, context={"request": request}).data,
+		)
+
+	def post(self, request, booking_id):
+		booking = self.get_booking(booking_id)
+		if not booking:
+			return api_error("Booking not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		data = request.data.copy()
+		data["booking"] = booking_id
+
+		if isinstance(request.user, StaffUser):
+			data["entered_by"] = getattr(request.user, "full_name", "") or getattr(request.user, "username", "")
+			data["entered_by_staff_id"] = request.user.id
+
+		if "proof_file" in request.FILES:
+			data["proof_file"] = request.FILES["proof_file"]
+
+		serializer = EasyFlyPaymentLedgerSerializer(data=data, context={"request": request})
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+		entry = serializer.save()
+
+		if "proof_file" in request.FILES:
+			tokens = dict(entry.attachment_name_tokens or {})
+			tokens["proof_file"] = encrypt_text_aes256((request.FILES["proof_file"].name or "").strip())
+			entry.attachment_name_tokens = tokens
+			entry.save(update_fields=["attachment_name_tokens", "updated_at"])
+			entry.refresh_from_db()
+
+		return api_success(
+			"Payment entry created.",
+			EasyFlyPaymentLedgerSerializer(entry, context={"request": request}).data,
+			http_status=status.HTTP_201_CREATED,
+		)
+
+
+class EasyFlyPaymentLedgerDetailAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+	def get_object(self, booking_id, entry_id):
+		return EasyFlyPaymentLedger.objects.filter(id=entry_id, booking_id=booking_id).first()
+
+	def patch(self, request, booking_id, entry_id):
+		entry = self.get_object(booking_id, entry_id)
+		if not entry:
+			return api_error("Payment entry not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		verified_fields = []
+		if "status" in request.data and request.data["status"] == "verified":
+			if not isinstance(request.user, StaffUser) or getattr(request.user, "role", "") != "admin":
+				return api_error(
+					"Only admin can verify payments.",
+					error_code="FORBIDDEN",
+					http_status=status.HTTP_403_FORBIDDEN,
+				)
+			entry.verified_by = getattr(request.user, "full_name", "") or getattr(request.user, "username", "")
+			entry.verified_by_staff_id = request.user.id
+			entry.verified_at = timezone.now()
+			verified_fields = ["verified_by", "verified_by_staff_id", "verified_at"]
+
+		patch_data = request.data.copy()
+		if "proof_file" in request.FILES:
+			patch_data["proof_file"] = request.FILES["proof_file"]
+
+		serializer = EasyFlyPaymentLedgerSerializer(entry, data=patch_data, partial=True, context={"request": request})
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+		entry = serializer.save()
+
+		if verified_fields:
+			entry.save(update_fields=[*verified_fields, "status", "updated_at"])
+
+		if "proof_file" in request.FILES:
+			tokens = dict(entry.attachment_name_tokens or {})
+			tokens["proof_file"] = encrypt_text_aes256((request.FILES["proof_file"].name or "").strip())
+			entry.attachment_name_tokens = tokens
+			entry.save(update_fields=["attachment_name_tokens", "updated_at"])
+			entry.refresh_from_db()
+
+		return api_success(
+			"Payment entry updated.",
+			EasyFlyPaymentLedgerSerializer(entry, context={"request": request}).data,
+		)
+
+	def delete(self, request, booking_id, entry_id):
+		entry = self.get_object(booking_id, entry_id)
+		if not entry:
+			return api_error("Payment entry not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		if entry.status == "verified" and getattr(request.user, "role", "") != "admin":
+			return api_error(
+				"Cannot delete a verified payment entry.",
+				error_code="FORBIDDEN",
+				http_status=status.HTTP_403_FORBIDDEN,
+			)
+
+		entry.delete()
+		return api_success("Payment entry deleted.", {"entry_id": entry_id})
+
+
+class EasyFlyStaffRevenueEntryListAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+	ADMIN_ROLES = {"admin", "ops_manager"}
+	STAFF_ENTRY_ROLES = {"case_processor", "support_agent", "reviewer"}
+
+	def get(self, request):
+		role = getattr(request.user, "role", "")
+		if role not in self.ADMIN_ROLES:
+			return api_error(
+				"Revenue history is only available to admin.",
+				error_code="FORBIDDEN",
+				http_status=status.HTTP_403_FORBIDDEN,
+			)
+
+		qs = EasyFlyStaffRevenueEntry.objects.all()
+		status_filter = (request.query_params.get("status") or "").strip()
+		entry_date = (request.query_params.get("entry_date") or "").strip()
+		if status_filter:
+			qs = qs.filter(status=status_filter)
+		if entry_date:
+			qs = qs.filter(entry_date=entry_date)
+
+		return api_success(
+			"Staff revenue entries fetched.",
+			EasyFlyStaffRevenueEntrySerializer(qs, many=True, context={"request": request}).data,
+		)
+
+	def post(self, request):
+		role = getattr(request.user, "role", "")
+		is_admin = role in self.ADMIN_ROLES
+		if role not in self.STAFF_ENTRY_ROLES and not is_admin:
+			return api_error(
+				"Only staff or admin can submit revenue entries.",
+				error_code="FORBIDDEN",
+				http_status=status.HTTP_403_FORBIDDEN,
+			)
+
+		data = request.data.copy()
+		data.pop("entry_date", None)
+		data.pop("status", None)
+		data.pop("entered_by", None)
+		data.pop("entered_by_staff_id", None)
+		data.pop("reviewed_by", None)
+		data.pop("reviewed_by_staff_id", None)
+		data.pop("reviewed_at", None)
+
+		if "receipt_file" in request.FILES:
+			data["receipt_file"] = request.FILES["receipt_file"]
+
+		serializer = EasyFlyStaffRevenueEntrySerializer(data=data, context={"request": request})
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		save_kwargs = {
+			"status": "approved" if is_admin else "pending_review",
+			"entry_date": timezone.localdate(),
+		}
+		if isinstance(request.user, StaffUser):
+			actor_name = getattr(request.user, "full_name", "") or getattr(request.user, "username", "")
+			save_kwargs["entered_by"] = actor_name
+			save_kwargs["entered_by_staff_id"] = request.user.id
+			if is_admin:
+				save_kwargs["reviewed_by"] = actor_name
+				save_kwargs["reviewed_by_staff_id"] = request.user.id
+				save_kwargs["reviewed_at"] = timezone.now()
+
+		entry = serializer.save(**save_kwargs)
+
+		if "receipt_file" in request.FILES:
+			tokens = dict(entry.attachment_name_tokens or {})
+			tokens["receipt_file"] = encrypt_text_aes256((request.FILES["receipt_file"].name or "").strip())
+			entry.attachment_name_tokens = tokens
+			entry.save(update_fields=["attachment_name_tokens", "updated_at"])
+			entry.refresh_from_db()
+
+		return api_success(
+			"Revenue entry submitted.",
+			EasyFlyStaffRevenueEntrySerializer(entry, context={"request": request}).data,
+			http_status=status.HTTP_201_CREATED,
+		)
 
 
 class StaffAccuracyDetailAPIView(APIView):

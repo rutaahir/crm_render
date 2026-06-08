@@ -16,6 +16,8 @@ from core.models import (
     AuditReport,
     CookieConsent,
     EasyFlyBooking,
+    EasyFlyPaymentLedger,
+    EasyFlyStaffRevenueEntry,
     Document,
     Order,
     Service,
@@ -247,10 +249,144 @@ class AdminAlertStatusUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=["acknowledged", "resolved", "dismissed"])
 
 
+class EasyFlyPaymentLedgerSerializer(serializers.ModelSerializer):
+    proof_uploaded = serializers.SerializerMethodField()
+    proof_url = serializers.SerializerMethodField()
+    proof_file_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = EasyFlyPaymentLedger
+        fields = [
+            "id",
+            "booking",
+            "date",
+            "amount",
+            "method",
+            "proof_file",
+            "proof_uploaded",
+            "proof_url",
+            "proof_file_name",
+            "entered_by",
+            "entered_by_staff_id",
+            "status",
+            "verified_by",
+            "verified_by_staff_id",
+            "verified_at",
+            "notes",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "proof_uploaded",
+            "proof_url",
+            "proof_file_name",
+            "verified_by",
+            "verified_by_staff_id",
+            "verified_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_proof_uploaded(self, obj):
+        return bool(obj.proof_file)
+
+    def get_proof_url(self, obj):
+        if not obj.proof_file:
+            return ""
+        request = self.context.get("request")
+        if request:
+            return request.build_absolute_uri(obj.proof_file.url)
+        return obj.proof_file.url
+
+    def get_proof_file_name(self, obj):
+        name_tokens = getattr(obj, "attachment_name_tokens", {}) or {}
+        token = name_tokens.get("proof_file", "")
+        if token:
+            try:
+                return decrypt_text_aes256(token)
+            except Exception:
+                pass
+        if obj.proof_file:
+            return Path(getattr(obj.proof_file, "name", "") or "").name
+        return ""
+
+
+class EasyFlyStaffRevenueEntrySerializer(serializers.ModelSerializer):
+    receipt_uploaded = serializers.SerializerMethodField()
+    receipt_url = serializers.SerializerMethodField()
+    receipt_file_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = EasyFlyStaffRevenueEntry
+        fields = [
+            "id",
+            "booking_reference",
+            "customer_name",
+            "supplier",
+            "amount_paid",
+            "amount_received",
+            "payment_mode",
+            "receipt_file",
+            "receipt_uploaded",
+            "receipt_url",
+            "receipt_file_name",
+            "notes",
+            "entry_date",
+            "status",
+            "entered_by",
+            "entered_by_staff_id",
+            "reviewed_by",
+            "reviewed_by_staff_id",
+            "reviewed_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "receipt_uploaded",
+            "receipt_url",
+            "receipt_file_name",
+            "entry_date",
+            "status",
+            "entered_by",
+            "entered_by_staff_id",
+            "reviewed_by",
+            "reviewed_by_staff_id",
+            "reviewed_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_receipt_uploaded(self, obj):
+        return bool(obj.receipt_file)
+
+    def get_receipt_url(self, obj):
+        if not obj.receipt_file:
+            return ""
+        request = self.context.get("request")
+        if request:
+            return request.build_absolute_uri(obj.receipt_file.url)
+        return obj.receipt_file.url
+
+    def get_receipt_file_name(self, obj):
+        name_tokens = getattr(obj, "attachment_name_tokens", {}) or {}
+        token = name_tokens.get("receipt_file", "")
+        if token:
+            try:
+                return decrypt_text_aes256(token)
+            except Exception:
+                pass
+        if obj.receipt_file:
+            return Path(getattr(obj.receipt_file, "name", "") or "").name
+        return ""
+
+
 class EasyFlyBookingSerializer(serializers.ModelSerializer):
     docs = serializers.SerializerMethodField()
     attachments = serializers.SerializerMethodField()
     earnings = serializers.SerializerMethodField()
+    payment_ledger = EasyFlyPaymentLedgerSerializer(many=True, read_only=True)
 
     class Meta:
         model = EasyFlyBooking
@@ -267,6 +403,7 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "amount_paid",
             "amount_received",
             "amount_due",
+            "payment_due_date",
             "refund_status",
             "schedule_change",
             "payment_mode",
@@ -279,6 +416,7 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "payment_screenshot_file",
             "receipt_file",
             "transfer_screenshot_file",
+            "ticket_file",
             "created_by_staff_id",
             "is_youth_category",
             "deposit_type",
@@ -290,20 +428,22 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "razorpay_payment_id",
             "razorpay_signature",
             "payment_status",
+            "payment_ledger",
             "earnings",
             "created_at",
             "updated_at",
         ]
 
     def validate(self, attrs):
-        dep_date = attrs.get("dep_date", getattr(self.instance, "dep_date", None))
+        dep_date = attrs.get("dep_date")
         return_date = attrs.get("return_date", getattr(self.instance, "return_date", None))
         today = timezone.localdate()
 
-        if dep_date and dep_date < today:
+        if dep_date and self.instance is None and dep_date < today:
             raise serializers.ValidationError({"dep_date": "Departure date cannot be in the past."})
 
-        if dep_date and return_date and return_date < dep_date:
+        dep_date_for_check = dep_date or getattr(self.instance, "dep_date", None)
+        if dep_date_for_check and return_date and return_date < dep_date_for_check:
             raise serializers.ValidationError({"return_date": "Return date must be after departure date."})
 
         return attrs
@@ -347,6 +487,11 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "payment_screenshot": {"uploaded": bool(obj.payment_screenshot_file), "url": self._absolute_file_url(getattr(obj.payment_screenshot_file, "url", "")) if obj.payment_screenshot_file else "", "name": resolve_name(obj.payment_screenshot_file, "payment_screenshot_file")},
             "receipt": {"uploaded": bool(obj.receipt_file), "url": self._absolute_file_url(getattr(obj.receipt_file, "url", "")) if obj.receipt_file else "", "name": resolve_name(obj.receipt_file, "receipt_file")},
             "transfer_screenshot": {"uploaded": bool(obj.transfer_screenshot_file), "url": self._absolute_file_url(getattr(obj.transfer_screenshot_file, "url", "")) if obj.transfer_screenshot_file else "", "name": resolve_name(obj.transfer_screenshot_file, "transfer_screenshot_file")},
+            "ticket": {
+                "uploaded": bool(obj.ticket_file),
+                "url": self._absolute_file_url(getattr(obj.ticket_file, "url", "")) if obj.ticket_file else "",
+                "name": resolve_name(obj.ticket_file, "ticket_file"),
+            },
         }
 
     def create(self, validated_data):
