@@ -10,6 +10,7 @@ from urllib.parse import quote
 from pathlib import Path
 import secrets
 import random
+import re
 from uuid import uuid4
 
 from django.contrib.auth import authenticate
@@ -1055,6 +1056,21 @@ def _audit_document_label(document_type: str) -> str:
 	return dict(Document.DOCUMENT_TYPES).get(document_type, document_type.replace("_", " ").title())
 
 
+def _looks_like_uploaded_filename(value: str) -> bool:
+	candidate = (value or "").strip()
+	if not candidate:
+		return False
+	return bool(re.search(r"\.(pdf|jpe?g|png|gif|webp|heic|docx?|tiff?)$", candidate, re.I))
+
+
+def _resolved_audit_document_name(document, document_type: str) -> str:
+	if document and document.document_name:
+		name = document.document_name.strip()
+		if name and not _looks_like_uploaded_filename(name):
+			return name
+	return _audit_document_label(document_type)
+
+
 def _resolve_audit_upload_document_type(application: Application, requested_type: str, checklist_item_id: str) -> str:
 	valid_types = set(dict(Document.DOCUMENT_TYPES).keys())
 	normalized_requested_type = (requested_type or "").strip().lower()
@@ -1115,8 +1131,8 @@ def _build_audit_checklist(application: Application, audit_report: AuditReport) 
 			{
 				"id": document.id if document else f"required-{document_type}",
 				"document_type": document_type,
-				"document_name": document.document_name if document and document.document_name else _audit_document_label(document_type),
-				"description": document.document_name if document and document.document_name else f"{_audit_document_label(document_type)} for review.",
+				"document_name": _resolved_audit_document_name(document, document_type),
+				"description": f"{_resolved_audit_document_name(document, document_type)} for review.",
 				"common_mistakes": AUDIT_COMMON_MISTAKES.get(document_type, AUDIT_COMMON_MISTAKES["other"]),
 				"required": True,
 				"status": document.verification_status if document else "not_uploaded",
@@ -1136,8 +1152,8 @@ def _build_audit_checklist(application: Application, audit_report: AuditReport) 
 			{
 				"id": document.id,
 				"document_type": document.document_type,
-				"document_name": document.document_name if document.document_name else _audit_document_label(document.document_type),
-				"description": document.document_name if document.document_name else _audit_document_label(document.document_type),
+				"document_name": _resolved_audit_document_name(document, document.document_type),
+				"description": _resolved_audit_document_name(document, document.document_type),
 				"common_mistakes": AUDIT_COMMON_MISTAKES.get(document.document_type, AUDIT_COMMON_MISTAKES["other"]),
 				"required": False,
 				"status": document.verification_status,
@@ -1216,7 +1232,7 @@ def _get_audit_report(application: Application) -> AuditReport:
 
 def _save_audit_document(application: Application, uploaded_file, document_type: str, document_name: str = "") -> Document:
 	file_name = Path(uploaded_file.name).name
-	resolved_document_name = (document_name or "").strip() or file_name or _audit_document_label(document_type)
+	resolved_document_name = (document_name or "").strip() or _audit_document_label(document_type)
 	storage_path, safe_file_name, original_size = _store_encrypted_audit_document(
 		uploaded_file,
 		application.reference_number,
@@ -2809,6 +2825,9 @@ def _refresh_system_admin_alerts() -> None:
 		_resolve_stale_admin_alerts("tasks:", set())
 
 	process_overdue_task_sla_notifications(now_ts=now_ts)
+
+
+
 
 def _issue_staff_tokens(staff_user: StaffUser) -> dict:
 	refresh = AdminRefreshToken() if staff_user.role == "admin" else StaffRefreshToken()
