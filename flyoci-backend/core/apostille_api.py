@@ -44,7 +44,8 @@ from core.encryption import decrypt_file
 from core.models import AdminAlert, Application, Document, StaffUser
 from core.services.task_completion_service import auto_complete_tasks_for_stage
 from core.views import _decrypt_bytes_aes256, _send_ops_manager_alert_email
-from core.razorpay_helper import create_razorpay_order, to_minor_units, verify_razorpay_signature
+from core.currency_helper import to_minor_units
+from core.stripe_helper import build_stripe_return_urls, create_stripe_checkout_session, verify_stripe_checkout_session
 from core.serializers import ApostillePreCheckSerializer, ApostilleTrackLookupSerializer
 
 logger = logging.getLogger(__name__)
@@ -723,8 +724,24 @@ class ApostillePaymentCreateOrderAPIView(APIView):
         currency = (app.quote_currency or "GBP").upper()[:3]
         try:
             amount_minor = to_minor_units(fee, currency)
-            receipt = f"apo_{app.file_number}"[:40]
-            order = create_razorpay_order(amount_minor, currency, receipt, {"file_number": app.file_number or ""})
+            success_url, cancel_url = build_stripe_return_urls(
+                "/track-apostille",
+                reference_number=app.file_number or "",
+                extra_query={"email": email, "payment_kind": "apostille"},
+            )
+            order = create_stripe_checkout_session(
+                amount_minor=amount_minor,
+                currency=currency,
+                product_name="FlyOCI Apostille Service",
+                metadata={
+                    "reference_number": app.file_number or "",
+                    "purpose": "apostille_payment",
+                    "email": email,
+                },
+                success_url=success_url,
+                cancel_url=cancel_url,
+                customer_email=email,
+            )
             app.full_payment_order_id = order.get("id") or ""
             app.save(update_fields=["full_payment_order_id", "updated_at"])
         except ValueError as exc:
@@ -733,9 +750,12 @@ class ApostillePaymentCreateOrderAPIView(APIView):
             "Order created.",
             {
                 "order_id": order.get("id"),
+                "stripe_session_id": order.get("id"),
+                "checkout_url": order.get("url"),
                 "amount": order.get("amount"),
                 "currency": order.get("currency"),
-                "key_id": getattr(settings, "RAZORPAY_KEY_ID", "") or "",
+                "publishable_key": getattr(settings, "STRIPE_PUBLISHABLE_KEY", "") or "",
+                "key_id": getattr(settings, "STRIPE_PUBLISHABLE_KEY", "") or "",
             },
         )
 
@@ -746,24 +766,29 @@ class ApostillePaymentVerifyAPIView(APIView):
     def post(self, request):
         file_number = str(request.data.get("file_number") or "").strip()
         email = str(request.data.get("email") or "").strip().lower()
-        order_id = str(request.data.get("razorpay_order_id") or "").strip()
-        payment_id = str(request.data.get("razorpay_payment_id") or "").strip()
-        signature = str(request.data.get("razorpay_signature") or "").strip()
+        session_id = str(request.data.get("stripe_session_id") or request.data.get("razorpay_order_id") or "").strip()
         app = _lookup_apostille_by_file_and_email(file_number, email)
         if not app or not is_apostille_application(app):
             return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-        if not verify_razorpay_signature(order_id, payment_id, signature):
-            return api_error("Invalid payment signature.", error_code="PAYMENT_INVALID", http_status=status.HTTP_400_BAD_REQUEST)
+        try:
+            payment_data = verify_stripe_checkout_session(
+                session_id,
+                expected_reference=app.file_number or "",
+                expected_purpose="apostille_payment",
+            )
+        except ValueError:
+            return api_error("Invalid payment session.", error_code="PAYMENT_INVALID", http_status=status.HTTP_400_BAD_REQUEST)
         app.payment_confirmed = True
         app.payment_confirmed_at = timezone.now()
-        app.full_payment_id = payment_id
+        app.full_payment_id = payment_data["payment_id"]
+        app.full_payment_order_id = session_id
         app.full_payment_status = "paid"
         app.full_payment_paid_at = timezone.now()
         append_audit_log(
             app,
             action="apostille_payment_verified",
             actor=f"customer:{email}",
-            metadata={"order_id": order_id, "payment_id": payment_id},
+            metadata={"order_id": session_id, "payment_id": payment_data["payment_id"]},
         )
         app.application_status = "final_submission_pending"
         app.current_stage = _apostille_status_to_stage(app.application_status)

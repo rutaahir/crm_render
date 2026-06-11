@@ -8,7 +8,7 @@ from django.core.mail import send_mail
 from django.utils import timezone
 
 from core.models import ActivityLog, AdminAlert, Application
-from core.razorpay_helper import to_major_units
+from core.currency_helper import to_major_units
 
 
 logger = logging.getLogger(__name__)

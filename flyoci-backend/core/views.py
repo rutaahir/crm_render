@@ -109,7 +109,13 @@ from core.models import (
 	User,
 	TeamPerformance,
 )
-from core.razorpay_helper import create_razorpay_order, to_major_units, to_minor_units, verify_razorpay_signature
+from core.currency_helper import to_major_units, to_minor_units
+from core.stripe_helper import (
+	build_stripe_return_urls,
+	create_stripe_checkout_session,
+	retrieve_stripe_checkout_session,
+	verify_stripe_checkout_session,
+)
 from core.auth import FlexibleApplicationJWTAuthentication, IdleTimeoutJWTAuthentication, StaffJWTAuthentication, StaffRolePermission
 from core.services.alert_service import get_critical_alerts_count, get_open_alerts_count
 from core.services.lead_service import notify_lead_converted
@@ -4365,16 +4371,29 @@ class EasyFlyBookingPaymentCreateOrderAPIView(APIView):
 		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
 			return api_error("You are not allowed to update this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
 
-		if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
-			return api_error("Razorpay is not configured on server.", error_code="PAYMENT_NOT_CONFIGURED", http_status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-		amount_minor = to_minor_units(max(int(booking.amount_due or 0), 0), settings.RAZORPAY_CURRENCY or "INR")
+		currency = _audit_currency()
+		amount_minor = to_minor_units(max(int(booking.amount_due or 0), 0), currency)
 		if amount_minor <= 0:
 			return api_error("No pending amount is available for payment.", error_code="NO_PAYMENT_DUE", http_status=status.HTTP_400_BAD_REQUEST)
 
-		receipt = booking.sr_no or f"EF-{booking.id}"
+		success_url, cancel_url = build_stripe_return_urls(
+			f"/admin/easyfly/{booking.id}",
+			reference_number=booking.sr_no or str(booking.id),
+			extra_query={"payment_kind": "easyfly"},
+		)
 		try:
-			order = create_razorpay_order(amount_minor, settings.RAZORPAY_CURRENCY or "INR", receipt, {"booking_id": str(booking.id), "sr_no": booking.sr_no, "source": "easyfly"})
+			order = create_stripe_checkout_session(
+				amount_minor=amount_minor,
+				currency=currency,
+				product_name=f"EasyFly booking - {booking.sr_no}",
+				metadata={
+					"reference_number": booking.sr_no or str(booking.id),
+					"purpose": "easyfly_booking_payment",
+					"booking_id": str(booking.id),
+				},
+				success_url=success_url,
+				cancel_url=cancel_url,
+			)
 		except Exception as exc:
 			return api_error(str(exc), error_code="PAYMENT_GATEWAY_ERROR", http_status=status.HTTP_502_BAD_GATEWAY)
 
@@ -4383,14 +4402,15 @@ class EasyFlyBookingPaymentCreateOrderAPIView(APIView):
 		booking.save(update_fields=["razorpay_order_id", "payment_status", "updated_at"])
 
 		return api_success(
-			"Razorpay order created.",
+			"Stripe checkout session created.",
 			{
 				"booking_id": booking.id,
-				"razorpay_key_id": settings.RAZORPAY_KEY_ID,
-				"razorpay_order_id": order.get("id"),
+				"stripe_publishable_key": settings.STRIPE_PUBLISHABLE_KEY,
+				"stripe_session_id": order.get("id"),
+				"checkout_url": order.get("url"),
 				"amount": order.get("amount", amount_minor),
-				"currency": order.get("currency", settings.RAZORPAY_CURRENCY or "INR"),
-				"name": "Fly OCI",
+				"currency": order.get("currency", currency),
+				"name": "FlyOCI EasyFly",
 				"description": f"EasyFly booking payment - {booking.sr_no}",
 			},
 			http_status=status.HTTP_201_CREATED,
@@ -4414,21 +4434,30 @@ class EasyFlyBookingPaymentConfirmAPIView(APIView):
 		if isinstance(request.user, StaffUser) and getattr(request.user, "role", "") != "admin" and booking.created_by_staff_id not in {None, request.user.id}:
 			return api_error("You are not allowed to update this booking.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
 
-		order_id = str(request.data.get("razorpay_order_id") or request.data.get("order_id") or "").strip()
-		payment_id = str(request.data.get("razorpay_payment_id") or request.data.get("payment_id") or "").strip()
-		signature = str(request.data.get("razorpay_signature") or request.data.get("signature") or "").strip()
+		session_id = str(
+			request.data.get("stripe_session_id")
+			or request.data.get("razorpay_order_id")
+			or request.data.get("order_id")
+			or ""
+		).strip()
 
-		if not order_id or not payment_id or not signature:
-			return api_error("razorpay_order_id, razorpay_payment_id, and razorpay_signature are required.", error_code="VALIDATION_ERROR")
+		if not session_id:
+			return api_error("stripe_session_id is required.", error_code="VALIDATION_ERROR")
 
-		if not verify_razorpay_signature(order_id, payment_id, signature):
+		try:
+			payment_data = verify_stripe_checkout_session(
+				session_id,
+				expected_reference=booking.sr_no or str(booking.id),
+				expected_purpose="easyfly_booking_payment",
+			)
+		except ValueError:
 			booking.payment_status = "failed"
 			booking.save(update_fields=["payment_status", "updated_at"])
-			return api_error("Invalid Razorpay signature.", error_code="PAYMENT_VERIFICATION_FAILED", http_status=status.HTTP_400_BAD_REQUEST)
+			return api_error("Stripe payment verification failed.", error_code="PAYMENT_VERIFICATION_FAILED", http_status=status.HTTP_400_BAD_REQUEST)
 
-		booking.razorpay_order_id = order_id
-		booking.razorpay_payment_id = payment_id
-		booking.razorpay_signature = signature
+		booking.razorpay_order_id = session_id
+		booking.razorpay_payment_id = payment_data["payment_id"]
+		booking.razorpay_signature = "stripe"
 		booking.payment_status = "paid"
 		booking.amount_received = max(int(booking.amount_received or 0), int(booking.amount_paid or 0))
 		booking.amount_due = max(0, int(booking.amount_paid or 0) - int(booking.amount_received or 0))
@@ -6871,23 +6900,38 @@ class AuditPaymentCreateOrderAPIView(APIView):
 			)
 			application.save(update_fields=["notes", "audit_logs", "updated_at"])
 
+		order_data = None
 		if application.audit_payment_order_id and application.audit_payment_status == "created":
-			order_data = {
-				"id": application.audit_payment_order_id,
-				"amount": amount_minor,
-				"currency": currency,
-				"receipt": f"audit-{reference_number}",
-			}
-		else:
 			try:
-				order_data = create_razorpay_order(
+				retrieved = retrieve_stripe_checkout_session(application.audit_payment_order_id)
+				if retrieved.get("url"):
+					order_data = {
+						**retrieved,
+						"amount": amount_minor,
+						"currency": currency,
+						"receipt": f"audit-{reference_number}",
+					}
+			except ValueError:
+				order_data = None
+
+		if not order_data:
+			success_url, cancel_url = build_stripe_return_urls(
+				"/dashboard/document-audit",
+				reference_number=reference_number,
+				extra_query={"resume": "1", "payment_kind": "audit"},
+			)
+			try:
+				order_data = create_stripe_checkout_session(
 					amount_minor=amount_minor,
 					currency=currency,
-					receipt=f"audit-{reference_number}",
-					notes={
+					product_name="FlyOCI Document Audit Fee",
+					metadata={
 						"reference_number": reference_number,
 						"purpose": "document_audit",
 					},
+					success_url=success_url,
+					cancel_url=cancel_url,
+					customer_email=core_user.email or "",
 				)
 			except ValueError as exc:
 				return api_error(str(exc), error_code="PAYMENT_PROVIDER_ERROR", http_status=status.HTTP_502_BAD_GATEWAY)
@@ -6898,7 +6942,9 @@ class AuditPaymentCreateOrderAPIView(APIView):
 
 		response_data = {
 			"order": order_data,
-			"key_id": settings.RAZORPAY_KEY_ID,
+			"checkout_url": order_data.get("url"),
+			"publishable_key": settings.STRIPE_PUBLISHABLE_KEY,
+			"key_id": settings.STRIPE_PUBLISHABLE_KEY,
 			"currency": currency,
 			"amount_pence": amount_minor,
 			"amount_major": str(to_major_units(amount_minor, currency)),
@@ -6924,26 +6970,27 @@ class AuditPaymentVerifyAPIView(APIView):
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
-		if application.audit_fee_paid and application.audit_payment_id == validated_data["razorpay_payment_id"]:
+		stripe_session_id = validated_data["stripe_session_id"]
+		try:
+			payment_data = verify_stripe_checkout_session(
+				stripe_session_id,
+				expected_reference=validated_data["reference_number"],
+				expected_purpose="document_audit",
+			)
+		except ValueError as exc:
+			return api_error(str(exc), error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
+
+		if application.audit_fee_paid and application.audit_payment_id == payment_data["payment_id"]:
 			audit_report = _get_audit_report(application)
 			payload = DocumentAuditSerializer(audit_report).data
 			payload["checklist_items"] = _build_audit_checklist(application, audit_report)
 			return api_success("Audit payment already verified.", payload)
 
-		if application.audit_payment_order_id and application.audit_payment_order_id != validated_data["razorpay_order_id"]:
-			return api_error("Payment order does not match this application.", error_code="PAYMENT_MISMATCH", http_status=status.HTTP_400_BAD_REQUEST)
-
-		if not verify_razorpay_signature(
-			validated_data["razorpay_order_id"],
-			validated_data["razorpay_payment_id"],
-			validated_data["razorpay_signature"],
-		):
-			return api_error("Invalid payment signature.", error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
-
 		application = _apply_audit_snapshot(application)
 		application.audit_fee_paid = True
 		application.audit_fee_paid_at = timezone.now()
-		application.audit_payment_id = validated_data["razorpay_payment_id"]
+		application.audit_payment_id = payment_data["payment_id"]
+		application.audit_payment_order_id = stripe_session_id
 		application.audit_payment_status = "paid"
 		application.audit_skipped = False
 		application.audit_skip_disclaimer_accepted = False
@@ -7440,16 +7487,24 @@ class FullPaymentCreateOrderAPIView(APIView):
 				"receipt": f"full-{validated_data['reference_number']}",
 			}
 		else:
+			success_url, cancel_url = build_stripe_return_urls(
+				"/dashboard/payment",
+				reference_number=validated_data["reference_number"],
+				extra_query={"payment_kind": "full"},
+			)
 			try:
-				order_data = create_razorpay_order(
+				order_data = create_stripe_checkout_session(
 					amount_minor=application.amount_due_pence,
 					currency=currency,
-					receipt=f"full-{validated_data['reference_number']}",
-					notes={
+					product_name="FlyOCI Service Payment",
+					metadata={
 						"reference_number": validated_data["reference_number"],
 						"purpose": "full_service_payment",
 						"audit_credit_pence": str(application.audit_credit_pence),
 					},
+					success_url=success_url,
+					cancel_url=cancel_url,
+					customer_email=core_user.email or "",
 				)
 			except ValueError as exc:
 				return api_error(str(exc), error_code="PAYMENT_PROVIDER_ERROR", http_status=status.HTTP_502_BAD_GATEWAY)
@@ -7460,7 +7515,9 @@ class FullPaymentCreateOrderAPIView(APIView):
 
 		response_data = {
 			"order": order_data,
-			"key_id": settings.RAZORPAY_KEY_ID,
+			"checkout_url": order_data.get("url"),
+			"publishable_key": settings.STRIPE_PUBLISHABLE_KEY,
+			"key_id": settings.STRIPE_PUBLISHABLE_KEY,
 			"currency": currency,
 			"amount_pence": application.amount_due_pence,
 			"amount_major": str(to_major_units(application.amount_due_pence, currency)),
@@ -7677,18 +7734,21 @@ class FullPaymentVerifyAPIView(APIView):
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
-		if application.payment_confirmed and application.full_payment_id == validated_data["razorpay_payment_id"]:
+		stripe_session_id = validated_data["stripe_session_id"]
+		try:
+			payment_data = verify_stripe_checkout_session(
+				stripe_session_id,
+				expected_reference=validated_data["reference_number"],
+				expected_purpose="full_service_payment",
+			)
+		except ValueError as exc:
+			return api_error(str(exc), error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
+
+		if application.payment_confirmed and application.full_payment_id == payment_data["payment_id"]:
 			return api_success("Full payment already verified.", ApplicationSerializer(application).data)
 
-		if application.full_payment_order_id and application.full_payment_order_id != validated_data["razorpay_order_id"]:
+		if application.full_payment_order_id and application.full_payment_order_id != stripe_session_id:
 			return api_error("Payment order does not match this application.", error_code="PAYMENT_MISMATCH", http_status=status.HTTP_400_BAD_REQUEST)
-
-		if not verify_razorpay_signature(
-			validated_data["razorpay_order_id"],
-			validated_data["razorpay_payment_id"],
-			validated_data["razorpay_signature"],
-		):
-			return api_error("Invalid payment signature.", error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
 
 		application = _apply_audit_snapshot(application)
 		audit_skipped_with_disclaimer = bool(application.audit_skipped and application.audit_skip_disclaimer_accepted)
@@ -7700,7 +7760,8 @@ class FullPaymentVerifyAPIView(APIView):
 			)
 		if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
 			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED", http_status=status.HTTP_400_BAD_REQUEST)
-		application.full_payment_id = validated_data["razorpay_payment_id"]
+		application.full_payment_id = payment_data["payment_id"]
+		application.full_payment_order_id = stripe_session_id
 		application.full_payment_status = "paid"
 		application.payment_confirmed = True
 		application.payment_confirmed_at = timezone.now()
@@ -7977,15 +8038,23 @@ class PassportRenewalQuoteCreateOrderAPIView(APIView):
 				"receipt": f"passport-quote-{application.reference_number}",
 			}
 		else:
+			success_url, cancel_url = build_stripe_return_urls(
+				"/passport-renewal/pay",
+				reference_number=application.reference_number,
+				extra_query={"payment_kind": "passport-quote"},
+			)
 			try:
-				order_data = create_razorpay_order(
+				order_data = create_stripe_checkout_session(
 					amount_minor=amount_pence,
 					currency=currency,
-					receipt=f"passport-quote-{application.reference_number}",
-					notes={
+					product_name="FlyOCI Passport Renewal",
+					metadata={
 						"reference_number": application.reference_number,
 						"purpose": "passport_renewal_quote_payment",
 					},
+					success_url=success_url,
+					cancel_url=cancel_url,
+					customer_email=core_user.email or "",
 				)
 			except ValueError as exc:
 				return api_error(str(exc), error_code="PAYMENT_PROVIDER_ERROR", http_status=status.HTTP_502_BAD_GATEWAY)
@@ -8000,7 +8069,9 @@ class PassportRenewalQuoteCreateOrderAPIView(APIView):
 			"Passport quote payment order created successfully.",
 			{
 				"order": order_data,
-				"key_id": settings.RAZORPAY_KEY_ID,
+				"checkout_url": order_data.get("url"),
+				"publishable_key": settings.STRIPE_PUBLISHABLE_KEY,
+				"key_id": settings.STRIPE_PUBLISHABLE_KEY,
 				"currency": currency,
 				"amount_pence": amount_pence,
 				"amount_major": str(to_major_units(amount_pence, currency)),
@@ -8028,19 +8099,24 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 		if not application.quoted_fee and application.quote_amount_pence is None:
 			return api_error("Quote is not ready yet.", error_code="QUOTE_NOT_READY", http_status=status.HTTP_400_BAD_REQUEST)
 
-		razorpay_order_id = serializer.validated_data.get("razorpay_order_id")
-		razorpay_payment_id = serializer.validated_data.get("razorpay_payment_id")
-		razorpay_signature = serializer.validated_data.get("razorpay_signature")
-		if not razorpay_order_id or not razorpay_payment_id or not razorpay_signature:
+		stripe_session_id = serializer.validated_data.get("stripe_session_id")
+		if not stripe_session_id:
 			return api_error("Payment verification payload is incomplete.", error_code="VALIDATION_ERROR", http_status=status.HTTP_400_BAD_REQUEST)
 
-		if application.full_payment_order_id and application.full_payment_order_id != razorpay_order_id:
+		try:
+			payment_data = verify_stripe_checkout_session(
+				stripe_session_id,
+				expected_reference=reference_number,
+				expected_purpose="passport_renewal_quote_payment",
+			)
+		except ValueError as exc:
+			return api_error(str(exc), error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
+
+		if application.full_payment_order_id and application.full_payment_order_id != stripe_session_id:
 			return api_error("Payment order does not match this case.", error_code="PAYMENT_MISMATCH", http_status=status.HTTP_400_BAD_REQUEST)
 
-		if not verify_razorpay_signature(razorpay_order_id, razorpay_payment_id, razorpay_signature):
-			return api_error("Invalid payment signature.", error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
-
-		application.full_payment_id = razorpay_payment_id
+		application.full_payment_id = payment_data["payment_id"]
+		application.full_payment_order_id = stripe_session_id
 		application.full_payment_status = "paid"
 		application.full_payment_paid_at = timezone.now()
 		application.payment_confirmed = True

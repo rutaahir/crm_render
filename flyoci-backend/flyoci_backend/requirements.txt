@@ -6,7 +6,7 @@ django-filter
 django-extensions
 mysqlclient
 celery
-razorpay
+stripe
 Pillow
 passporteye
 gunicorn

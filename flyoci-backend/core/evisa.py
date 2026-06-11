@@ -1,5 +1,4 @@
 import base64
-import hmac
 import hashlib
 import json
 import re
@@ -9,8 +8,6 @@ from datetime import timedelta
 from decimal import Decimal
 from email.utils import formataddr, parseaddr
 from pathlib import Path
-from urllib import error as urllib_error
-from urllib import request as urllib_request
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from django.conf import settings
@@ -29,6 +26,8 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from core.models import Application, Document, Order, Payment, Service, Task, User
+
+from core.stripe_helper import build_stripe_return_urls, create_stripe_checkout_session, verify_stripe_checkout_session
 
 
 ALLOWED_VISA_DURATIONS = {"1-Year", "5-Year"}
@@ -55,46 +54,6 @@ def _to_minor_units(amount: Decimal, currency: str) -> int:
     if currency.upper() in zero_decimal_currencies:
         return int(amount.quantize(Decimal("1")))
     return int((amount * Decimal("100")).quantize(Decimal("1")))
-
-
-def _create_razorpay_order(amount_minor: int, currency: str, receipt: str, notes: dict):
-    if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
-        raise ValueError("Razorpay keys are not configured.")
-
-    payload = {
-        "amount": amount_minor,
-        "currency": currency,
-        "receipt": receipt,
-        "notes": notes,
-    }
-    auth_token = base64.b64encode(
-        f"{settings.RAZORPAY_KEY_ID}:{settings.RAZORPAY_KEY_SECRET}".encode("utf-8")
-    ).decode("utf-8")
-
-    req = urllib_request.Request(
-        "https://api.razorpay.com/v1/orders",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Basic {auth_token}",
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib_request.urlopen(req, timeout=settings.RAZORPAY_TIMEOUT_SECONDS) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib_error.HTTPError as exc:
-        details = exc.read().decode("utf-8", errors="ignore")
-        raise Exception(f"Razorpay order creation failed: {details}") from exc
-
-
-def _verify_razorpay_signature(order_id: str, payment_id: str, signature: str) -> bool:
-    if not settings.RAZORPAY_KEY_SECRET:
-        return False
-    payload = f"{order_id}|{payment_id}".encode("utf-8")
-    expected = hmac.new(settings.RAZORPAY_KEY_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
 
 
 def api_success(message, data=None, http_status=status.HTTP_200_OK):
@@ -531,23 +490,23 @@ def _split_phone_number(phone_number: str) -> tuple[str, str]:
 
 def _resolve_resume_route(app: Application) -> tuple[str, str]:
 
-    # ✅ STEP 1: Email verification
+    # Ô£à STEP 1: Email verification
     if not app.email_confirmed:
         return "confirm_email", f"/indian-e-visa/confirm-email?case={app.file_number}"
 
-    # ✅ STEP 2: Payment
+    # Ô£à STEP 2: Payment
     if not app.payment_confirmed:
         return "payment", f"/indian-e-visa/payment?case={app.file_number}"
 
-    # ✅ STEP 3: Documents upload (still pending OR correction needed)
+    # Ô£à STEP 3: Documents upload (still pending OR correction needed)
     if app.current_stage in {"paid", "correction_requested"}:
         return "upload_documents", f"/indian-e-visa/upload?case={app.file_number}"
 
-    # ✅ STEP 4: Review / submission (docs uploaded but not submitted)
+    # Ô£à STEP 4: Review / submission (docs uploaded but not submitted)
     if app.current_stage in {"audit_pending", "docs_received", "in_preparation"}:
         return "review_submit", f"/indian-e-visa/review?case={app.file_number}"
 
-    # ✅ STEP 5: FINAL → tracking ONLY after submission
+    # Ô£à STEP 5: FINAL ÔåÆ tracking ONLY after submission
     if app.current_stage in {"submitted", "decision_received", "closed"}:
         return "track", f"/track?case={app.file_number}"
 
@@ -1167,6 +1126,8 @@ class EVisaPaymentConfirmAPIView(APIView):
     def post(self, request):
         case_number = request.data.get("case_number", "").strip()
         payment_reference = request.data.get("payment_reference", "").strip()
+        stripe_session_id = str(request.data.get("stripe_session_id") or "").strip()
+        payment_intent_id = str(request.data.get("payment_intent_id") or "").strip()
         razorpay_order_id = request.data.get("razorpay_order_id", "").strip()
         razorpay_payment_id = request.data.get("razorpay_payment_id", "").strip()
         razorpay_signature = request.data.get("razorpay_signature", "").strip()
@@ -1196,28 +1157,35 @@ class EVisaPaymentConfirmAPIView(APIView):
         gateway_payload = {}
 
         if razorpay_order_id or razorpay_payment_id or razorpay_signature:
-            if not (razorpay_order_id and razorpay_payment_id and razorpay_signature):
-                return api_error(
-                    "razorpay_order_id, razorpay_payment_id and razorpay_signature are required.",
-                    "VALIDATION_ERROR",
+            return api_error(
+                "Online card payments now use Stripe. Submit stripe_session_id after checkout instead of Razorpay fields.",
+                "VALIDATION_ERROR",
+            )
+
+        session_id = stripe_session_id or payment_intent_id
+        if session_id:
+            try:
+                payment_data = verify_stripe_checkout_session(
+                    session_id,
+                    expected_reference=app.file_number,
+                    expected_purpose="evisa_payment",
                 )
+            except ValueError:
+                return api_error("Invalid payment session.", "INVALID_SIGNATURE", status.HTTP_400_BAD_REQUEST)
 
-            if not _verify_razorpay_signature(razorpay_order_id, razorpay_payment_id, razorpay_signature):
-                return api_error("Invalid payment signature.", "INVALID_SIGNATURE", status.HTTP_400_BAD_REQUEST)
-
-            order = Order.objects.filter(order_number=razorpay_order_id, application=app).first()
+            order = Order.objects.filter(order_number=session_id, application=app).first()
             if not order:
                 return api_error("Payment order not found for this case.", "ORDER_NOT_FOUND", status.HTTP_404_NOT_FOUND)
 
             order.order_status = "paid"
             order.save(update_fields=["order_status", "updated_at"])
-            transaction_id = razorpay_payment_id
-            payment_gateway = "razorpay"
+            transaction_id = payment_data["payment_id"]
+            payment_gateway = "stripe"
             payment_method = "credit_card"
             gateway_payload = {
-                "gateway": "razorpay",
-                "razorpay_order_id": razorpay_order_id,
-                "razorpay_payment_id": razorpay_payment_id,
+                "gateway": "stripe",
+                "stripe_session_id": session_id,
+                "payment_intent_id": payment_data["payment_id"],
             }
         else:
             if not payment_reference:
@@ -1284,9 +1252,6 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         if not case_number:
             return api_error("case_number is required.", "VALIDATION_ERROR")
 
-        if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
-            return api_error("Razorpay is not configured on server.", "PAYMENT_NOT_CONFIGURED", status.HTTP_500_INTERNAL_SERVER_ERROR)
-
         app = Application.objects.filter(file_number=case_number, case_type="evisa").select_related("service", "user").first()
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
@@ -1296,22 +1261,38 @@ class EVisaPaymentCreateOrderAPIView(APIView):
             return api_error("Payment already completed for this case.", "ALREADY_PAID", status.HTTP_400_BAD_REQUEST)
 
         amount = app.service.total_fee
-        currency = (settings.RAZORPAY_CURRENCY or "INR").upper()
+        currency = settings.AUDIT_CURRENCY
         amount_minor = _to_minor_units(amount, currency)
 
+        success_url, cancel_url = build_stripe_return_urls(
+            "/indian-e-visa/payment",
+            reference_number=app.file_number,
+            extra_query={"payment_kind": "evisa", "case": app.file_number},
+        )
+
         try:
-            razorpay_order = _create_razorpay_order(
+            stripe_order = create_stripe_checkout_session(
                 amount_minor=amount_minor,
                 currency=currency,
-                receipt=app.file_number,
-                notes={"case_number": app.file_number, "case_type": "evisa"},
+                product_name="FlyOCI Indian e-Visa",
+                metadata={
+                    "reference_number": app.file_number,
+                    "purpose": "evisa_payment",
+                    "case_number": app.file_number,
+                    "case_type": "evisa",
+                },
+                success_url=success_url,
+                cancel_url=cancel_url,
+                customer_email=app.user.email or "",
             )
+        except ValueError as exc:
+            return api_error(str(exc), "PAYMENT_GATEWAY_ERROR", status.HTTP_502_BAD_GATEWAY)
         except Exception as exc:
             return api_error(str(exc), "PAYMENT_GATEWAY_ERROR", status.HTTP_502_BAD_GATEWAY)
 
         order = Order.objects.create(
             application=app,
-            order_number=razorpay_order.get("id", f"RPY-{timezone.now().strftime('%Y%m%d%H%M%S')}-{secrets.randbelow(1000):03d}"),
+            order_number=stripe_order.get("id", f"STRIPE-{timezone.now().strftime('%Y%m%d%H%M%S')}-{secrets.randbelow(1000):03d}"),
             service_fee=app.service.base_fee,
             government_fee=app.service.government_fee,
             total_amount=amount,
@@ -1320,13 +1301,15 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         )
 
         return api_success(
-            "Razorpay order created.",
+            "Stripe checkout session created.",
             {
                 "case_number": app.file_number,
-                "razorpay_key_id": settings.RAZORPAY_KEY_ID,
-                "razorpay_order_id": razorpay_order.get("id"),
-                "amount": razorpay_order.get("amount", amount_minor),
-                "currency": razorpay_order.get("currency", currency),
+                "stripe_session_id": stripe_order.get("id"),
+                "checkout_url": stripe_order.get("url"),
+                "publishable_key": settings.STRIPE_PUBLISHABLE_KEY,
+                "key_id": settings.STRIPE_PUBLISHABLE_KEY,
+                "amount": stripe_order.get("amount", amount_minor),
+                "currency": stripe_order.get("currency", currency),
                 "order_id": order.id,
                 "name": "Fly OCI",
                 "description": f"Indian e-Visa assistance - {app.file_number}",
