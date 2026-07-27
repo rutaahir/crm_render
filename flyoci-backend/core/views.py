@@ -989,7 +989,23 @@ def _create_document_quality_warning(application: Application, document: Documen
 
 
 def _audit_fee_pence() -> int:
-	return max(int(getattr(settings, "AUDIT_FEE_PENCE", 1500)), 0)
+	"""
+	Early / initial assessment fee from the active document_audit Service row.
+	Returns 0 when that product is inactive, missing, or priced at 0 — assessment is not offered.
+	"""
+	row = (
+		Service.objects.filter(service_type="document_audit", is_active=True)
+		.order_by("id")
+		.first()
+	)
+	if row is None:
+		return 0
+	amount = row.total_fee or row.base_fee or row.audit_fee or Decimal("0")
+	try:
+		pence = int((Decimal(amount) * Decimal("100")).quantize(Decimal("1")))
+	except Exception:
+		pence = 0
+	return max(pence, 0)
 
 
 def _audit_credit_validity_days() -> int:
@@ -1193,10 +1209,44 @@ def _build_audit_checklist(application: Application, audit_report: AuditReport) 
 
 
 def _apply_audit_snapshot(application: Application) -> Application:
-	if not application.audit_fee_pence:
+	from core.fee_category_api import resolve_fee_plan
+
+	# Never rewrite amounts on already-paid cases.
+	paid_locked = bool(application.payment_confirmed or application.full_payment_status == "paid")
+
+	# Keep unpaid applications aligned with the active assessment product (0 = not offered).
+	if not application.audit_fee_paid:
 		application.audit_fee_pence = _audit_fee_pence()
-	if not application.service_total_pence and application.service_id:
-		application.service_total_pence = to_minor_units(application.service.total_fee, _audit_currency())
+
+	# While unpaid, resolve service total from the selected fee plan (standard / express / …).
+	if not paid_locked and application.service_id:
+		from core.evisa import (
+			ORIGIN_OPTION_PLAN_PREFIX,
+			parse_origin_option_id_from_plan_code,
+			resolve_origin_visa_option,
+		)
+
+		option_id = parse_origin_option_id_from_plan_code(application.fee_plan_code or "")
+		option = resolve_origin_visa_option(option_id)
+		if option is not None:
+			locked_pence = to_minor_units(option.fee, _audit_currency())
+			application.service_total_pence = locked_pence
+			if not application.fee_plan_code:
+				application.fee_plan_code = f"{ORIGIN_OPTION_PLAN_PREFIX}{option.id}"
+			application.fee_plan_fee_pence = locked_pence
+		else:
+			plan = resolve_fee_plan(application.service, application.fee_plan_code or None)
+			if plan is not None:
+				locked_pence = to_minor_units(plan.fee, _audit_currency())
+				application.service_total_pence = locked_pence
+				application.fee_plan_code = plan.plan_code
+				application.fee_plan_fee_pence = locked_pence
+			else:
+				application.service_total_pence = to_minor_units(application.service.total_fee, _audit_currency())
+				if not application.fee_plan_code:
+					application.fee_plan_code = "standard"
+				application.fee_plan_fee_pence = application.service_total_pence
+
 	audit_credit_is_valid = False
 	if application.audit_fee_paid:
 		validity_days = _audit_credit_validity_days()
@@ -1217,6 +1267,8 @@ def _apply_audit_snapshot(application: Application) -> Application:
 			"service_total_pence",
 			"audit_credit_pence",
 			"amount_due_pence",
+			"fee_plan_code",
+			"fee_plan_fee_pence",
 			"updated_at",
 		]
 	)
@@ -4298,6 +4350,8 @@ class EasyFlyBookingListAPIView(APIView):
 		airline = str(request.GET.get("airline") or "").strip().lower()
 		dep_from = str(request.GET.get("dep_from") or "").strip()
 		dep_to = str(request.GET.get("dep_to") or "").strip()
+		booked_from = str(request.GET.get("booked_from") or "").strip()
+		booked_to = str(request.GET.get("booked_to") or "").strip()
 		schedule_change = str(request.GET.get("schedule_change") or "").strip().lower()
 		created_by = str(request.GET.get("created_by") or "").strip()
 
@@ -4319,6 +4373,10 @@ class EasyFlyBookingListAPIView(APIView):
 			bookings = bookings.filter(dep_date__gte=dep_from)
 		if dep_to:
 			bookings = bookings.filter(dep_date__lte=dep_to)
+		if booked_from:
+			bookings = bookings.filter(created_at__date__gte=booked_from)
+		if booked_to:
+			bookings = bookings.filter(created_at__date__lte=booked_to)
 		if created_by.isdigit():
 			bookings = bookings.filter(created_by_staff_id=int(created_by))
 
@@ -5145,7 +5203,12 @@ class ServiceListAPIView(APIView):
 	permission_classes = [permissions.AllowAny]
 
 	def get(self, request):
-		queryset = Service.objects.filter(is_active=True).order_by("service_name")
+		queryset = (
+			Service.objects.filter(is_active=True)
+			.select_related("category")
+			.prefetch_related("fee_plans")
+			.order_by("service_name")
+		)
 		return api_success("Services fetched successfully.", ServiceSerializer(queryset, many=True).data)
 
 
@@ -5529,6 +5592,7 @@ class ApplicationCreateAPIView(APIView):
 			magic_link_token=uuid4().hex,
 			current_stage="registered",
 			application_status="draft",
+			audit_fee_pence=_audit_fee_pence(),
 		)
 		_append_audit_log(
 			app,
@@ -6881,6 +6945,12 @@ class AuditPaymentCreateOrderAPIView(APIView):
 		audit_report = _get_audit_report(application)
 		currency = _audit_currency()
 		amount_minor = application.audit_fee_pence
+		if not amount_minor:
+			return api_error(
+				"Early assessment is not currently offered.",
+				error_code="ASSESSMENT_UNAVAILABLE",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
 
 		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
 		if customer_notes and customer_notes != (application.notes or ""):
@@ -7463,6 +7533,35 @@ class FullPaymentCreateOrderAPIView(APIView):
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
+		requested_plan = str(validated_data.get("fee_plan_code") or "").strip()
+		paid_locked = bool(application.payment_confirmed or application.full_payment_status == "paid")
+		if requested_plan and not paid_locked:
+			from core.fee_category_api import resolve_fee_plan
+
+			plan = resolve_fee_plan(application.service, requested_plan)
+			if plan is None:
+				return api_error(
+					{"fee_plan_code": ["Selected fee plan is not available for this service."]},
+					error_code="VALIDATION_ERROR",
+				)
+			# Switching plan invalidates any pending Stripe session so amount stays correct.
+			if (application.fee_plan_code or "").strip() != plan.plan_code or application.full_payment_status == "created":
+				application.fee_plan_code = plan.plan_code
+				application.fee_plan_fee_pence = None
+				application.service_total_pence = 0
+				application.full_payment_order_id = ""
+				application.full_payment_status = ""
+				application.save(
+					update_fields=[
+						"fee_plan_code",
+						"fee_plan_fee_pence",
+						"service_total_pence",
+						"full_payment_order_id",
+						"full_payment_status",
+						"updated_at",
+					]
+				)
+
 		application = _apply_audit_snapshot(application)
 		audit_skipped_with_disclaimer = bool(application.audit_skipped and application.audit_skip_disclaimer_accepted)
 		if application.audit_result != "green" and not audit_skipped_with_disclaimer:
@@ -7526,6 +7625,75 @@ class FullPaymentCreateOrderAPIView(APIView):
 			"reference_number": validated_data["reference_number"],
 		}
 		return api_success("Full payment order created successfully.", response_data, http_status=status.HTTP_201_CREATED)
+
+
+class FullPaymentSelectPlanAPIView(APIView):
+	"""Select standard/express fee plan before checkout; returns updated amounts."""
+
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		serializer = FullPaymentCreateOrderSerializer(data=request.data)
+		if not serializer.is_valid():
+			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
+
+		validated_data = serializer.validated_data
+		application = (
+			Application.objects.filter(reference_number=validated_data["reference_number"], user=core_user)
+			.select_related("service")
+			.first()
+		)
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		if application.payment_confirmed or application.full_payment_status == "paid":
+			return api_error("Payment plan cannot be changed after payment.", error_code="PAYMENT_LOCKED")
+
+		requested_plan = str(validated_data.get("fee_plan_code") or "").strip()
+		if not requested_plan:
+			return api_error({"fee_plan_code": ["fee_plan_code is required."]}, error_code="VALIDATION_ERROR")
+
+		from core.fee_category_api import resolve_fee_plan
+
+		plan = resolve_fee_plan(application.service, requested_plan)
+		if plan is None:
+			return api_error(
+				{"fee_plan_code": ["Selected fee plan is not available for this service."]},
+				error_code="VALIDATION_ERROR",
+			)
+
+		application.fee_plan_code = plan.plan_code
+		application.fee_plan_fee_pence = None
+		application.service_total_pence = 0
+		# Invalidate pending checkout if amount will change
+		if application.full_payment_status == "created":
+			application.full_payment_order_id = ""
+			application.full_payment_status = ""
+		application.save(
+			update_fields=[
+				"fee_plan_code",
+				"fee_plan_fee_pence",
+				"service_total_pence",
+				"full_payment_order_id",
+				"full_payment_status",
+				"updated_at",
+			]
+		)
+		application = _apply_audit_snapshot(application)
+
+		return api_success(
+			"Fee plan updated successfully.",
+			{
+				"reference_number": application.reference_number,
+				"fee_plan_code": application.fee_plan_code,
+				"fee_plan_label": plan.label,
+				"service_total_pence": application.service_total_pence,
+				"audit_credit_pence": application.audit_credit_pence,
+				"amount_due_pence": application.amount_due_pence,
+			},
+		)
 
 
 PRIORITY_RANK = Case(
@@ -8559,7 +8727,12 @@ class PublicPricingAPIView(APIView):
 	permission_classes = [permissions.AllowAny]
 
 	def get(self, request):
-		services = Service.objects.filter(is_active=True).order_by("service_name")
+		services = (
+			Service.objects.filter(is_active=True)
+			.select_related("category")
+			.prefetch_related("fee_plans")
+			.order_by("service_name")
+		)
 		return api_success("Pricing fetched successfully.", ServiceSerializer(services, many=True).data)
 
 

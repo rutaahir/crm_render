@@ -234,6 +234,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "core.tasks.refresh_system_alerts_task",
         "schedule": crontab(minute="*/30"),
     },
+    "run-service-reminders": {
+        "task": "core.tasks.run_service_reminders_task",
+        "schedule": crontab(minute="*/30"),
+    },
 }
 
 DOCUMENT_AES256_KEY = os.getenv("DOCUMENT_AES256_KEY", "")

@@ -2,8 +2,10 @@ from django import forms
 from django.contrib import admin
 from core.services.passport_quote_service import send_passport_quote_dashboard_email
 from .models import (
-    User, Service, Application, Document, AuditReport,
-    AuditFinding, Order, Payment, SupportTicket, Testimonial,
+    User, Service, Category, FeePlan, OriginCountry, OriginCountryVisaOption, HomepageModule,
+    Country, City, CountryServiceOffering, CityServiceOffering,
+    Application, Document, DocumentRequirement, ServiceQuestion, ServiceReminder, ServiceReminderSendLog, AuditReport,
+    AuditFinding, Order, Payment, SupportTicket, Testimonial, BlogCategory, BlogPost,
     Lead, Task, InternalChat, ActivityLog, Invoice,
     SLAPolicy, ComplianceRecord, TeamPerformance, WorkflowStage,
     Vendor, PartnerReferral, Contact
@@ -18,12 +20,224 @@ class UserAdmin(admin.ModelAdmin):
     readonly_fields = ('created_at', 'updated_at')
 
 
+@admin.register(Category)
+class CategoryAdmin(admin.ModelAdmin):
+    list_display = ('name', 'slug', 'display_order', 'is_active')
+    list_filter = ('is_active',)
+    search_fields = ('name', 'slug')
+    prepopulated_fields = {'slug': ('name',)}
+    ordering = ('display_order', 'name')
+
+
+@admin.register(BlogCategory)
+class BlogCategoryAdmin(admin.ModelAdmin):
+    list_display = ('name', 'slug', 'display_order', 'is_active')
+    list_filter = ('is_active',)
+    search_fields = ('name', 'slug')
+    prepopulated_fields = {'slug': ('name',)}
+    ordering = ('display_order', 'name')
+
+
+@admin.register(BlogPost)
+class BlogPostAdmin(admin.ModelAdmin):
+    list_display = ('title', 'category', 'author_name', 'is_published', 'show_on_homepage', 'published_at')
+    list_filter = ('is_published', 'show_on_homepage', 'category')
+    search_fields = ('title', 'slug', 'excerpt')
+    prepopulated_fields = {'slug': ('title',)}
+    readonly_fields = ('created_at', 'updated_at')
+
+
 @admin.register(Service)
 class ServiceAdmin(admin.ModelAdmin):
-    list_display = ('service_name', 'service_type', 'base_fee', 'government_fee', 'total_fee', 'is_active')
-    list_filter = ('service_type', 'is_active', 'created_at')
-    search_fields = ('service_name',)
+    list_display = ('service_name', 'service_type', 'category', 'base_fee', 'government_fee', 'total_fee', 'audit_fee', 'is_active')
+    list_filter = ('service_type', 'category', 'is_active', 'created_at')
+    search_fields = ('service_name', 'service_type')
     readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(OriginCountry)
+class OriginCountryAdmin(admin.ModelAdmin):
+    list_display = ('name', 'country_code', 'slug', 'destination_code', 'service_label', 'service', 'display_order', 'is_active')
+    list_filter = ('is_active', 'destination_code')
+    search_fields = ('name', 'country_code', 'service_label', 'slug', 'page_title')
+    ordering = ('display_order', 'name')
+    list_editable = ('display_order', 'is_active')
+    prepopulated_fields = {'slug': ('name',)}
+    autocomplete_fields = ('service',)
+    readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(OriginCountryVisaOption)
+class OriginCountryVisaOptionAdmin(admin.ModelAdmin):
+    list_display = ('label', 'origin_country', 'service', 'fee', 'display_order', 'is_active')
+    list_filter = ('is_active', 'service__service_type')
+    search_fields = ('label', 'origin_country__name', 'origin_country__country_code')
+    ordering = ('origin_country', 'display_order', 'id')
+    autocomplete_fields = ('origin_country', 'service')
+    list_editable = ('display_order', 'is_active')
+    readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(HomepageModule)
+class HomepageModuleAdmin(admin.ModelAdmin):
+    list_display = ('label', 'key', 'display_order', 'is_active')
+    list_filter = ('is_active',)
+    search_fields = ('label', 'key')
+    ordering = ('display_order', 'id')
+    list_editable = ('display_order', 'is_active')
+    readonly_fields = ('created_at', 'updated_at')
+
+
+class CityInline(admin.TabularInline):
+    model = City
+    extra = 0
+    fields = ('name', 'slug', 'display_order', 'is_active')
+    prepopulated_fields = {'slug': ('name',)}
+    show_change_link = True
+
+
+class CountryServiceOfferingInline(admin.TabularInline):
+    model = CountryServiceOffering
+    extra = 0
+    autocomplete_fields = ('service',)
+    fields = (
+        'service', 'govt_fee', 'service_fee', 'processing_time', 'validity',
+        'is_popular', 'display_order', 'is_active',
+    )
+
+
+class CityServiceOfferingInline(admin.TabularInline):
+    model = CityServiceOffering
+    extra = 1
+    autocomplete_fields = ('service',)
+    fields = (
+        'service', 'govt_fee', 'service_fee', 'processing_time', 'validity',
+        'is_popular', 'display_order', 'is_active',
+    )
+
+
+@admin.register(Country)
+class CountryAdmin(admin.ModelAdmin):
+    list_display = ('name', 'slug', 'currency_code', 'currency_symbol', 'display_order', 'is_active')
+    list_filter = ('is_active',)
+    search_fields = ('name', 'slug', 'currency_code')
+    ordering = ('display_order', 'name')
+    list_editable = ('display_order', 'is_active')
+    prepopulated_fields = {'slug': ('name',)}
+    readonly_fields = ('created_at', 'updated_at')
+    inlines = (CityInline, CountryServiceOfferingInline)
+
+
+@admin.register(City)
+class CityAdmin(admin.ModelAdmin):
+    list_display = ('name', 'slug', 'country', 'display_order', 'is_active')
+    list_filter = ('is_active', 'country')
+    search_fields = ('name', 'slug', 'country__name')
+    ordering = ('country', 'display_order', 'name')
+    list_editable = ('display_order', 'is_active')
+    prepopulated_fields = {'slug': ('name',)}
+    autocomplete_fields = ('country',)
+    readonly_fields = ('created_at', 'updated_at')
+    inlines = (CityServiceOfferingInline,)
+
+
+@admin.register(CountryServiceOffering)
+class CountryServiceOfferingAdmin(admin.ModelAdmin):
+    list_display = (
+        'country', 'service', 'govt_fee', 'service_fee', 'processing_time',
+        'validity', 'is_popular', 'is_active', 'display_order',
+    )
+    list_filter = ('is_active', 'is_popular', 'country')
+    search_fields = ('country__name', 'service__service_name', 'service__service_type')
+    autocomplete_fields = ('country', 'service')
+    ordering = ('country', 'display_order', 'id')
+    readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(CityServiceOffering)
+class CityServiceOfferingAdmin(admin.ModelAdmin):
+    list_display = (
+        'city', 'service', 'govt_fee', 'service_fee', 'processing_time',
+        'validity', 'is_popular', 'is_active', 'display_order',
+    )
+    list_filter = ('is_active', 'is_popular', 'city__country')
+    search_fields = ('city__name', 'service__service_name', 'service__service_type')
+    autocomplete_fields = ('city', 'service')
+    ordering = ('city', 'display_order', 'id')
+    readonly_fields = ('created_at', 'updated_at')
+
+    def get_changeform_initial_data(self, request):
+        initial = super().get_changeform_initial_data(request)
+        city_id = request.GET.get('city')
+        service_id = request.GET.get('service')
+        if not city_id or not service_id:
+            return initial
+        try:
+            city = City.objects.select_related('country').get(pk=city_id)
+            parent = CountryServiceOffering.objects.filter(
+                country_id=city.country_id,
+                service_id=service_id,
+            ).first()
+        except (City.DoesNotExist, ValueError, TypeError):
+            return initial
+        if not parent:
+            return initial
+        initial.update(
+            {
+                'city': city.pk,
+                'service': parent.service_id,
+                'govt_fee': parent.govt_fee,
+                'service_fee': parent.service_fee,
+                'processing_time': parent.processing_time,
+                'validity': parent.validity,
+                'is_popular': parent.is_popular,
+            }
+        )
+        return initial
+
+
+@admin.register(FeePlan)
+class FeePlanAdmin(admin.ModelAdmin):
+    list_display = ('label', 'plan_code', 'service', 'fee', 'is_default', 'is_active', 'display_order')
+    list_filter = ('is_default', 'is_active', 'service__service_type')
+    search_fields = ('label', 'plan_code', 'service__service_name')
+    ordering = ('service', 'display_order', 'id')
+
+
+@admin.register(DocumentRequirement)
+class DocumentRequirementAdmin(admin.ModelAdmin):
+    list_display = ('name', 'code', 'service', 'is_mandatory', 'show_when_question_code', 'display_order', 'is_active')
+    list_filter = ('is_mandatory', 'is_active', 'service__service_type')
+    search_fields = ('name', 'code', 'service__service_name', 'show_when_question_code')
+    ordering = ('service', 'display_order', 'id')
+    readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(ServiceQuestion)
+class ServiceQuestionAdmin(admin.ModelAdmin):
+    list_display = ('label', 'code', 'service', 'question_type', 'is_required', 'display_order', 'is_active')
+    list_filter = ('question_type', 'is_required', 'is_active', 'service__service_type')
+    search_fields = ('label', 'code', 'service__service_name')
+    ordering = ('service', 'display_order', 'id')
+    readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(ServiceReminder)
+class ServiceReminderAdmin(admin.ModelAdmin):
+    list_display = ('title', 'service', 'delay_days', 'is_active', 'display_order', 'updated_at')
+    list_filter = ('is_active', 'service__service_type')
+    search_fields = ('title', 'email_subject', 'service__service_name')
+    ordering = ('service', 'display_order', 'id')
+    readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(ServiceReminderSendLog)
+class ServiceReminderSendLogAdmin(admin.ModelAdmin):
+    list_display = ('reminder', 'application', 'sent_at')
+    list_filter = ('sent_at', 'reminder__service__service_type')
+    search_fields = ('application__reference_number', 'reminder__title')
+    ordering = ('-sent_at',)
+    readonly_fields = ('sent_at',)
 
 
 @admin.register(Application)

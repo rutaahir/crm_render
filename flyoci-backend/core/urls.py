@@ -33,6 +33,60 @@ from core.admin_console_crud import (
     AdminPermissionModuleDetailAPIView,
     AdminRoleDetailAPIView,
 )
+from core.admin_services_api import AdminServiceDetailAPIView, AdminServiceListCreateAPIView
+from core.document_requirements_api import (
+    AdminServiceDocumentRequirementDetailAPIView,
+    AdminServiceDocumentRequirementListCreateAPIView,
+    AdminServiceDocumentRequirementReorderAPIView,
+    PublicServiceDocumentRequirementsAPIView,
+)
+from core.questionnaire_api import (
+    AdminServiceQuestionDetailAPIView,
+    AdminServiceQuestionListCreateAPIView,
+    AdminServiceQuestionReorderAPIView,
+    PublicServiceQuestionsAPIView,
+    PublicServiceResolveChecklistAPIView,
+)
+from core.reminder_api import (
+    AdminServiceReminderDetailAPIView,
+    AdminServiceReminderListCreateAPIView,
+)
+from core.fee_category_api import (
+    AdminCategoryDetailAPIView,
+    AdminCategoryListCreateAPIView,
+    AdminCategoryReorderAPIView,
+    AdminServiceFeePlanDetailAPIView,
+    AdminServiceFeePlanListCreateAPIView,
+)
+from core.origin_countries_api import (
+    AdminOriginCountryDetailAPIView,
+    AdminOriginCountryListCreateAPIView,
+    AdminOriginCountryReorderAPIView,
+    PublicOriginCountriesAPIView,
+    PublicOriginCountryDetailAPIView,
+)
+from core.location_hub_api import (
+    AdminHubCountryDetailAPIView,
+    AdminHubCountryListCreateAPIView,
+    AdminHubCountryReorderAPIView,
+    PublicCityHubServicesAPIView,
+    PublicCountryHubServicesAPIView,
+    PublicHubCountriesAPIView,
+)
+from core.blog_api import (
+    AdminBlogCategoryDetailAPIView,
+    AdminBlogCategoryListCreateAPIView,
+    AdminBlogPostDetailAPIView,
+    AdminBlogPostListCreateAPIView,
+    PublicBlogDetailAPIView,
+    PublicBlogListAPIView,
+)
+from core.homepage_modules_api import (
+    AdminHomepageModuleDetailAPIView,
+    AdminHomepageModuleListAPIView,
+    AdminHomepageModuleReorderAPIView,
+    PublicHomepageModulesAPIView,
+)
 from core.passport_extraction import extract_passport
 from core.views import (
     AdminAlertListAPIView,
@@ -109,6 +163,7 @@ from core.views import (
     PassportRenewalQuoteVerifyAPIView,
     PassportRenewalRequestSubmitAPIView,
     FullPaymentCreateOrderAPIView,
+    FullPaymentSelectPlanAPIView,
     FullPaymentVerifyAPIView,
     PublicFaqAPIView,
     PublicHomeAPIView,
@@ -194,6 +249,113 @@ urlpatterns = [
     path("admin/staff/<int:staff_id>/delete/", AdminStaffDeleteAPIView.as_view(), name="admin-staff-delete"),
     path("admin/staff/<int:staff_id>/reset-password/", AdminStaffResetPasswordAPIView.as_view(), name="admin-staff-reset-password"),
     path("admin/staff/<int:staff_id>/unlock/", AdminStaffUnlockAPIView.as_view(), name="admin-staff-unlock"),
+    path("admin/services/", AdminServiceListCreateAPIView.as_view(), name="admin-services"),
+    path("admin/services/<int:service_id>/", AdminServiceDetailAPIView.as_view(), name="admin-service-detail"),
+    path("admin/categories/", AdminCategoryListCreateAPIView.as_view(), name="admin-categories"),
+    path("admin/categories/reorder/", AdminCategoryReorderAPIView.as_view(), name="admin-categories-reorder"),
+    path("admin/categories/<int:category_id>/", AdminCategoryDetailAPIView.as_view(), name="admin-category-detail"),
+    path("admin/origin-countries/", AdminOriginCountryListCreateAPIView.as_view(), name="admin-origin-countries"),
+    path(
+        "admin/origin-countries/reorder/",
+        AdminOriginCountryReorderAPIView.as_view(),
+        name="admin-origin-countries-reorder",
+    ),
+    path(
+        "admin/origin-countries/<int:country_id>/",
+        AdminOriginCountryDetailAPIView.as_view(),
+        name="admin-origin-country-detail",
+    ),
+    path("admin/service-hubs/", AdminHubCountryListCreateAPIView.as_view(), name="admin-service-hubs"),
+    path(
+        "admin/service-hubs/reorder/",
+        AdminHubCountryReorderAPIView.as_view(),
+        name="admin-service-hubs-reorder",
+    ),
+    path(
+        "admin/service-hubs/<int:country_id>/",
+        AdminHubCountryDetailAPIView.as_view(),
+        name="admin-service-hub-detail",
+    ),
+    path("admin/blog/categories/", AdminBlogCategoryListCreateAPIView.as_view(), name="admin-blog-categories"),
+    path("admin/blog/categories/<int:category_id>/", AdminBlogCategoryDetailAPIView.as_view(), name="admin-blog-category-detail"),
+    path("admin/blog/posts/", AdminBlogPostListCreateAPIView.as_view(), name="admin-blog-posts"),
+    path("admin/blog/posts/<int:post_id>/", AdminBlogPostDetailAPIView.as_view(), name="admin-blog-post-detail"),
+    path("admin/homepage-modules/", AdminHomepageModuleListAPIView.as_view(), name="admin-homepage-modules"),
+    path(
+        "admin/homepage-modules/reorder/",
+        AdminHomepageModuleReorderAPIView.as_view(),
+        name="admin-homepage-modules-reorder",
+    ),
+    path(
+        "admin/homepage-modules/<int:module_id>/",
+        AdminHomepageModuleDetailAPIView.as_view(),
+        name="admin-homepage-module-detail",
+    ),
+    path(
+        "admin/services/<int:service_id>/fee-plans/",
+        AdminServiceFeePlanListCreateAPIView.as_view(),
+        name="admin-service-fee-plans",
+    ),
+    path(
+        "admin/services/<int:service_id>/fee-plans/<int:plan_id>/",
+        AdminServiceFeePlanDetailAPIView.as_view(),
+        name="admin-service-fee-plan-detail",
+    ),
+    path(
+        "admin/services/<int:service_id>/documents/",
+        AdminServiceDocumentRequirementListCreateAPIView.as_view(),
+        name="admin-service-documents",
+    ),
+    path(
+        "admin/services/<int:service_id>/documents/reorder/",
+        AdminServiceDocumentRequirementReorderAPIView.as_view(),
+        name="admin-service-documents-reorder",
+    ),
+    path(
+        "admin/services/<int:service_id>/documents/<int:requirement_id>/",
+        AdminServiceDocumentRequirementDetailAPIView.as_view(),
+        name="admin-service-document-detail",
+    ),
+    path(
+        "public/services/<str:service_type>/document-requirements/",
+        PublicServiceDocumentRequirementsAPIView.as_view(),
+        name="public-service-document-requirements",
+    ),
+    path(
+        "admin/services/<int:service_id>/questions/",
+        AdminServiceQuestionListCreateAPIView.as_view(),
+        name="admin-service-questions",
+    ),
+    path(
+        "admin/services/<int:service_id>/questions/reorder/",
+        AdminServiceQuestionReorderAPIView.as_view(),
+        name="admin-service-questions-reorder",
+    ),
+    path(
+        "admin/services/<int:service_id>/questions/<int:question_id>/",
+        AdminServiceQuestionDetailAPIView.as_view(),
+        name="admin-service-question-detail",
+    ),
+    path(
+        "admin/services/<int:service_id>/reminders/",
+        AdminServiceReminderListCreateAPIView.as_view(),
+        name="admin-service-reminders",
+    ),
+    path(
+        "admin/services/<int:service_id>/reminders/<int:reminder_id>/",
+        AdminServiceReminderDetailAPIView.as_view(),
+        name="admin-service-reminder-detail",
+    ),
+    path(
+        "public/services/<str:service_type>/questions/",
+        PublicServiceQuestionsAPIView.as_view(),
+        name="public-service-questions",
+    ),
+    path(
+        "public/services/<str:service_type>/resolve-checklist/",
+        PublicServiceResolveChecklistAPIView.as_view(),
+        name="public-service-resolve-checklist",
+    ),
     path("admin/forgot-password/request/", StaffForgotPasswordRequestAPIView.as_view(), name="admin-forgot-password-request"),
     path("admin/forgot-password/confirm/", StaffForgotPasswordConfirmAPIView.as_view(), name="admin-forgot-password-confirm"),
     path("auth/register/", RegisterAPIView.as_view(), name="auth-register"),
@@ -264,6 +426,7 @@ urlpatterns = [
     path("audits/<int:audit_id>/", AuditDetailAPIView.as_view(), name="audits-detail"),
     path("audits/<int:audit_id>/findings/", AuditFindingsAPIView.as_view(), name="audits-findings"),
     path("payment/full/create-order/", FullPaymentCreateOrderAPIView.as_view(), name="full-payment-create-order"),
+    path("payment/full/select-plan/", FullPaymentSelectPlanAPIView.as_view(), name="full-payment-select-plan"),
     path("payment/full/verify/", FullPaymentVerifyAPIView.as_view(), name="full-payment-verify"),
     path("passport-renewal/request/", PassportRenewalRequestSubmitAPIView.as_view(), name="passport-renewal-request"),
     path("admin/passport-renewal/pending-quotes/", AdminPassportRenewalPendingQuotesAPIView.as_view(), name="admin-passport-pending-quotes"),
@@ -280,8 +443,28 @@ urlpatterns = [
     path("support/tickets/<int:ticket_id>/reply/", SupportTicketReplyAPIView.as_view(), name="support-tickets-reply"),
     path("public/home/", PublicHomeAPIView.as_view(), name="public-home"),
     path("public/testimonials/", PublicTestimonialsAPIView.as_view(), name="public-testimonials"),
+    path("public/blog/", PublicBlogListAPIView.as_view(), name="public-blog-list"),
+    path("public/blog/<slug:slug>/", PublicBlogDetailAPIView.as_view(), name="public-blog-detail"),
+    path("public/homepage-modules/", PublicHomepageModulesAPIView.as_view(), name="public-homepage-modules"),
     path("public/faqs/", PublicFaqAPIView.as_view(), name="public-faqs"),
     path("public/pricing/", PublicPricingAPIView.as_view(), name="public-pricing"),
+    path("public/origin-countries/", PublicOriginCountriesAPIView.as_view(), name="public-origin-countries"),
+    path(
+        "public/origin-countries/<slug:slug>/",
+        PublicOriginCountryDetailAPIView.as_view(),
+        name="public-origin-country-detail",
+    ),
+    path("countries/", PublicHubCountriesAPIView.as_view(), name="hub-countries"),
+    path(
+        "countries/<slug:country_slug>/services/",
+        PublicCountryHubServicesAPIView.as_view(),
+        name="hub-country-services",
+    ),
+    path(
+        "countries/<slug:country_slug>/cities/<slug:city_slug>/services/",
+        PublicCityHubServicesAPIView.as_view(),
+        name="hub-city-services",
+    ),
     path("track/request-otp/", TrackRequestOTPAPIView.as_view(), name="track-request-otp"),
     path("track/verify-otp/", TrackVerifyOTPAPIView.as_view(), name="track-verify-otp"),
     path("track/<str:reference_number>/", TrackApplicationAPIView.as_view(), name="track-application"),

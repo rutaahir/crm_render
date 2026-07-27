@@ -19,6 +19,7 @@ from core.models import (
     EasyFlyPaymentLedger,
     EasyFlyStaffRevenueEntry,
     Document,
+    FeePlan,
     Order,
     Service,
     StaffUser,
@@ -403,6 +404,7 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "amount_paid",
             "amount_received",
             "amount_due",
+            "extra_amount",
             "payment_due_date",
             "refund_status",
             "schedule_change",
@@ -508,10 +510,67 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
         return int(obj.amount_received or 0) - int(obj.amount_paid or 0)
 
 
+class FeePlanSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FeePlan
+        fields = [
+            "id",
+            "plan_code",
+            "label",
+            "fee",
+            "is_default",
+            "is_active",
+            "display_order",
+        ]
+
+
 class ServiceSerializer(serializers.ModelSerializer):
+    category = serializers.SerializerMethodField()
+    category_id = serializers.IntegerField(source="category.id", read_only=True, allow_null=True)
+    category_name = serializers.SerializerMethodField()
+    category_display_order = serializers.SerializerMethodField()
+    plans = serializers.SerializerMethodField()
+
     class Meta:
         model = Service
-        fields = "__all__"
+        fields = [
+            "id",
+            "service_name",
+            "description",
+            "base_fee",
+            "government_fee",
+            "total_fee",
+            "audit_fee",
+            "service_type",
+            "category",
+            "category_id",
+            "category_name",
+            "category_display_order",
+            "plans",
+            "processing_time_days",
+            "is_active",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_category(self, obj):
+        if obj.category_id and getattr(obj, "category", None):
+            return obj.category.slug
+        return "other"
+
+    def get_category_name(self, obj):
+        if obj.category_id and getattr(obj, "category", None):
+            return obj.category.name
+        return "Other"
+
+    def get_category_display_order(self, obj):
+        if obj.category_id and getattr(obj, "category", None):
+            return int(obj.category.display_order or 0)
+        return 999
+
+    def get_plans(self, obj):
+        plans = obj.fee_plans.filter(is_active=True).order_by("display_order", "id")
+        return FeePlanSerializer(plans, many=True).data
 
 
 class ApplicationSerializer(serializers.ModelSerializer):
@@ -584,6 +643,8 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "service_total_pence",
             "audit_credit_pence",
             "amount_due_pence",
+            "fee_plan_code",
+            "fee_plan_fee_pence",
             "quoted_fee",
             "quote_amount_pence",
             "quote_notes",
@@ -621,6 +682,8 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "service_total_pence",
             "audit_credit_pence",
             "amount_due_pence",
+            "fee_plan_code",
+            "fee_plan_fee_pence",
             "quoted_fee",
             "quote_amount_pence",
             "quote_notes",
@@ -899,6 +962,7 @@ class TaskListSerializer(serializers.ModelSerializer):
 
 class FullPaymentCreateOrderSerializer(serializers.Serializer):
     reference_number = serializers.CharField(max_length=100)
+    fee_plan_code = serializers.CharField(max_length=64, required=False, allow_blank=True)
 
 
 class FullPaymentSerializer(serializers.Serializer):

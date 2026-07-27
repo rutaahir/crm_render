@@ -1,0 +1,317 @@
+"""Admin console Service catalog CRUD (admin role only)."""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+
+from rest_framework import status
+from rest_framework.views import APIView
+
+from core.auth import StaffJWTAuthentication, StaffRolePermission
+from core.fee_category_api import resolve_category, sync_service_total_from_default_plan
+from core.models import Category, FeePlan, Service
+from core.serializers import ServiceSerializer
+from core.views import api_error, api_success
+
+# service_type values wired into dedicated frontend/backend workflows.
+# Changing these after create breaks routing (hrefs, case flows, public pricing maps).
+CODE_KEYED_SERVICE_TYPES = frozenset(
+    {
+        "new_oci",
+        "oci_renewal",
+        "oci_update",
+        "evisa_1year",
+        "evisa_5year",
+        "apostille",
+        "passport_renewal",
+        "document_audit",
+    }
+)
+
+VALID_SERVICE_TYPES = {choice[0] for choice in Service.SERVICE_TYPE_CHOICES}
+
+
+def _to_decimal(value, field_name: str) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {field_name}.") from exc
+
+
+def _service_payload(service: Service) -> dict:
+    data = ServiceSerializer(service).data
+    data["code_keyed"] = service.service_type in CODE_KEYED_SERVICE_TYPES
+    data["code_keyed_warning"] = (
+        "service_type is used by OCI / e-visa / apostille / passport / audit code-keyed workflows. Changing it breaks routing."
+        if service.service_type in CODE_KEYED_SERVICE_TYPES
+        else ""
+    )
+    return data
+
+
+class AdminServiceListCreateAPIView(APIView):
+    authentication_classes = [StaffJWTAuthentication]
+    permission_classes = [StaffRolePermission]
+    allowed_staff_roles = ["admin"]
+
+    def get(self, request):
+        queryset = Service.objects.select_related("category").prefetch_related("fee_plans").order_by("service_name")
+
+        search = (request.query_params.get("search") or "").strip()
+        service_type = (request.query_params.get("service_type") or "").strip()
+        category = (request.query_params.get("category") or "").strip()
+        active = (request.query_params.get("active") or "").strip().lower()
+
+        if search:
+            queryset = queryset.filter(service_name__icontains=search)
+        if service_type:
+            queryset = queryset.filter(service_type=service_type)
+        if category:
+            if category.isdigit():
+                queryset = queryset.filter(category_id=int(category))
+            else:
+                queryset = queryset.filter(category__slug=category)
+        if active in {"1", "true", "yes"}:
+            queryset = queryset.filter(is_active=True)
+        elif active in {"0", "false", "no"}:
+            queryset = queryset.filter(is_active=False)
+
+        try:
+            page = max(1, int(request.query_params.get("page") or 1))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = min(100, max(1, int(request.query_params.get("page_size") or 25)))
+        except (TypeError, ValueError):
+            page_size = 25
+
+        total = queryset.count()
+        start = (page - 1) * page_size
+        end = start + page_size
+        rows = list(queryset[start:end])
+
+        categories = (
+            Category.objects.filter(is_active=True)
+            .exclude(slug="audit")
+            .order_by("display_order", "name")
+        )
+        return api_success(
+            "Services fetched successfully.",
+            {
+                "services": [_service_payload(row) for row in rows],
+                "pagination": {
+                    "page": page,
+                    "page_size": page_size,
+                    "total": total,
+                    "total_pages": max(1, (total + page_size - 1) // page_size),
+                },
+                "meta": {
+                    "service_types": [{"id": k, "label": v} for k, v in Service.SERVICE_TYPE_CHOICES],
+                    "categories": [{"id": row.slug, "label": row.name, "category_id": row.id} for row in categories],
+                    "code_keyed_types": sorted(CODE_KEYED_SERVICE_TYPES),
+                },
+            },
+        )
+
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        service_name = str(data.get("service_name") or "").strip()
+        service_type = str(data.get("service_type") or "").strip()
+        category_raw = data.get("category")
+        description = str(data.get("description") or "").strip()
+
+        if not service_name:
+            return api_error({"service_name": ["Service name is required."]}, error_code="VALIDATION_ERROR")
+        if service_type not in VALID_SERVICE_TYPES:
+            return api_error({"service_type": ["Invalid service type."]}, error_code="VALIDATION_ERROR")
+        if Service.objects.filter(service_name__iexact=service_name).exists():
+            return api_error({"service_name": ["A service with this name already exists."]}, error_code="VALIDATION_ERROR")
+
+        if not category_raw:
+            category_raw = Service.category_slug_for_service_type(service_type)
+        category = resolve_category(category_raw) if category_raw else None
+        if category_raw and not category:
+            return api_error({"category": ["Invalid category."]}, error_code="VALIDATION_ERROR")
+        if service_type != "document_audit" and not category:
+            return api_error({"category": ["Category is required."]}, error_code="VALIDATION_ERROR")
+
+        try:
+            base_fee = _to_decimal(data.get("base_fee", 0), "base_fee")
+            government_fee = _to_decimal(data.get("government_fee", 0), "government_fee")
+            total_fee = data.get("total_fee", None)
+            total_fee = _to_decimal(total_fee, "total_fee") if total_fee not in (None, "") else base_fee + government_fee
+            audit_fee = _to_decimal(data.get("audit_fee", 15), "audit_fee")
+        except ValueError as exc:
+            return api_error(str(exc), error_code="VALIDATION_ERROR")
+
+        processing_time_days = data.get("processing_time_days", None)
+        if processing_time_days in ("", None):
+            processing_time_days = None
+        else:
+            try:
+                processing_time_days = int(processing_time_days)
+            except (TypeError, ValueError):
+                return api_error({"processing_time_days": ["Must be an integer."]}, error_code="VALIDATION_ERROR")
+
+        is_active = bool(data.get("is_active", True))
+
+        service = Service.objects.create(
+            service_name=service_name,
+            description=description,
+            base_fee=base_fee,
+            government_fee=government_fee,
+            total_fee=total_fee,
+            audit_fee=audit_fee,
+            service_type=service_type,
+            category=category,
+            processing_time_days=processing_time_days,
+            is_active=is_active,
+        )
+        FeePlan.objects.create(
+            service=service,
+            plan_code="standard",
+            label="Standard",
+            fee=total_fee,
+            is_default=True,
+            is_active=True,
+            display_order=1,
+        )
+        return api_success(
+            "Service created successfully.",
+            {"service": _service_payload(service)},
+            http_status=status.HTTP_201_CREATED,
+        )
+
+
+class AdminServiceDetailAPIView(APIView):
+    authentication_classes = [StaffJWTAuthentication]
+    permission_classes = [StaffRolePermission]
+    allowed_staff_roles = ["admin"]
+
+    def get(self, request, service_id: int):
+        service = Service.objects.filter(id=service_id).select_related("category").prefetch_related("fee_plans").first()
+        if not service:
+            return api_error("Service not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+        return api_success("Service fetched successfully.", {"service": _service_payload(service)})
+
+    def patch(self, request, service_id: int):
+        service = Service.objects.filter(id=service_id).select_related("category").first()
+        if not service:
+            return api_error("Service not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+        data = request.data if isinstance(request.data, dict) else {}
+        updates = []
+
+        if "service_name" in data:
+            name = str(data.get("service_name") or "").strip()
+            if not name:
+                return api_error({"service_name": ["Service name is required."]}, error_code="VALIDATION_ERROR")
+            if Service.objects.filter(service_name__iexact=name).exclude(id=service.id).exists():
+                return api_error({"service_name": ["A service with this name already exists."]}, error_code="VALIDATION_ERROR")
+            service.service_name = name
+            updates.append("service_name")
+
+        if "description" in data:
+            service.description = str(data.get("description") or "").strip()
+            updates.append("description")
+
+        if "service_type" in data:
+            next_type = str(data.get("service_type") or "").strip()
+            if next_type != service.service_type:
+                if service.service_type in CODE_KEYED_SERVICE_TYPES:
+                    return api_error(
+                        {
+                            "service_type": [
+                                "This service_type is code-keyed (OCI / e-visa / apostille / passport / audit). Changing it breaks routing."
+                            ]
+                        },
+                        error_code="VALIDATION_ERROR",
+                    )
+                if next_type not in VALID_SERVICE_TYPES:
+                    return api_error({"service_type": ["Invalid service type."]}, error_code="VALIDATION_ERROR")
+                if next_type in CODE_KEYED_SERVICE_TYPES:
+                    return api_error(
+                        {
+                            "service_type": [
+                                "Cannot reassign an existing service onto a code-keyed workflow type. Create a new row instead."
+                            ]
+                        },
+                        error_code="VALIDATION_ERROR",
+                    )
+                service.service_type = next_type
+                updates.append("service_type")
+                if "category" not in data:
+                    next_slug = Service.category_slug_for_service_type(next_type)
+                    if next_slug:
+                        category = resolve_category(next_slug)
+                        if category:
+                            service.category = category
+                            updates.append("category")
+                    else:
+                        service.category = None
+                        updates.append("category")
+
+        if "category" in data:
+            category = resolve_category(data.get("category"))
+            if not category:
+                return api_error({"category": ["Invalid category."]}, error_code="VALIDATION_ERROR")
+            service.category = category
+            updates.append("category")
+
+        for field in ("base_fee", "government_fee", "total_fee", "audit_fee"):
+            if field in data and data.get(field) not in (None, ""):
+                try:
+                    setattr(service, field, _to_decimal(data.get(field), field))
+                except ValueError as exc:
+                    return api_error(str(exc), error_code="VALIDATION_ERROR")
+                updates.append(field)
+
+        if "processing_time_days" in data:
+            raw = data.get("processing_time_days")
+            if raw in ("", None):
+                service.processing_time_days = None
+            else:
+                try:
+                    service.processing_time_days = int(raw)
+                except (TypeError, ValueError):
+                    return api_error({"processing_time_days": ["Must be an integer."]}, error_code="VALIDATION_ERROR")
+            updates.append("processing_time_days")
+
+        if "is_active" in data:
+            service.is_active = bool(data.get("is_active"))
+            updates.append("is_active")
+
+        if not updates:
+            return api_error("No fields to update.", error_code="VALIDATION_ERROR")
+
+        service.save()
+        if "total_fee" in updates:
+            default_plan = service.fee_plans.filter(is_default=True).first() or service.fee_plans.order_by("id").first()
+            if default_plan:
+                default_plan.fee = service.total_fee
+                default_plan.save(update_fields=["fee", "updated_at"])
+            else:
+                FeePlan.objects.create(
+                    service=service,
+                    plan_code="standard",
+                    label="Standard",
+                    fee=service.total_fee,
+                    is_default=True,
+                    is_active=True,
+                    display_order=1,
+                )
+        return api_success("Service updated successfully.", {"service": _service_payload(service)})
+
+    def delete(self, request, service_id: int):
+        service = Service.objects.filter(id=service_id).first()
+        if not service:
+            return api_error("Service not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+        if service.applications.exists():
+            return api_error(
+                "Cannot delete a service that has applications. Deactivate it instead.",
+                error_code="VALIDATION_ERROR",
+            )
+
+        service.delete()
+        return api_success("Service deleted successfully.", {"deleted": True})

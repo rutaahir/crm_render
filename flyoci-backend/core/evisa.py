@@ -25,13 +25,14 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from core.models import Application, Document, Order, Payment, Service, Task, User
+from core.models import Application, Document, Order, OriginCountryVisaOption, Payment, Service, Task, User
 
 from core.stripe_helper import build_stripe_return_urls, create_stripe_checkout_session, verify_stripe_checkout_session
 
 
 ALLOWED_VISA_DURATIONS = {"1-Year", "5-Year"}
 ALLOWED_PURPOSES = {"Tourism", "Business", "Medical", "Conference", "Other"}
+ORIGIN_OPTION_PLAN_PREFIX = "origin_opt_"
 OTP_REGEX = re.compile(r"^\d{6}$")
 OTP_EXPIRY_MINUTES = settings.OTP_EXPIRY_MINUTES
 OTP_RESEND_COOLDOWN_MINUTES = settings.OTP_RESEND_COOLDOWN_MINUTES
@@ -357,6 +358,66 @@ def get_or_create_evisa_service(duration: str):
         service.save(update_fields=["is_active", "updated_at"])
 
     return service
+
+
+def _parse_origin_option_id(raw) -> int | None:
+    if raw in (None, "", "null"):
+        return None
+    try:
+        option_id = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return option_id if option_id > 0 else None
+
+
+def resolve_origin_visa_option(option_id: int | None) -> OriginCountryVisaOption | None:
+    if not option_id:
+        return None
+    return (
+        OriginCountryVisaOption.objects.filter(id=option_id, is_active=True)
+        .select_related("service", "origin_country")
+        .first()
+    )
+
+
+def origin_option_plan_code(option_id: int) -> str:
+    return f"{ORIGIN_OPTION_PLAN_PREFIX}{int(option_id)}"
+
+
+def parse_origin_option_id_from_plan_code(plan_code: str | None) -> int | None:
+    code = (plan_code or "").strip()
+    if not code.startswith(ORIGIN_OPTION_PLAN_PREFIX):
+        return None
+    return _parse_origin_option_id(code[len(ORIGIN_OPTION_PLAN_PREFIX) :])
+
+
+def duration_for_evisa_service(service: Service | None, fallback: str = "1-Year") -> str:
+    service_type = (getattr(service, "service_type", "") or "").strip().lower()
+    if service_type == "evisa_5year":
+        return "5-Year"
+    if service_type.startswith("evisa"):
+        return "1-Year"
+    return fallback if fallback in ALLOWED_VISA_DURATIONS else "1-Year"
+
+
+def resolve_evisa_checkout_amount(app: Application, requested_plan_code: str = ""):
+    """Return (amount Decimal, plan_code str) for e-Visa Stripe checkout."""
+    from core.fee_category_api import resolve_fee_plan
+
+    plan_code = (requested_plan_code or app.fee_plan_code or "").strip()
+    option_id = parse_origin_option_id_from_plan_code(plan_code)
+    if option_id is None and getattr(app, "user", None):
+        option_id = _parse_origin_option_id(
+            (app.user.evisa_registration_snapshot or {}).get("origin_option_id")
+        )
+    option = resolve_origin_visa_option(option_id)
+    if option is not None:
+        return option.fee, origin_option_plan_code(option.id)
+
+    plan = resolve_fee_plan(app.service, plan_code or None)
+    if plan is not None:
+        return plan.fee, plan.plan_code
+    return app.service.total_fee, plan_code or "standard"
 
 
 def send_otp_email(recipient_email: str, case_number: str, otp: str, purpose: str):
@@ -699,8 +760,19 @@ class EVisaRegisterAPIView(APIView):
             return api_error("Country of residence is required.", "VALIDATION_ERROR")
         if purpose_of_visit not in ALLOWED_PURPOSES:
             return api_error("Invalid purpose of visit.", "VALIDATION_ERROR")
-        if duration not in ALLOWED_VISA_DURATIONS:
-            return api_error("Invalid visa duration.", "VALIDATION_ERROR")
+
+        origin_option_id = _parse_origin_option_id(request.data.get("origin_option_id") or request.data.get("option"))
+        origin_option = resolve_origin_visa_option(origin_option_id)
+        if origin_option_id and origin_option is None:
+            return api_error("Invalid origin visa option.", "VALIDATION_ERROR")
+
+        if origin_option is not None:
+            service = origin_option.service
+            duration = duration_for_evisa_service(service, duration)
+        else:
+            if duration not in ALLOWED_VISA_DURATIONS:
+                return api_error("Invalid visa duration.", "VALIDATION_ERROR")
+            service = get_or_create_evisa_service(duration)
 
         if not _normalize_bool(request.data.get("consent")):
             return api_error("Consent is mandatory.", "VALIDATION_ERROR")
@@ -712,8 +784,6 @@ class EVisaRegisterAPIView(APIView):
                 "USER_ALREADY_EXISTS",
                 status.HTTP_409_CONFLICT,
             )
-
-        service = get_or_create_evisa_service(duration)
 
         case_number = generate_case_number("EV")
         otp = generate_otp()
@@ -728,6 +798,8 @@ class EVisaRegisterAPIView(APIView):
             "country_of_residence": country_of_residence,
             "purpose_of_visit": purpose_of_visit,
             "visa_duration": duration,
+            "origin_option_id": origin_option.id if origin_option else None,
+            "origin_slug": (origin_option.origin_country.slug if origin_option else "") or "",
             "consent": True,
             "consent_timestamp": timezone.now().isoformat(),
             "consent_ip": request.META.get("REMOTE_ADDR") or "",
@@ -741,6 +813,16 @@ class EVisaRegisterAPIView(APIView):
             country=country_of_residence,
             registration_snapshot=registration_snapshot,
         )
+
+        from core.currency_helper import to_minor_units
+
+        fee_plan_code = ""
+        fee_plan_fee_pence = None
+        service_total_pence = 0
+        if origin_option is not None:
+            fee_plan_code = origin_option_plan_code(origin_option.id)
+            fee_plan_fee_pence = to_minor_units(origin_option.fee, settings.AUDIT_CURRENCY)
+            service_total_pence = fee_plan_fee_pence
 
         application = Application.objects.create(
             user=customer,
@@ -756,6 +838,9 @@ class EVisaRegisterAPIView(APIView):
             consent_ip=request.META.get("REMOTE_ADDR"),
             email_otp=otp,
             email_otp_expires=timezone.now() + timedelta(minutes=OTP_EXPIRY_MINUTES),
+            fee_plan_code=fee_plan_code,
+            fee_plan_fee_pence=fee_plan_fee_pence,
+            service_total_pence=service_total_pence,
             notes=_build_registration_notes_snapshot(
                 full_name=full_name,
                 mobile_number=mobile_number,
@@ -1260,7 +1345,17 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         if app.payment_confirmed:
             return api_error("Payment already completed for this case.", "ALREADY_PAID", status.HTTP_400_BAD_REQUEST)
 
-        amount = app.service.total_fee
+        amount, plan_code = resolve_evisa_checkout_amount(
+            app,
+            str(request.data.get("plan_code") or request.data.get("origin_option_id") or "").strip(),
+        )
+        # Allow passing bare option id as plan_code alternative.
+        option_id = _parse_origin_option_id(request.data.get("origin_option_id") or request.data.get("option"))
+        if option_id:
+            option = resolve_origin_visa_option(option_id)
+            if option is not None:
+                amount, plan_code = option.fee, origin_option_plan_code(option.id)
+
         currency = settings.AUDIT_CURRENCY
         amount_minor = _to_minor_units(amount, currency)
 
@@ -1280,6 +1375,7 @@ class EVisaPaymentCreateOrderAPIView(APIView):
                     "purpose": "evisa_payment",
                     "case_number": app.file_number,
                     "case_type": "evisa",
+                    "fee_plan_code": plan_code,
                 },
                 success_url=success_url,
                 cancel_url=cancel_url,
@@ -1290,6 +1386,16 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         except Exception as exc:
             return api_error(str(exc), "PAYMENT_GATEWAY_ERROR", status.HTTP_502_BAD_GATEWAY)
 
+        # Lock immutable snapshot on Application only when not yet set / unpaid.
+        if not app.payment_confirmed:
+            if not app.fee_plan_code:
+                app.fee_plan_code = plan_code
+            if app.fee_plan_fee_pence is None:
+                app.fee_plan_fee_pence = amount_minor
+            if not app.service_total_pence:
+                app.service_total_pence = amount_minor
+            app.save(update_fields=["fee_plan_code", "fee_plan_fee_pence", "service_total_pence", "updated_at"])
+
         order = Order.objects.create(
             application=app,
             order_number=stripe_order.get("id", f"STRIPE-{timezone.now().strftime('%Y%m%d%H%M%S')}-{secrets.randbelow(1000):03d}"),
@@ -1297,6 +1403,7 @@ class EVisaPaymentCreateOrderAPIView(APIView):
             government_fee=app.service.government_fee,
             total_amount=amount,
             final_amount=amount,
+            fee_plan_code=plan_code,
             order_status="pending",
         )
 

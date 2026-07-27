@@ -84,6 +84,14 @@ class AdminRoleDetailAPIView(APIView):
         if not role:
             return _api_error("Role not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
+        actor_role = str(getattr(request.user, "role", "") or "").strip().lower()
+        if str(role.slug or "").strip().lower() == actor_role:
+            return _api_error(
+                "You cannot edit your own role.",
+                error_code="FORBIDDEN",
+                http_status=status.HTTP_403_FORBIDDEN,
+            )
+
         label = request.data.get("label")
         if label is not None:
             label = str(label).strip()
@@ -117,6 +125,13 @@ class AdminRoleDetailAPIView(APIView):
         role = ConsoleRoleDefinition.objects.filter(slug=role_slug).first()
         if not role:
             return _api_error("Role not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+        actor_role = str(getattr(request.user, "role", "") or "").strip().lower()
+        if str(role.slug or "").strip().lower() == actor_role:
+            return _api_error(
+                "You cannot delete your own role.",
+                error_code="FORBIDDEN",
+                http_status=status.HTTP_403_FORBIDDEN,
+            )
         if role.is_system:
             return _api_error("System roles cannot be deleted.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
 

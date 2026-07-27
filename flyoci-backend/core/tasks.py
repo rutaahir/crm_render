@@ -21,6 +21,7 @@ from core.services.document_upload_notification_service import (
 from core.services.lead_service import scan_follow_up_alerts, scan_unconverted_leads
 from core.services.passport_quote_service import expire_passport_quotes
 from core.services.security_service import scan_idle_staff
+from core.services.service_reminder_service import run_service_reminders
 
 logger = logging.getLogger(__name__)
 
@@ -114,3 +115,9 @@ def notify_document_upload_batch_task(application_id: int, generation: int | Non
         return notify_document_upload_batch(application_id, generation)
 
     return _run_task("notify_document_upload_batch_task", _runner)
+
+
+@shared_task(name="core.run_service_reminders_task")
+def run_service_reminders_task() -> dict:
+    """Send due service reminders once per application."""
+    return _run_task("run_service_reminders_task", run_service_reminders)

@@ -133,43 +133,59 @@ def _ensure_default_roles_seeded():
 
 
 def _ensure_default_modules_seeded():
-
-    if ConsolePermissionModule.objects.exists():
-
-        return
-
-    rows = [
-
-        ConsolePermissionModule(key=m["key"], label=m["label"], is_active=True)
-
-        for m in CONSOLE_MODULES
-
-    ]
-
-    ConsolePermissionModule.objects.bulk_create(rows, ignore_conflicts=True)
-
-
-
+    """Create any missing system modules; update labels for existing keys."""
+    existing = {m.key: m for m in ConsolePermissionModule.objects.all()}
+    to_create = []
+    for item in CONSOLE_MODULES:
+        key = item["key"]
+        label = item["label"]
+        if key in existing:
+            row = existing[key]
+            if row.label != label or not row.is_active:
+                row.label = label
+                row.is_active = True
+                row.save(update_fields=["label", "is_active"])
+            continue
+        to_create.append(ConsolePermissionModule(key=key, label=label, is_active=True))
+    if to_create:
+        ConsolePermissionModule.objects.bulk_create(to_create, ignore_conflicts=True)
 
 
 def _ensure_default_permissions_seeded():
-
-    if RoleModulePermission.objects.exists():
-
-        return
-
+    """Seed role×module rows for system defaults; fill gaps for newly added modules."""
+    existing = {
+        (row.role, row.module_key)
+        for row in RoleModulePermission.objects.all().only("role", "module_key")
+    }
     rows = []
-
     for role, modules in DEFAULT_ROLE_PERMISSIONS.items():
-
         for module_key, allowed in modules.items():
-
+            if (role, module_key) in existing:
+                continue
             rows.append(RoleModulePermission(role=role, module_key=module_key, allowed=allowed))
+    if rows:
+        RoleModulePermission.objects.bulk_create(rows, ignore_conflicts=True)
 
-    RoleModulePermission.objects.bulk_create(rows, ignore_conflicts=True)
-
-
-
+    # Ensure custom roles also get rows for newly added modules (default denied).
+    module_keys = {m["key"] for m in CONSOLE_MODULES}
+    custom_roles = list(ConsoleRoleDefinition.objects.values_list("slug", flat=True))
+    extra = []
+    for role in custom_roles:
+        defaults = DEFAULT_ROLE_PERMISSIONS.get(role) or {}
+        for module_key in module_keys:
+            if (role, module_key) in existing:
+                continue
+            if any(r.role == role and r.module_key == module_key for r in rows):
+                continue
+            extra.append(
+                RoleModulePermission(
+                    role=role,
+                    module_key=module_key,
+                    allowed=bool(defaults.get(module_key, False)),
+                )
+            )
+    if extra:
+        RoleModulePermission.objects.bulk_create(extra, ignore_conflicts=True)
 
 
 def _active_modules() -> list[dict]:
@@ -177,11 +193,8 @@ def _active_modules() -> list[dict]:
     _ensure_default_modules_seeded()
 
     return [
-
         {"key": m.key, "label": m.label}
-
         for m in ConsolePermissionModule.objects.filter(is_active=True).order_by("label")
-
     ]
 
 
@@ -683,6 +696,13 @@ class AdminPermissionsMatrixAPIView(APIView):
         valid_keys = {m["key"] for m in _active_modules()}
 
         if role_id:
+            actor_role = str(getattr(request.user, "role", "") or "").strip().lower()
+            if role_id == actor_role:
+                return _api_error(
+                    "You cannot change permissions for your own role.",
+                    error_code="FORBIDDEN",
+                    http_status=status.HTTP_403_FORBIDDEN,
+                )
             _ensure_default_roles_seeded()
             role_def = ConsoleRoleDefinition.objects.filter(slug=role_id).first()
             if not role_def:
@@ -729,6 +749,14 @@ class AdminPermissionsMatrixAPIView(APIView):
             staff_id = int(staff_id)
         except (TypeError, ValueError):
             return _api_error("staff_id must be a number.")
+
+        actor_id = getattr(request.user, "id", None)
+        if actor_id is not None and int(actor_id) == staff_id:
+            return _api_error(
+                "You cannot change your own permissions.",
+                error_code="FORBIDDEN",
+                http_status=status.HTTP_403_FORBIDDEN,
+            )
 
         staff = StaffUser.objects.filter(id=staff_id, is_active=True).first()
         if not staff:

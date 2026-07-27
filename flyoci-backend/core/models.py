@@ -56,6 +56,26 @@ class User(models.Model):
         return f"{self.first_name} {self.last_name} ({self.email})"
 
 
+class Category(models.Model):
+    """Service catalog category (OCI, e-Visa, Passport, etc.)."""
+
+    name = models.CharField(max_length=64)
+    slug = models.SlugField(max_length=64, unique=True, db_index=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "service_categories"
+        verbose_name = "Category"
+        verbose_name_plural = "Categories"
+        ordering = ["display_order", "name"]
+
+    def __str__(self):
+        return self.name
+
+
 class Service(models.Model):
     SERVICE_TYPE_CHOICES = [
         ('new_oci', 'New OCI Card'),
@@ -73,7 +93,20 @@ class Service(models.Model):
     base_fee = models.DecimalField(max_digits=10, decimal_places=2)
     government_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     total_fee = models.DecimalField(max_digits=10, decimal_places=2)
+    audit_fee = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=15.00,
+        help_text="Document-audit fee (for audit service) or audit credit amount applied to this service.",
+    )
     service_type = models.CharField(max_length=50, choices=SERVICE_TYPE_CHOICES)
+    category = models.ForeignKey(
+        Category,
+        on_delete=models.PROTECT,
+        related_name="services",
+        null=True,
+        blank=True,
+    )
     processing_time_days = models.IntegerField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -86,6 +119,480 @@ class Service(models.Model):
 
     def __str__(self):
         return self.service_name
+
+    @staticmethod
+    def category_slug_for_service_type(service_type: str) -> str | None:
+        """Map service_type → category slug. Document Audit is a service, not a category."""
+        key = (service_type or "").strip().lower()
+        if key == "document_audit":
+            return None
+        if key == "apostille":
+            return "apostille"
+        if key == "passport_renewal":
+            return "passport"
+        if key.startswith("evisa"):
+            return "evisa"
+        if "oci" in key:
+            return "oci"
+        return "other"
+
+    # Backward-compatible alias used by older call sites / migrations.
+    category_for_service_type = category_slug_for_service_type
+
+    def default_fee_plan(self):
+        plans = getattr(self, "fee_plans", None)
+        if plans is None:
+            return None
+        default = plans.filter(is_active=True, is_default=True).order_by("display_order", "id").first()
+        if default:
+            return default
+        return plans.filter(is_active=True).order_by("display_order", "id").first()
+
+    def save(self, *args, **kwargs):
+        if self.category_id is None:
+            slug = self.category_slug_for_service_type(self.service_type)
+            if slug:
+                category = Category.objects.filter(slug=slug).first()
+                if category is None:
+                    category = Category.objects.create(
+                        name=slug.replace("_", " ").title(),
+                        slug=slug,
+                        display_order=999,
+                        is_active=True,
+                    )
+                self.category = category
+        super().save(*args, **kwargs)
+
+
+class FeePlan(models.Model):
+    """Per-service fee tier. Most services have a single default plan today."""
+
+    service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="fee_plans")
+    plan_code = models.CharField(max_length=64)
+    label = models.CharField(max_length=128)
+    fee = models.DecimalField(max_digits=10, decimal_places=2)
+    is_default = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "fee_plans"
+        ordering = ["display_order", "id"]
+        verbose_name = "Fee plan"
+        verbose_name_plural = "Fee plans"
+        constraints = [
+            models.UniqueConstraint(fields=["service", "plan_code"], name="uniq_fee_plan_service_code"),
+        ]
+
+    def __str__(self):
+        return f"{self.service.service_type}:{self.plan_code}"
+
+
+class OriginCountry(models.Model):
+    """Homepage country cards — apply for Indian services from these countries."""
+
+    country_code = models.CharField(
+        max_length=8,
+        help_text="Short code shown in badge, e.g. USA, UK, CA.",
+    )
+    name = models.CharField(max_length=120)
+    slug = models.SlugField(
+        max_length=160,
+        unique=True,
+        db_index=True,
+        blank=True,
+        default="",
+        help_text="Public page path segment, e.g. american-citizens → /visa/india/american-citizens",
+    )
+    destination_code = models.CharField(max_length=8, default="IN")
+    service_label = models.CharField(
+        max_length=120,
+        blank=True,
+        default="Indian e-Visa",
+        help_text="Primary link label under the country name.",
+    )
+    href = models.CharField(
+        max_length=255,
+        blank=True,
+        default="/services/indian-evisa",
+        help_text="Fallback CTA path when slug is empty. Public cards prefer /visa/india/{slug}.",
+    )
+    secondary_label = models.CharField(max_length=120, blank=True)
+    secondary_href = models.CharField(max_length=255, blank=True)
+    image = models.ImageField(upload_to="origin-countries/", blank=True, null=True)
+    image_url = models.URLField(blank=True, help_text="Optional external thumbnail URL.")
+    page_title = models.CharField(
+        max_length=255,
+        blank=True,
+        help_text="Country landing hero title, e.g. Indian Visa for American Citizens.",
+    )
+    page_subtitle = models.TextField(
+        blank=True,
+        help_text="Country landing hero supporting copy.",
+    )
+    faqs = models.JSONField(
+        default=list,
+        blank=True,
+        help_text='[{"question": "...", "answer": "..."}]',
+    )
+    service = models.ForeignKey(
+        Service,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="origin_countries",
+        help_text="Optional linked catalog service — used to resolve href dynamically.",
+    )
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "origin_countries"
+        verbose_name = "Origin country"
+        verbose_name_plural = "Origin countries"
+        ordering = ["display_order", "name"]
+
+    def __str__(self):
+        return f"{self.name} ({self.country_code})"
+
+
+class OriginCountryVisaOption(models.Model):
+    """Per-nationality e-Visa plan card (Visament-style label/fee/copy)."""
+
+    origin_country = models.ForeignKey(
+        OriginCountry,
+        on_delete=models.CASCADE,
+        related_name="visa_options",
+    )
+    service = models.ForeignKey(
+        Service,
+        on_delete=models.PROTECT,
+        related_name="origin_country_visa_options",
+    )
+    label = models.CharField(max_length=160)
+    fee = models.DecimalField(max_digits=10, decimal_places=2)
+    entries = models.CharField(max_length=64, blank=True, default="")
+    max_stay = models.CharField(max_length=64, blank=True, default="")
+    validity = models.CharField(max_length=64, blank=True, default="")
+    travel_purpose = models.CharField(max_length=64, blank=True, default="Tourism")
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "origin_country_visa_options"
+        ordering = ["display_order", "id"]
+        verbose_name = "Origin country visa option"
+        verbose_name_plural = "Origin country visa options"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["origin_country", "service"],
+                name="uniq_origin_country_visa_option_service",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.origin_country.country_code}:{self.label}"
+
+
+class HomepageModule(models.Model):
+    """Ordered homepage sections — drag-and-drop order managed from admin."""
+
+    key = models.SlugField(max_length=64, unique=True, db_index=True)
+    label = models.CharField(max_length=120)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "homepage_modules"
+        verbose_name = "Homepage module"
+        verbose_name_plural = "Homepage modules"
+        ordering = ["display_order", "id"]
+
+    def __str__(self):
+        return f"{self.label} ({self.key})"
+
+
+class DocumentRequirement(models.Model):
+    """Per-service document catalog row (required/optional checklist items)."""
+
+    service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="document_requirements")
+    code = models.CharField(
+        max_length=64,
+        help_text="Stable checklist id used by upload UI (e.g. passport, old-oci).",
+    )
+    name = models.CharField(max_length=255)
+    description = models.TextField(blank=True)
+    mistakes = models.TextField(blank=True, help_text="Common mistakes shown in the audit journey.")
+    sample = models.TextField(blank=True, help_text="Sample guidance shown in the audit journey.")
+    is_mandatory = models.BooleanField(default=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True)
+    # When set, document is only required if the questionnaire answer matches.
+    show_when_question_code = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="ServiceQuestion.code that gates this document. Blank = always show.",
+    )
+    show_when_value = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Answer value that must match (exact). Blank with a question code = any non-empty answer.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "document_requirements"
+        ordering = ["display_order", "id"]
+        verbose_name = "Document requirement"
+        verbose_name_plural = "Document requirements"
+        constraints = [
+            models.UniqueConstraint(fields=["service", "code"], name="uniq_document_requirement_service_code"),
+        ]
+
+    def __str__(self):
+        return f"{self.service.service_type}:{self.code}"
+
+    def matches_answers(self, answers: dict | None) -> bool:
+        """Return True if this requirement should appear for the given questionnaire answers."""
+        qcode = (self.show_when_question_code or "").strip()
+        if not qcode:
+            return True
+        answers = answers or {}
+        raw = answers.get(qcode)
+        if raw is None:
+            # Also accept camelCase / snake_case variants from older clients.
+            raw = answers.get(qcode.replace("-", "_")) or answers.get(qcode.replace("_", ""))
+        value = "" if raw is None else str(raw).strip()
+        expected = (self.show_when_value or "").strip()
+        if not expected:
+            return bool(value)
+        return value == expected
+
+
+class ServiceQuestion(models.Model):
+    """Per-service smart questionnaire item (admin-editable, drives conditional documents)."""
+
+    QUESTION_TYPE_CHOICES = [
+        ("single", "Single choice"),
+        ("yes_no", "Yes / No"),
+        ("text", "Free text"),
+    ]
+
+    service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="questions")
+    code = models.CharField(
+        max_length=64,
+        help_text="Stable answer key (e.g. journeyType, nameChanged).",
+    )
+    label = models.CharField(max_length=512)
+    question_type = models.CharField(max_length=16, choices=QUESTION_TYPE_CHOICES, default="single")
+    options = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="List of option strings for single/yes_no questions.",
+    )
+    help_text = models.CharField(max_length=512, blank=True, default="")
+    is_required = models.BooleanField(default=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "service_questions"
+        ordering = ["display_order", "id"]
+        verbose_name = "Service question"
+        verbose_name_plural = "Service questions"
+        constraints = [
+            models.UniqueConstraint(fields=["service", "code"], name="uniq_service_question_service_code"),
+        ]
+
+    def __str__(self):
+        return f"{self.service.service_type}:{self.code}"
+
+
+class ServiceReminder(models.Model):
+    """Admin-configured email reminder for a service (send after N days)."""
+
+    service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="reminders")
+    title = models.CharField(max_length=120, help_text="Short label for admin list.")
+    delay_days = models.PositiveIntegerField(
+        help_text="Send this many days after the application is started.",
+    )
+    email_subject = models.CharField(max_length=255)
+    email_body = models.TextField(help_text="Plain text message. Placeholders: {reference_number}, {service_name}, {customer_name}.")
+    is_active = models.BooleanField(default=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "service_reminders"
+        ordering = ["display_order", "id"]
+        verbose_name = "Service reminder"
+        verbose_name_plural = "Service reminders"
+
+    def __str__(self):
+        return f"{self.service.service_type}:{self.title} ({self.delay_days}d)"
+
+
+class ServiceReminderSendLog(models.Model):
+    """Dedup log — one send per reminder per application."""
+
+    reminder = models.ForeignKey(ServiceReminder, on_delete=models.CASCADE, related_name="send_logs")
+    application = models.ForeignKey("Application", on_delete=models.CASCADE, related_name="reminder_send_logs")
+    sent_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "service_reminder_send_logs"
+        ordering = ["-sent_at"]
+        verbose_name = "Service reminder send log"
+        verbose_name_plural = "Service reminder send logs"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["reminder", "application"],
+                name="uniq_service_reminder_send_reminder_application",
+            ),
+        ]
+
+    def __str__(self):
+        return f"reminder={self.reminder_id} app={self.application_id}"
+
+
+class Country(models.Model):
+    """Geographic service-hub country (distinct from OriginCountry nationality pages)."""
+
+    name = models.CharField(max_length=120)
+    slug = models.SlugField(max_length=64, unique=True, db_index=True)
+    currency_code = models.CharField(max_length=8, default="USD")
+    currency_symbol = models.CharField(max_length=8, default="$")
+    is_active = models.BooleanField(default=True, db_index=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "hub_countries"
+        ordering = ["display_order", "name"]
+        verbose_name = "Service hub country"
+        verbose_name_plural = "Service hub countries"
+
+    def __str__(self):
+        return self.name
+
+
+class City(models.Model):
+    """City under a service-hub country (overrides country offerings when present)."""
+
+    country = models.ForeignKey(Country, on_delete=models.CASCADE, related_name="cities")
+    name = models.CharField(max_length=120)
+    slug = models.SlugField(max_length=64, unique=True, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "hub_cities"
+        ordering = ["display_order", "name"]
+        verbose_name = "Service hub city"
+        verbose_name_plural = "Service hub cities"
+
+    def __str__(self):
+        return f"{self.name} ({self.country.slug})"
+
+
+class CountryServiceOffering(models.Model):
+    """Per-country pricing/timing for a catalog Service."""
+
+    country = models.ForeignKey(Country, on_delete=models.CASCADE, related_name="service_offerings")
+    service = models.ForeignKey(Service, on_delete=models.PROTECT, related_name="country_offerings")
+    govt_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    service_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    processing_time = models.CharField(max_length=64, blank=True, default="")
+    validity = models.CharField(max_length=64, blank=True, default="")
+    is_popular = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True, db_index=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "hub_country_service_offerings"
+        ordering = ["display_order", "id"]
+        verbose_name = "Country service offering"
+        verbose_name_plural = "Country service offerings"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["country", "service"],
+                name="uniq_hub_country_service_offering",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.country.slug}:{self.service.service_type}"
+
+
+class CityServiceOffering(models.Model):
+    """Optional city-level override of country offering fees/timing."""
+
+    city = models.ForeignKey(City, on_delete=models.CASCADE, related_name="service_offerings")
+    service = models.ForeignKey(Service, on_delete=models.PROTECT, related_name="city_offerings")
+    govt_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    service_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    processing_time = models.CharField(max_length=64, blank=True, default="")
+    validity = models.CharField(max_length=64, blank=True, default="")
+    is_popular = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True, db_index=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "hub_city_service_offerings"
+        ordering = ["display_order", "id"]
+        verbose_name = "City service offering"
+        verbose_name_plural = "City service offerings"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["city", "service"],
+                name="uniq_hub_city_service_offering",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.city.slug}:{self.service.service_type}"
+
+    def save(self, *args, **kwargs):
+        """On create, pre-fill blank fields from the parent country's offering."""
+        creating = self.pk is None
+        if creating and self.city_id and self.service_id:
+            parent = CountryServiceOffering.objects.filter(
+                country_id=self.city.country_id,
+                service_id=self.service_id,
+            ).first()
+            if parent:
+                if self.govt_fee is None:
+                    self.govt_fee = parent.govt_fee
+                if self.service_fee in (None, 0) and parent.service_fee is not None:
+                    self.service_fee = parent.service_fee
+                if not (self.processing_time or "").strip():
+                    self.processing_time = parent.processing_time or ""
+                if not (self.validity or "").strip():
+                    self.validity = parent.validity or ""
+                if not self.is_popular and parent.is_popular:
+                    self.is_popular = parent.is_popular
+        super().save(*args, **kwargs)
 
 
 class Application(models.Model):
@@ -194,6 +701,9 @@ class Application(models.Model):
     service_total_pence = models.PositiveIntegerField(default=0)
     audit_credit_pence = models.PositiveIntegerField(default=1500)
     amount_due_pence = models.PositiveIntegerField(default=0)
+    # Immutable checkout snapshot of selected FeePlan (set once at lock time; never rewrite paid cases).
+    fee_plan_code = models.CharField(max_length=64, blank=True, default="")
+    fee_plan_fee_pence = models.PositiveIntegerField(null=True, blank=True)
     quoted_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     quote_currency = models.CharField(max_length=3, default='GBP', blank=True)
     review_note = models.TextField(blank=True, help_text='Customer-visible review note for Apostille/public tracking')
@@ -376,6 +886,8 @@ class Order(models.Model):
     total_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     discount_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     final_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # Immutable FeePlan snapshot at order creation (e-Visa / Order-based checkouts).
+    fee_plan_code = models.CharField(max_length=64, blank=True, default="")
     order_status = models.CharField(max_length=50, choices=ORDER_STATUS_CHOICES, default='pending')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -488,6 +1000,78 @@ class Testimonial(models.Model):
 
     def __str__(self):
         return f"Testimonial by {self.author_name or self.user.email}"
+
+
+class BlogCategory(models.Model):
+    """Public blog category (OCI guides, passport, visa, etc.)."""
+
+    name = models.CharField(max_length=120)
+    slug = models.SlugField(max_length=140, unique=True, db_index=True)
+    description = models.TextField(blank=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "blog_categories"
+        verbose_name = "Blog category"
+        verbose_name_plural = "Blog categories"
+        ordering = ["display_order", "name"]
+
+    def __str__(self):
+        return self.name
+
+
+class BlogPost(models.Model):
+    """CMS blog article — manageable from admin, shown on /blog and homepage."""
+
+    title = models.CharField(max_length=255)
+    slug = models.SlugField(max_length=255, unique=True, db_index=True)
+    category = models.ForeignKey(
+        BlogCategory,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="posts",
+    )
+    excerpt = models.TextField(blank=True, help_text="Short summary for cards and SEO.")
+    content = models.TextField(help_text="HTML body with headings, lists, tables.")
+    featured_image = models.ImageField(upload_to="blog/featured/", blank=True, null=True)
+    featured_image_url = models.URLField(blank=True, help_text="Optional external image URL.")
+
+    author_name = models.CharField(max_length=120, blank=True, default="FlyOCI Team")
+    author_title = models.CharField(max_length=160, blank=True, default="Consular & OCI Services Expert")
+    author_bio = models.TextField(blank=True)
+    author_image = models.ImageField(upload_to="blog/authors/", blank=True, null=True)
+    author_image_url = models.URLField(blank=True)
+
+    read_time_minutes = models.PositiveSmallIntegerField(default=5)
+    faqs = models.JSONField(default=list, blank=True, help_text='[{"question": "...", "answer": "..."}]')
+
+    cta_title = models.CharField(max_length=200, blank=True)
+    cta_body = models.TextField(blank=True)
+    cta_button_text = models.CharField(max_length=80, blank=True, default="Consult an Expert")
+    cta_button_url = models.CharField(max_length=255, blank=True, default="/contact")
+
+    meta_title = models.CharField(max_length=255, blank=True)
+    meta_description = models.CharField(max_length=320, blank=True)
+
+    is_published = models.BooleanField(default=False, db_index=True)
+    show_on_homepage = models.BooleanField(default=False, db_index=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    published_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "blog_posts"
+        verbose_name = "Blog post"
+        verbose_name_plural = "Blog posts"
+        ordering = ["-published_at", "-created_at"]
+
+    def __str__(self):
+        return self.title
 
 
 # ============================================
@@ -1311,6 +1895,10 @@ class EasyFlyBooking(models.Model):
     amount_paid = models.PositiveIntegerField(default=0)
     amount_received = models.PositiveIntegerField(default=0)
     amount_due = models.PositiveIntegerField(default=0)
+    extra_amount = models.PositiveIntegerField(
+        default=0,
+        help_text="Any extra amount paid to supplier, customer, or other party.",
+    )
     payment_due_date = models.DateField(null=True, blank=True)
     refund_status = models.CharField(max_length=20, choices=REFUND_STATUS_CHOICES, default="none")
     schedule_change = models.CharField(max_length=20, choices=SCHEDULE_CHANGE_CHOICES, default="none")
