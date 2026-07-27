@@ -176,7 +176,7 @@ class Migration(migrations.Migration):
                         display_order integer unsigned NOT NULL,
                         created_at datetime(6) NOT NULL,
                         updated_at datetime(6) NOT NULL,
-                        service_id bigint NOT NULL,
+                        service_id int NOT NULL,
                         CONSTRAINT uniq_fee_plan_service_code UNIQUE (service_id, plan_code)
                     );
                     """,

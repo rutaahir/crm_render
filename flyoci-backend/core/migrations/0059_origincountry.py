@@ -207,7 +207,7 @@ class Migration(migrations.Migration):
                         is_active bool NOT NULL DEFAULT 1,
                         created_at datetime(6) NOT NULL,
                         updated_at datetime(6) NOT NULL,
-                        service_id bigint NULL,
+                        service_id int NULL,
                         INDEX origin_countries_display_order_idx (display_order),
                         INDEX origin_countries_is_active_idx (is_active),
                         CONSTRAINT origin_countries_service_id_fk

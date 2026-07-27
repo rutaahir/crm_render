@@ -145,7 +145,7 @@ class Migration(migrations.Migration):
                         created_at datetime(6) NOT NULL,
                         updated_at datetime(6) NOT NULL,
                         origin_country_id int NOT NULL,
-                        service_id bigint NOT NULL,
+                        service_id int NOT NULL,
                         INDEX origin_country_visa_options_display_order_idx (display_order),
                         INDEX origin_country_visa_options_is_active_idx (is_active),
                         INDEX origin_country_visa_options_country_idx (origin_country_id),
