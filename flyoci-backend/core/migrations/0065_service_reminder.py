@@ -1,4 +1,4 @@
-# ServiceReminder + send log (MySQL-safe: services.id is bigint, applications.id is int).
+# ServiceReminder + send log (MySQL-safe: services.id is int, applications.id is int).
 
 from django.db import migrations, models
 import django.db.models.deletion
@@ -19,7 +19,7 @@ def align_fks_mysql(apps, schema_editor):
     if schema_editor.connection.vendor != "mysql":
         return
     with schema_editor.connection.cursor() as cursor:
-        cursor.execute("ALTER TABLE service_reminders MODIFY service_id bigint NOT NULL")
+        cursor.execute("ALTER TABLE service_reminders MODIFY service_id int NOT NULL")
         cursor.execute("ALTER TABLE service_reminder_send_logs MODIFY reminder_id bigint NOT NULL")
         cursor.execute("ALTER TABLE service_reminder_send_logs MODIFY application_id int NOT NULL")
 
@@ -181,7 +181,7 @@ class Migration(migrations.Migration):
                         display_order integer unsigned NOT NULL,
                         created_at datetime(6) NOT NULL,
                         updated_at datetime(6) NOT NULL,
-                        service_id bigint NOT NULL,
+                        service_id int NOT NULL,
                         KEY service_reminders_display_order_idx (display_order)
                     );
                     """,

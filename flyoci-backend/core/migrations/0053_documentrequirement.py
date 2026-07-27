@@ -158,12 +158,12 @@ def unseed_document_requirements(apps, schema_editor):
 
 
 def align_service_fk_mysql(apps, schema_editor):
-    """services.id is bigint in this MySQL DB; Django AutoField FK defaults to int."""
+    """services.id is int in this MySQL DB; keep service_id as int for a compatible FK."""
     if schema_editor.connection.vendor != "mysql":
         return
     with schema_editor.connection.cursor() as cursor:
         cursor.execute(
-            "ALTER TABLE document_requirements MODIFY service_id bigint NOT NULL"
+            "ALTER TABLE document_requirements MODIFY service_id int NOT NULL"
         )
         cursor.execute(
             """
@@ -264,7 +264,7 @@ class Migration(migrations.Migration):
                         is_active bool NOT NULL,
                         created_at datetime(6) NOT NULL,
                         updated_at datetime(6) NOT NULL,
-                        service_id bigint NOT NULL,
+                        service_id int NOT NULL,
                         CONSTRAINT uniq_document_requirement_service_code UNIQUE (service_id, code)
                     );
                     """,

@@ -51,11 +51,11 @@ CONDITIONAL_DOCS = {
 
 
 def align_service_fk_mysql(apps, schema_editor):
-    """services.id is bigint in this MySQL DB; Django AutoField FK defaults to int."""
+    """services.id is int in this MySQL DB; keep service_id as int for a compatible FK."""
     if schema_editor.connection.vendor != "mysql":
         return
     with schema_editor.connection.cursor() as cursor:
-        cursor.execute("ALTER TABLE service_questions MODIFY service_id bigint NOT NULL")
+        cursor.execute("ALTER TABLE service_questions MODIFY service_id int NOT NULL")
         cursor.execute(
             """
             SELECT CONSTRAINT_NAME
@@ -322,7 +322,7 @@ class Migration(migrations.Migration):
                         is_active bool NOT NULL,
                         created_at datetime(6) NOT NULL,
                         updated_at datetime(6) NOT NULL,
-                        service_id bigint NOT NULL,
+                        service_id int NOT NULL,
                         CONSTRAINT uniq_service_question_service_code UNIQUE (service_id, code)
                     );
                     """,

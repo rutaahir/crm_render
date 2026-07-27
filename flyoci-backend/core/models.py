@@ -88,6 +88,8 @@ class Service(models.Model):
         ('document_audit', 'Document Audit'),
     ]
 
+    # Production MySQL `services.id` is INT (not BIGINT). Keep AutoField so FKs match.
+    id = models.AutoField(primary_key=True)
     service_name = models.CharField(max_length=255, unique=True)
     description = models.TextField(blank=True)
     base_fee = models.DecimalField(max_digits=10, decimal_places=2)
