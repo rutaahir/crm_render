@@ -597,6 +597,7 @@ class AdminHubCountryListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "hub_countries"
 
     def get(self, request):
         rows = Country.objects.prefetch_related("cities", "service_offerings__service").order_by(
@@ -640,6 +641,7 @@ class AdminHubCountryReorderAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "hub_countries"
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
@@ -680,6 +682,7 @@ class AdminHubCountryDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "hub_countries"
 
     def get(self, request, country_id: int):
         country = (

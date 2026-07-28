@@ -132,6 +132,24 @@ def generate_magic_link_token():
     return secrets.token_urlsafe(32)
 
 
+def tracking_case_id(app: Application) -> str:
+    """Preferred public identifier for track URLs (file number, else reference)."""
+    return ((app.file_number or "") or (app.reference_number or "")).strip()
+
+
+def find_application_by_case_id(case_id: str, *, select_related: tuple[str, ...] = ("user",)):
+    """Resolve an application by file_number or reference_number (any service)."""
+    normalized = (case_id or "").strip()
+    if not normalized:
+        return None
+    qs = Application.objects.filter(
+        Q(file_number__iexact=normalized) | Q(reference_number__iexact=normalized)
+    )
+    if select_related:
+        qs = qs.select_related(*select_related)
+    return qs.first()
+
+
 def generate_otp() -> str:
     """Generate a 6-digit numeric OTP."""
     return f"{secrets.randbelow(1000000):06d}"
@@ -238,10 +256,10 @@ FlyOCI Team
     """
     html_message = _render_email_shell(
         "Secure Magic Link",
-                "Use the magic link URL for tracking or the resume button to continue your application.",
+        "Open the secure link to track your application or continue where you left off.",
         body_html,
-                secondary_cta_label="Resume Application",
-                
+        cta_label="Open Tracking Link",
+        cta_url=magic_link_url,
     )
 
     try:
@@ -550,29 +568,37 @@ def _split_phone_number(phone_number: str) -> tuple[str, str]:
 
 
 def _resolve_resume_route(app: Application) -> tuple[str, str]:
+    from urllib.parse import quote
 
-    # Ô£à STEP 1: Email verification
+    case_id = tracking_case_id(app)
+    reference = (app.reference_number or case_id).strip()
+    service_type = (getattr(getattr(app, "service", None), "service_type", "") or "").strip().lower()
+    is_evisa = (app.case_type or "").strip().lower() == "evisa" or service_type.startswith("evisa")
+
+    # OCI / apostille / passport / other → shared document-audit journey
+    if not is_evisa:
+        stage = (app.current_stage or "").strip().lower()
+        if stage in {"submitted", "decision_received", "closed"}:
+            return "track", f"/track?case={quote(case_id)}"
+        return "resume", f"/dashboard/document-audit?reference={quote(reference)}&resume=1"
+
+    # E-visa multi-step flow
     if not app.email_confirmed:
-        return "confirm_email", f"/indian-e-visa/confirm-email?case={app.file_number}"
+        return "confirm_email", f"/indian-e-visa/confirm-email?case={quote(case_id)}"
 
-    # Ô£à STEP 2: Payment
     if not app.payment_confirmed:
-        return "payment", f"/indian-e-visa/payment?case={app.file_number}"
+        return "payment", f"/indian-e-visa/payment?case={quote(case_id)}"
 
-    # Ô£à STEP 3: Documents upload (still pending OR correction needed)
     if app.current_stage in {"paid", "correction_requested"}:
-        return "upload_documents", f"/indian-e-visa/upload?case={app.file_number}"
+        return "upload_documents", f"/indian-e-visa/upload?case={quote(case_id)}"
 
-    # Ô£à STEP 4: Review / submission (docs uploaded but not submitted)
     if app.current_stage in {"audit_pending", "docs_received", "in_preparation"}:
-        return "review_submit", f"/indian-e-visa/review?case={app.file_number}"
+        return "review_submit", f"/indian-e-visa/review?case={quote(case_id)}"
 
-    # Ô£à STEP 5: FINAL ÔåÆ tracking ONLY after submission
     if app.current_stage in {"submitted", "decision_received", "closed"}:
-        return "track", f"/track?case={app.file_number}"
+        return "track", f"/track?case={quote(case_id)}"
 
-    # fallback
-    return "registration", f"/indian-e-visa?case={app.file_number}"
+    return "registration", f"/indian-e-visa?case={quote(case_id)}"
 
 
 
@@ -1748,6 +1774,12 @@ class TrackRequestOTPAPIView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        from core.recaptcha import captcha_error_response
+
+        captcha_fail = captcha_error_response(request)
+        if captcha_fail:
+            return captcha_fail
+
         case_number = request.data.get("case_number", "").strip()
         email = request.data.get("email", "").strip()
         phone = request.data.get("phone", "").strip()
@@ -1757,17 +1789,21 @@ class TrackRequestOTPAPIView(APIView):
         if email and not _is_valid_email(email):
             return api_error("Enter a valid email address.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number).select_related("user").first()
+        app = find_application_by_case_id(case_number)
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
 
         user_email = app.user.email if app.user and app.user.email else ""
         user_phone = _normalize_phone(app.user.phone_number if app.user and app.user.phone_number else "")
         normalized_phone = _normalize_phone(phone)
-        matches_email = email == user_email
-        matches_phone = bool(normalized_phone and normalized_phone == user_phone)
+        matches_email = email.lower() == user_email.lower()
+        if user_phone:
+            matches_identity = matches_email and bool(normalized_phone and normalized_phone == user_phone)
+        else:
+            # Some non–e-visa apps never stored a phone on the user profile.
+            matches_identity = matches_email
 
-        if not (matches_email and matches_phone):
+        if not matches_identity:
             return api_error("Registered email and phone must both match this case.", "UNAUTHORIZED", status.HTTP_403_FORBIDDEN)
 
         otp = generate_otp()
@@ -1775,14 +1811,17 @@ class TrackRequestOTPAPIView(APIView):
         app.tracking_otp_expires = timezone.now() + timedelta(minutes=OTP_EXPIRY_MINUTES)
         app.save(update_fields=["tracking_otp", "tracking_otp_expires", "updated_at"])
 
+        case_id = tracking_case_id(app)
         try:
-            send_otp_email(user_email, app.file_number, otp, "Tracking Verification")
-        except Exception as exc:
+            send_otp_email(user_email, case_id, otp, "Tracking Verification")
+        except Exception:
             if settings.DEBUG:
                 return api_success(
                     "Tracking OTP simulated (DEV mode: SMTP unavailable).",
                     {
-                        "case_number": app.file_number,
+                        "case_number": case_id,
+                        "reference_number": app.reference_number,
+                        "file_number": app.file_number,
                         "expires_in_minutes": OTP_EXPIRY_MINUTES,
                         **otp_timing_data(),
                     },
@@ -1792,7 +1831,9 @@ class TrackRequestOTPAPIView(APIView):
         return api_success(
             "Tracking OTP sent to email.",
             {
-                "case_number": app.file_number,
+                "case_number": case_id,
+                "reference_number": app.reference_number,
+                "file_number": app.file_number,
                 "masked_email": mask_email(user_email),
                 "expires_in_minutes": OTP_EXPIRY_MINUTES,
                 **otp_timing_data(),
@@ -1810,7 +1851,7 @@ class TrackVerifyOTPAPIView(APIView):
         if not case_number or not _is_valid_otp(otp):
             return api_error("case_number and valid 6-digit otp are required.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number).first()
+        app = find_application_by_case_id(case_number, select_related=())
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
 
@@ -1819,10 +1860,13 @@ class TrackVerifyOTPAPIView(APIView):
         if not app.tracking_otp_expires or app.tracking_otp_expires < timezone.now():
             return api_error("OTP expired.", "OTP_EXPIRED", status.HTTP_400_BAD_REQUEST)
 
+        case_id = tracking_case_id(app)
         return api_success(
             "OTP verified.",
             {
-                "case_number": app.file_number,
+                "case_number": case_id,
+                "reference_number": app.reference_number,
+                "file_number": app.file_number,
                 "tracking_token_hint": "Use this OTP in track endpoints query param ?otp=",
                 "otp": otp,
             },
@@ -1832,11 +1876,17 @@ class TrackVerifyOTPAPIView(APIView):
 class MagicLinkRequestAPIView(APIView):
     """
     Passwordless login: User requests magic link instead of OTP.
-    Initiates application registration/login flow.
+    Works for all service types (e-visa, OCI, apostille, passport, etc.).
     """
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        from core.recaptcha import captcha_error_response
+
+        captcha_fail = captcha_error_response(request)
+        if captcha_fail:
+            return captcha_fail
+
         email = request.data.get("email", "").strip()
         case_number = request.data.get("case_number", "").strip().upper()
 
@@ -1845,36 +1895,29 @@ class MagicLinkRequestAPIView(APIView):
         if not _is_valid_email(email):
             return api_error("Enter a valid email address.", "VALIDATION_ERROR")
 
-        # Legacy FO-ML identifiers should not be used for e-visa magic links.
+        # Legacy FO-ML identifiers should not be used for magic links.
         if case_number.startswith("FO-ML-"):
             case_number = ""
 
         app = None
         if case_number:
-            app = Application.objects.filter(file_number=case_number, case_type="evisa").select_related("user").first()
+            app = find_application_by_case_id(case_number)
             if not app:
                 return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
             app_email = app.user.email if app.user and app.user.email else ""
-            if app_email != email:
+            if app_email.lower() != email.lower():
                 return api_error("Email does not match this registered case.", "UNAUTHORIZED", status.HTTP_403_FORBIDDEN)
         else:
             app = (
-                Application.objects.filter(user__email=email, case_type="evisa")
+                Application.objects.filter(user__email__iexact=email)
                 .exclude(file_number__startswith="FO-ML-")
-                .select_related("user")
+                .select_related("user", "service")
                 .order_by("-created_at")
                 .first()
             )
             if not app:
-                app = (
-                    Application.objects.filter(user__email=email, case_type="evisa")
-                    .select_related("user")
-                    .order_by("-created_at")
-                    .first()
-                )
-            if not app:
                 return api_error(
-                    "This email is not registered for any e-visa case.",
+                    "This email is not registered for any application.",
                     "EMAIL_NOT_REGISTERED",
                     status.HTTP_404_NOT_FOUND,
                 )
@@ -1885,16 +1928,19 @@ class MagicLinkRequestAPIView(APIView):
         app.magic_link_expires = timezone.now() + timedelta(minutes=MAGIC_LINK_EXPIRY_MINUTES)
         app.save(update_fields=["magic_link_token", "magic_link_expires", "updated_at"])
 
+        case_id = tracking_case_id(app)
         # Send magic link via email
         try:
-            send_magic_link_email(app.user.email, app.file_number, magic_token)
+            send_magic_link_email(app.user.email, case_id, magic_token)
         except Exception:
             return api_error("Failed to send magic link email. Check SMTP settings.", "SMTP_ERROR", status.HTTP_500_INTERNAL_SERVER_ERROR)
 
         return api_success(
             "Magic link sent to email.",
             {
-                "case_number": app.file_number,
+                "case_number": case_id,
+                "reference_number": app.reference_number,
+                "file_number": app.file_number,
                 "masked_email": mask_email(app.user.email),
                 "expires_in_minutes": MAGIC_LINK_EXPIRY_MINUTES,
                 "message": "Check your email for the passwordless login link",
@@ -1944,9 +1990,10 @@ class MagicLinkVerifyAPIView(APIView):
         user.last_activity = timezone.now()
         user.save(update_fields=["last_activity"])
 
-        _, resume_url = _resolve_resume_route(app)
+        next_step, resume_url = _resolve_resume_route(app)
+        case_id = tracking_case_id(app)
 
-        # Magic link is tracking-only.
+        # Always mint a tracking OTP so /track can open the dashboard when next_step is track.
         tracking_otp = generate_otp()
         app.tracking_otp = tracking_otp
         app.tracking_otp_expires = timezone.now() + timedelta(minutes=OTP_EXPIRY_MINUTES)
@@ -1964,11 +2011,13 @@ class MagicLinkVerifyAPIView(APIView):
                 "access": str(refresh.access_token),
                 "refresh": str(refresh),
             },
-            "case_number": app.file_number,
+            "case_number": case_id,
+            "reference_number": app.reference_number,
+            "file_number": app.file_number,
             "tracking_otp": tracking_otp,
             "tracking_otp_expires_in_minutes": OTP_EXPIRY_MINUTES,
-            "next_step": "track",
-            "track_url": f"/track?case={app.file_number}",
+            "next_step": next_step,
+            "track_url": f"/track?case={case_id}",
             "resume_url": resume_url,
         }
 

@@ -1,10 +1,13 @@
-"""Shared FlyOCI email branding: live site URLs and HTML shell with logo."""
+﻿"""Shared FlyOCI email branding: live site URLs and HTML shell with logo."""
 
 from __future__ import annotations
 
+from datetime import datetime
+from decimal import Decimal
 from html import escape
 
 from django.conf import settings
+from django.utils import timezone
 
 LIVE_SITE_URL = "https://flyoci.com"
 
@@ -33,6 +36,28 @@ def get_frontend_base_url() -> str:
 
 def get_logo_url() -> str:
     return f"{get_frontend_base_url()}/logo.png"
+
+
+def format_email_money(amount, *, currency: str = "GBP") -> str:
+    """Format a major-unit amount for customer emails, e.g. £78.00."""
+    try:
+        value = Decimal(str(amount or 0)).quantize(Decimal("0.01"))
+    except Exception:
+        value = Decimal("0.00")
+    code = (currency or "GBP").strip().upper()
+    if code == "GBP":
+        return f"£{value:.2f}"
+    return f"{code} {value:.2f}"
+
+
+def format_email_datetime(when: datetime | None = None) -> str:
+    """Human-readable local datetime for emails, e.g. 28 Jul 2026, 11:20 AM."""
+    moment = when or timezone.now()
+    if timezone.is_aware(moment):
+        moment = timezone.localtime(moment)
+    hour_12 = moment.strftime("%I").lstrip("0") or "0"
+    ampm = moment.strftime("%p")
+    return f"{moment.strftime('%d %b %Y')}, {hour_12}:{moment.strftime('%M')} {ampm}"
 
 
 def normalize_email_url(url: str) -> str:
@@ -70,6 +95,13 @@ def render_email_html(
     logo_url = escape(get_logo_url())
     site_url = escape(get_frontend_base_url())
     safe_footer = escape(footer_tagline)
+    try:
+        from core.mail_credentials import resolve_support_email
+
+        support_email = resolve_support_email()
+    except Exception:
+        support_email = "support@flyoci.com"
+    safe_support = escape(support_email)
 
     cta_block = ""
     if cta_label and cta_url:
@@ -92,7 +124,7 @@ def render_email_html(
         <tr>
           <td style="background:linear-gradient(135deg,#041020 0%,#1c69dd 100%);padding:28px 40px;text-align:center;">
             <a href="{site_url}" style="text-decoration:none;display:inline-block;">
-              <img src="{logo_url}" alt="FlyOCI" width="140" style="height:auto;max-height:44px;display:block;margin:0 auto;" />
+              <img src="{logo_url}" alt="FlyOCI" width="160" height="48" style="height:48px;width:auto;max-width:180px;display:block;margin:0 auto;border:0;outline:none;" />
             </a>
           </td>
         </tr>
@@ -115,7 +147,7 @@ def render_email_html(
             <p style="margin:0 0 6px;font-size:13px;color:#486581;font-weight:600;">FlyOCI · {safe_footer}</p>
             <p style="margin:0 0 6px;font-size:12px;color:#627d98;">Not affiliated with any government authority.</p>
             <p style="margin:0;font-size:12px;color:#627d98;">
-              <a href="mailto:support@flyoci.com" style="color:#1c69dd;text-decoration:none;">support@flyoci.com</a>
+              <a href="mailto:{safe_support}" style="color:#1c69dd;text-decoration:none;">{safe_support}</a>
               &nbsp;·&nbsp;
               <a href="{site_url}" style="color:#1c69dd;text-decoration:none;">flyoci.com</a>
             </p>

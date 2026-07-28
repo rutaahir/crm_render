@@ -124,6 +124,14 @@ class FlexibleApplicationJWTAuthentication(JWTAuthentication):
 
 
 class StaffRolePermission(permissions.BasePermission):
+    """
+    Staff access gate.
+
+    Prefer view.required_module (checked via role/staff permission matrix).
+    Fall back to view.allowed_staff_roles for legacy endpoints.
+    Admin always has access.
+    """
+
     message = "Access denied for your role"
 
     def has_permission(self, request, view):
@@ -131,18 +139,35 @@ class StaffRolePermission(permissions.BasePermission):
         if not user or not isinstance(user, StaffUser):
             return False
 
+        role = (getattr(user, "role", "") or "").strip().lower()
+        if role == "admin":
+            return True
+
+        required_module = getattr(view, "required_module", None) or getattr(view, "required_staff_module", None)
+        required_modules = getattr(view, "required_modules", None)
+        if required_modules or required_module:
+            from core.admin_console_api import staff_can_access_module
+
+            keys = []
+            if required_modules:
+                keys.extend([str(k) for k in required_modules if k])
+            if required_module:
+                keys.append(str(required_module))
+            return any(staff_can_access_module(user, key) for key in keys)
+
         allowed_roles = getattr(view, "allowed_staff_roles", None)
         if not allowed_roles:
             return True
 
-        if user.role in set(allowed_roles):
+        allowed = {str(r).strip().lower() for r in allowed_roles}
+        if role in allowed:
             return True
 
         # Multi-role console views also accept dynamically defined roles.
         if len(allowed_roles) > 1:
             from core.models import ConsoleRoleDefinition
 
-            if ConsoleRoleDefinition.objects.filter(slug=user.role).exists():
+            if ConsoleRoleDefinition.objects.filter(slug=user.role, is_active=True).exists():
                 return True
 
         return False
@@ -155,7 +180,7 @@ def staff_roles_required(*roles):
         @wraps(view_func)
         def _wrapped(view_instance, request, *args, **kwargs):
             user = getattr(request, "user", None)
-            if not user or not isinstance(user, StaffUser) or user.role not in set(roles):
+            if not user or not isinstance(user, StaffUser):
                 return Response(
                     {
                         "status": "error",
@@ -166,7 +191,19 @@ def staff_roles_required(*roles):
                     },
                     status=status.HTTP_403_FORBIDDEN,
                 )
-            return view_func(view_instance, request, *args, **kwargs)
+            role = (getattr(user, "role", "") or "").strip().lower()
+            if role == "admin" or role in {str(r).strip().lower() for r in roles}:
+                return view_func(view_instance, request, *args, **kwargs)
+            return Response(
+                {
+                    "status": "error",
+                    "error": {
+                        "code": "FORBIDDEN",
+                        "message": "Access denied for your role",
+                    },
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         return _wrapped
 

@@ -85,9 +85,10 @@ class AdminCategoryListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "categories"
 
     def get(self, request):
-        # Document Audit is a service flow, not a browsable catalog category.
+        # Assessment is a service flow, not a browsable catalog category.
         rows = (
             Category.objects.exclude(slug="audit")
             .all()
@@ -105,7 +106,7 @@ class AdminCategoryListCreateAPIView(APIView):
             return api_error({"slug": ["Slug is required."]}, error_code="VALIDATION_ERROR")
         if slug == "audit":
             return api_error(
-                {"slug": ["Document Audit is not a category. Create it as a service instead."]},
+                {"slug": ["Assessment is not a category. Create it as a service instead."]},
                 error_code="VALIDATION_ERROR",
             )
         if Category.objects.filter(slug=slug).exists():
@@ -136,6 +137,7 @@ class AdminCategoryReorderAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "categories"
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
@@ -176,6 +178,7 @@ class AdminCategoryDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "categories"
 
     def patch(self, request, category_id: int):
         row = Category.objects.filter(id=category_id).first()
@@ -225,6 +228,7 @@ class AdminServiceFeePlanListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "services"
 
     def get(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).first()
@@ -287,6 +291,7 @@ class AdminServiceFeePlanDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "services"
 
     def patch(self, request, service_id: int, plan_id: int):
         row = FeePlan.objects.filter(id=plan_id, service_id=service_id).select_related("service").first()

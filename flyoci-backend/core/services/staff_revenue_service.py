@@ -1,9 +1,8 @@
 """
 Attribute realized revenue to staff based on the latest task assignment per application.
 """
-import calendar
 from collections import defaultdict
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db.models import Q
@@ -21,6 +20,76 @@ def full_payment_amount_major(app: Application) -> Decimal:
         service_total = Decimal("0")
     audit_credit = Decimal(app.audit_credit_pence or 0) / Decimal("100")
     return max(service_total - audit_credit, Decimal("0"))
+
+
+def paid_order_application_ids() -> set[int]:
+    """Application IDs that already have at least one paid Order (avoid double-counting full payments)."""
+    return set(
+        Order.objects.filter(order_status="paid", application_id__isnull=False).values_list(
+            "application_id", flat=True
+        )
+    )
+
+
+def format_day_chart_label(value: date) -> str:
+    """Unique short day label for charts (avoids Mon/Mon collisions across weeks)."""
+    return value.strftime("%d %b")
+
+
+def format_month_chart_label(value: date) -> str:
+    """Unique month label including year (avoids Jan/Jan across year boundaries)."""
+    return value.strftime("%b %y")
+
+
+def build_service_revenue_breakdown(
+    service_amounts: dict[str, Decimal | float],
+    *,
+    top_n: int = 4,
+) -> list[dict]:
+    """Top services by amount, with a single Other bucket so pie shares stay distinct and sum sensibly."""
+    normalized: list[tuple[str, float]] = []
+    for name, amount in service_amounts.items():
+        value = float(amount or 0)
+        if value <= 0:
+            continue
+        label = (name or "Other").strip() or "Other"
+        normalized.append((label, value))
+
+    if not normalized:
+        return []
+
+    # Merge duplicate labels (case-insensitive) so pie slices don't overlap by name.
+    merged: dict[str, float] = {}
+    display_name: dict[str, str] = {}
+    for label, value in normalized:
+        key = label.casefold()
+        merged[key] = merged.get(key, 0.0) + value
+        display_name.setdefault(key, label)
+
+    ranked = sorted(
+        ((display_name[k], v) for k, v in merged.items()),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    top = ranked[:top_n]
+    rest = ranked[top_n:]
+    other_total = sum(amount for _, amount in rest)
+    rows = list(top)
+    if other_total > 0:
+        rows.append(("Other", other_total))
+
+    service_total = sum(amount for _, amount in rows)
+    breakdown = []
+    for service_name, service_amount in rows:
+        share = round((service_amount / service_total) * 100, 1) if service_total else 0
+        breakdown.append(
+            {
+                "name": service_name,
+                "value": share,
+                "amount": round(service_amount, 2),
+            }
+        )
+    return breakdown
 
 
 def build_application_staff_attribution() -> dict[int, int]:
@@ -59,6 +128,7 @@ def calculate_staff_revenue_metrics(
       paid_cases_total, paid_cases_window
     """
     attribution = build_application_staff_attribution()
+    order_app_ids = paid_order_application_ids()
     window_start = None
     if window_days is not None:
         window_start = timezone.now() - timezone.timedelta(days=window_days)
@@ -128,6 +198,9 @@ def calculate_staff_revenue_metrics(
         payment_confirmed_at__isnull=False,
     )
     for app in full_apps:
+        # Paid Order already counted this application — skip overlapping full payment.
+        if app.id in order_app_ids:
+            continue
         amount = full_payment_amount_major(app)
         staff_id = attribution.get(app.id)
         credit(staff_id, amount, (app.payment_confirmed_at, app.id), "full_revenue")
@@ -148,7 +221,10 @@ def calculate_staff_revenue_metrics(
         "window_days": window_days,
         "unattributed_revenue_total": float(unattributed["revenue_total"]),
         "unattributed_revenue_window": float(unattributed["revenue_window"]),
-        "attribution_note": "Revenue is credited to the staff member on the latest assigned task for each application.",
+        "attribution_note": (
+            "Revenue is credited to the staff member on the latest assigned task for each application. "
+            "Paid orders are preferred over duplicate full-payment rows."
+        ),
     }
     return formatted, summary
 
@@ -156,6 +232,7 @@ def calculate_staff_revenue_metrics(
 def _collect_staff_payment_events(staff_id: int) -> list[tuple]:
     """Return (paid_at, amount, bucket, service_name, application_id) for one staff member."""
     attribution = build_application_staff_attribution()
+    order_app_ids = paid_order_application_ids()
     events = []
 
     paid_orders = Order.objects.filter(order_status="paid").select_related("application", "application__service")
@@ -181,7 +258,7 @@ def _collect_staff_payment_events(staff_id: int) -> list[tuple]:
             continue
         amount = Decimal(app.audit_fee_pence or 0) / Decimal("100")
         if amount > 0 and app.audit_fee_paid_at:
-            events.append((app.audit_fee_paid_at, amount, "audit_revenue", "Audit Fee", app.id))
+            events.append((app.audit_fee_paid_at, amount, "audit_revenue", "Assessment Fee", app.id))
 
     full_apps = Application.objects.select_related("service").filter(
         ~Q(case_type="evisa"),
@@ -191,6 +268,8 @@ def _collect_staff_payment_events(staff_id: int) -> list[tuple]:
     )
     for app in full_apps:
         if attribution.get(app.id) != staff_id:
+            continue
+        if app.id in order_app_ids:
             continue
         amount = full_payment_amount_major(app)
         service_name = getattr(getattr(app, "service", None), "service_name", "") or "Other"
@@ -263,7 +342,8 @@ def calculate_staff_revenue_dashboard(staff_id: int, *, window_days: int = 30) -
         expected = round(sum(window) / len(window), 2) if window else 0.0
         daily_revenue.append(
             {
-                "day": date_value.strftime("%a"),
+                "day": format_day_chart_label(date_value),
+                "day_key": date_value.isoformat(),
                 "actual": actual,
                 "expected": expected,
             }
@@ -271,20 +351,12 @@ def calculate_staff_revenue_dashboard(staff_id: int, *, window_days: int = 30) -
 
     monthly_revenue = [
         {
-            "month": calendar.month_abbr[m.month],
+            "month": format_month_chart_label(m),
+            "month_key": m.isoformat(),
             "revenue": round(monthly_map.get(m, 0.0), 2),
         }
         for m in month_starts
     ]
-
-    service_total = sum(service_amounts.values())
-    sorted_services = sorted(service_amounts.items(), key=lambda item: item[1], reverse=True)
-    service_revenue_breakdown = []
-    for service_name, service_amount in sorted_services[:4]:
-        share = round((float(service_amount) / float(service_total)) * 100, 1) if service_total else 0
-        service_revenue_breakdown.append(
-            {"name": service_name, "value": share, "amount": float(service_amount)}
-        )
 
     return {
         "kpi_snapshot": {
@@ -299,6 +371,9 @@ def calculate_staff_revenue_dashboard(staff_id: int, *, window_days: int = 30) -
         },
         "daily_revenue": daily_revenue,
         "monthly_revenue": monthly_revenue,
-        "service_revenue_breakdown": service_revenue_breakdown,
-        "attribution_note": "Revenue credited to you from cases where you are on the latest assigned task.",
+        "service_revenue_breakdown": build_service_revenue_breakdown(service_amounts),
+        "attribution_note": (
+            "Revenue credited to you from cases where you are on the latest assigned task. "
+            "Paid orders are preferred over duplicate full-payment rows."
+        ),
     }

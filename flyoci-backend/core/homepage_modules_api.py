@@ -8,7 +8,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from core.auth import StaffJWTAuthentication, StaffRolePermission
-from core.models import HomepageModule
+from core.models import HomepageModule, HomepageSettings
 from core.views import api_error, api_success
 
 # Stable catalog of homepage sections. Order here is the default seed order.
@@ -17,7 +17,7 @@ DEFAULT_HOMEPAGE_MODULES = [
     {"key": "what_we_do", "label": "What We Do"},
     {"key": "category_services", "label": "Category Services"},
     {"key": "origin_countries", "label": "Origin Countries"},
-    {"key": "document_audit", "label": "Document Audit Promo"},
+    {"key": "document_audit", "label": "Assessment Promo"},
     {"key": "how_it_works", "label": "How It Works"},
     {"key": "pricing", "label": "Pricing"},
     {"key": "trust_features", "label": "Trust Features"},
@@ -90,6 +90,7 @@ class AdminHomepageModuleListAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "homepage"
 
     def get(self, request):
         rows = ensure_homepage_modules_seeded()
@@ -103,6 +104,7 @@ class AdminHomepageModuleReorderAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "homepage"
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
@@ -144,10 +146,93 @@ class AdminHomepageModuleReorderAPIView(APIView):
         )
 
 
+def homepage_settings_payload(row: HomepageSettings) -> dict:
+    return {
+        "pricing_preview_count": int(row.pricing_preview_count or 6),
+        "pricing_title": (row.pricing_title or "").strip() or "Our services & fees",
+        "pricing_subtitle": (row.pricing_subtitle or "").strip()
+        or "Transparent pricing, clearly separated from government fees where they apply.",
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def ensure_homepage_settings() -> HomepageSettings:
+    row, _ = HomepageSettings.objects.get_or_create(
+        id=1,
+        defaults={
+            "pricing_preview_count": 6,
+            "pricing_title": "Our services & fees",
+            "pricing_subtitle": "Transparent pricing, clearly separated from government fees where they apply.",
+        },
+    )
+    return row
+
+
+class PublicHomepageSettingsAPIView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        row = ensure_homepage_settings()
+        return api_success("Homepage settings loaded.", {"settings": homepage_settings_payload(row)})
+
+
+class AdminHomepageSettingsAPIView(APIView):
+    authentication_classes = [StaffJWTAuthentication]
+    permission_classes = [StaffRolePermission]
+    allowed_staff_roles = ["admin"]
+    required_module = "homepage"
+
+    def get(self, request):
+        row = ensure_homepage_settings()
+        return api_success("Homepage settings loaded.", {"settings": homepage_settings_payload(row)})
+
+    def patch(self, request):
+        row = ensure_homepage_settings()
+        data = request.data if isinstance(request.data, dict) else {}
+        update_fields = ["updated_at"]
+
+        if "pricing_preview_count" in data and data.get("pricing_preview_count") is not None:
+            try:
+                count = int(data.get("pricing_preview_count"))
+            except (TypeError, ValueError):
+                return api_error(
+                    {"pricing_preview_count": ["Must be an integer between 1 and 24."]},
+                    error_code="VALIDATION_ERROR",
+                )
+            if count < 1 or count > 24:
+                return api_error(
+                    {"pricing_preview_count": ["Must be an integer between 1 and 24."]},
+                    error_code="VALIDATION_ERROR",
+                )
+            row.pricing_preview_count = count
+            update_fields.append("pricing_preview_count")
+
+        if "pricing_title" in data:
+            title = str(data.get("pricing_title") or "").strip()
+            row.pricing_title = (title or "Our services & fees")[:160]
+            update_fields.append("pricing_title")
+
+        if "pricing_subtitle" in data:
+            subtitle = str(data.get("pricing_subtitle") or "").strip()
+            row.pricing_subtitle = (
+                subtitle
+                or "Transparent pricing, clearly separated from government fees where they apply."
+            )[:320]
+            update_fields.append("pricing_subtitle")
+
+        row.save(update_fields=list(dict.fromkeys(update_fields)))
+        return api_success(
+            "Homepage settings updated.",
+            {"settings": homepage_settings_payload(row)},
+        )
+
+
 class AdminHomepageModuleDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "homepage"
 
     def patch(self, request, module_id: int):
         row = HomepageModule.objects.filter(id=module_id).first()

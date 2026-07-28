@@ -13,9 +13,8 @@ TERMINAL_STATUSES = {"completed", "approved", "rejected", "dispatched"}
 TERMINAL_KANBAN = {"DELIVERED"}
 KANBAN_PROGRESSION = [
     "NEW_LEAD",
-    "PASSPORT_QUOTE_PENDING",
-    "AUDIT_PENDING",
-    "AUDIT_COMPLETED",
+    "ASSESSMENT_PENDING",
+    "ASSESSMENT_COMPLETED",
     "DOCUMENTS_REQUIRED",
     "PAYMENT_PENDING",
     "DOCUMENT_UPLOAD_PENDING",
@@ -38,6 +37,19 @@ def _normalized_app_state(application: Application) -> dict[str, str]:
 def _kanban_at_or_past(kanban: str, threshold: str) -> bool:
     normalized = (kanban or "").strip().upper()
     target = (threshold or "").strip().upper()
+    # Legacy column aliases.
+    if normalized == "PASSPORT_QUOTE_PENDING":
+        normalized = "PAYMENT_PENDING"
+    if target == "PASSPORT_QUOTE_PENDING":
+        target = "PAYMENT_PENDING"
+    if normalized == "AUDIT_PENDING":
+        normalized = "ASSESSMENT_PENDING"
+    if target == "AUDIT_PENDING":
+        target = "ASSESSMENT_PENDING"
+    if normalized == "AUDIT_COMPLETED":
+        normalized = "ASSESSMENT_COMPLETED"
+    if target == "AUDIT_COMPLETED":
+        target = "ASSESSMENT_COMPLETED"
     if not normalized or not target:
         return False
     try:

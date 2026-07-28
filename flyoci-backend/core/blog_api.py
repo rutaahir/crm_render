@@ -249,6 +249,7 @@ class AdminBlogCategoryListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "blog"
 
     def get(self, request):
         rows = BlogCategory.objects.all().order_by("display_order", "name")
@@ -279,6 +280,7 @@ class AdminBlogCategoryDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "blog"
 
     def patch(self, request, category_id: int):
         row = BlogCategory.objects.filter(id=category_id).first()
@@ -320,6 +322,7 @@ class AdminBlogPostListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "blog"
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request):
@@ -363,6 +366,7 @@ class AdminBlogPostDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "blog"
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request, post_id: int):

@@ -316,6 +316,7 @@ class AdminRolesOverviewAPIView(APIView):
     permission_classes = [StaffRolePermission]
 
     allowed_staff_roles = ["admin", "ops_manager"]
+    required_module = "roles"
 
 
 
@@ -458,6 +459,7 @@ class AdminPermissionsMatrixAPIView(APIView):
     permission_classes = [StaffRolePermission]
 
     allowed_staff_roles = ["admin", "ops_manager"]
+    required_module = "permissions"
 
 
 
@@ -812,7 +814,8 @@ class AdminNotificationPreferencesAPIView(APIView):
 
     permission_classes = [StaffRolePermission]
 
-    allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+    # Any authenticated staff may read/update their own notification prefs.
+    allowed_staff_roles = []
 
 
 
@@ -914,7 +917,8 @@ class AdminNotificationPreferencesAPIView(APIView):
 class AdminMyPermissionsAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
-    allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+    # Any authenticated staff (including custom roles) must load their own module map.
+    allowed_staff_roles = []
 
     def get(self, request):
         staff = request.user

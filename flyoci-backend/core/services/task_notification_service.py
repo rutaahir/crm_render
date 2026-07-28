@@ -21,7 +21,7 @@ TASK_ACTIVITY_ALERT_TYPE = "task_activity"
 TASK_ASSIGNED_ALERT_TYPE = "task_assigned"
 
 TASK_TYPE_LABELS = {
-    "audit": "Audit",
+    "audit": "Assessment",
     "document_review": "Document Review",
     "form_filling": "Form Filling",
     "form_review": "Form Review",

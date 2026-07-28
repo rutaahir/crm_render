@@ -81,7 +81,12 @@ def send_tracked_email(
         return 0
 
     resolved_fail_silently = settings.DEBUG if fail_silently is None else fail_silently
-    resolved_from = from_email or getattr(settings, "DEFAULT_FROM_EMAIL", None)
+    try:
+        from core.mail_credentials import resolve_default_from_email
+
+        resolved_from = from_email or resolve_default_from_email() or getattr(settings, "DEFAULT_FROM_EMAIL", None)
+    except Exception:
+        resolved_from = from_email or getattr(settings, "DEFAULT_FROM_EMAIL", None)
     delivered_total = 0
 
     for recipient in recipients:

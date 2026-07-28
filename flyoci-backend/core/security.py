@@ -188,3 +188,99 @@ class AntiScrapingMiddleware:
 
         response = self.get_response(request)
         return response
+
+# Public marketing assets only — never encrypted docs / easyfly private files.
+PUBLIC_MEDIA_PREFIXES = (
+    "origin-countries/",
+    "blog/",
+)
+
+# Paths that must never be browsed or listed.
+BLOCKED_PATH_PREFIXES = (
+    "/uploads/",
+    "/media/encrypted/",
+    "/media/easyfly/",
+    "/.git/",
+    "/.env",
+    "/__pycache__/",
+    "/node_modules/",
+)
+
+
+def safe_exception_handler(exc, context):
+    """Use DRF handler but never leak filesystem paths or traceback details."""
+    from rest_framework.views import exception_handler
+
+    response = exception_handler(exc, context)
+    if response is None:
+        return None
+    if response.status_code >= 500:
+        response.data = {"detail": "Server error."}
+    return response
+
+
+class FileAccessGuardMiddleware:
+    """
+    Block directory listing, path traversal, raw upload trees, and API root discovery.
+    Documents are only available via authenticated document APIs — never by browsing folders.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request: HttpRequest):
+        path = (request.path or "").replace("\\", "/")
+        lower = path.lower()
+
+        if ".." in path or "%2e%2e" in lower or "\x00" in path:
+            from django.http import JsonResponse
+
+            return JsonResponse({"error": "Not found."}, status=404)
+
+        for prefix in BLOCKED_PATH_PREFIXES:
+            if lower.startswith(prefix) or lower == prefix.rstrip("/"):
+                from django.http import JsonResponse
+
+                return JsonResponse({"error": "Not found."}, status=404)
+
+        # Never allow media folder browsing (with or without trailing slash).
+        if lower in {"/media", "/media/"} or (lower.startswith("/media/") and path.endswith("/")):
+            from django.http import JsonResponse
+
+            return JsonResponse({"error": "Not found."}, status=404)
+
+        if lower in {
+            "/api",
+            "/api/",
+            "/api/docs",
+            "/api/docs/",
+            "/api/schema",
+            "/api/schema/",
+            "/api/redoc",
+            "/api/redoc/",
+            "/api/swagger",
+            "/api/swagger/",
+            "/api/swagger-ui",
+            "/api/swagger-ui/",
+            "/docs",
+            "/docs/",
+            "/schema",
+            "/schema/",
+            "/redoc",
+            "/redoc/",
+            "/swagger",
+            "/swagger/",
+        }:
+            from django.http import JsonResponse
+
+            return JsonResponse({"error": "Not found."}, status=404)
+
+        response = self.get_response(request)
+        # DEBUG technical 404 pages list every URL pattern — never expose that.
+        if response.status_code == 404:
+            content_type = (response.get("Content-Type") or "").lower()
+            if "text/html" in content_type:
+                from django.http import JsonResponse
+
+                return JsonResponse({"error": "Not found."}, status=404)
+        return response

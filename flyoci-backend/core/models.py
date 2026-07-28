@@ -78,14 +78,38 @@ class Category(models.Model):
 
 class Service(models.Model):
     SERVICE_TYPE_CHOICES = [
-        ('new_oci', 'New OCI Card'),
-        ('oci_renewal', 'OCI Renewal / Transfer'),
-        ('oci_update', 'OCI Update (Gratis)'),
-        ('apostille', 'Apostille Services'),
-        ('evisa_1year', 'e-Visa 1 Year'),
-        ('evisa_5year', 'e-Visa 5 Year'),
-        ('passport_renewal', 'Passport Renewal'),
-        ('document_audit', 'Document Audit'),
+        # OCI
+        ("new_oci", "New OCI"),
+        ("oci_renewal", "OCI Renewal"),
+        ("oci_update", "OCI Update (Gratis)"),
+        ("oci_link_passport", "OCI link current passport"),
+        ("oci_through_spouse", "OCI through spouse"),
+        ("e_oci", "e-OCI"),
+        ("oci_surrender_bundle", "Surrender and OCI bundle"),
+        # Indian Passport
+        ("passport_services", "Passport services"),
+        ("passport_renewal", "Passport renewal"),
+        ("birth_reg_minor_passport", "Birth registration and minor passport"),
+        ("surrender_indian_passport", "Surrender of Indian passport"),
+        ("police_clearance", "Police clearance certificate"),
+        # Indian Visa
+        ("evisa_30days", "30 days e-Visa"),
+        ("evisa_1year", "1 year e-Visa"),
+        ("evisa_5year", "5 year e-Visa"),
+        ("evisa_business", "Business e-Visa"),
+        ("evisa_medical", "Medical e-Visa"),
+        # Apostille
+        ("apostille", "Apostille Services"),
+        ("apostille_marriage", "Marriage certificate"),
+        ("apostille_birth", "Birth certificate"),
+        ("apostille_death", "Death certificate"),
+        # Others
+        ("uk_passport_renewal", "UK passport renewal"),
+        ("morocco_turkey_evisa", "Morocco or Turkey e-Visa"),
+        ("express_file", "Express file"),
+        # Uncategorized / legacy workflows
+        ("pan_card", "PAN CARD SERVICE"),
+        ("document_audit", "Assessment"),
     ]
 
     # Production MySQL `services.id` is INT (not BIGINT). Keep AutoField so FKs match.
@@ -111,6 +135,11 @@ class Service(models.Model):
     )
     processing_time_days = models.IntegerField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
+    show_on_homepage = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="Include this service in the homepage pricing teaser (limited by homepage preview count).",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -124,16 +153,24 @@ class Service(models.Model):
 
     @staticmethod
     def category_slug_for_service_type(service_type: str) -> str | None:
-        """Map service_type → category slug. Document Audit is a service, not a category."""
+        """Map service_type → category slug. Assessment / PAN stay uncategorized."""
         key = (service_type or "").strip().lower()
-        if key == "document_audit":
-            return None
-        if key == "apostille":
+        if key in {"document_audit", "pan_card"}:
+            return "oci" if key == "document_audit" else None
+        if key == "apostille" or key.startswith("apostille_"):
             return "apostille"
-        if key == "passport_renewal":
+        if key in {
+            "passport_renewal",
+            "passport_services",
+            "birth_reg_minor_passport",
+            "surrender_indian_passport",
+            "police_clearance",
+        }:
             return "passport"
-        if key.startswith("evisa"):
+        if key.startswith("evisa") or key == "morocco_turkey_evisa":
             return "evisa"
+        if key in {"uk_passport_renewal", "express_file", "express"}:
+            return "other"
         if "oci" in key:
             return "oci"
         return "other"
@@ -151,18 +188,7 @@ class Service(models.Model):
         return plans.filter(is_active=True).order_by("display_order", "id").first()
 
     def save(self, *args, **kwargs):
-        if self.category_id is None:
-            slug = self.category_slug_for_service_type(self.service_type)
-            if slug:
-                category = Category.objects.filter(slug=slug).first()
-                if category is None:
-                    category = Category.objects.create(
-                        name=slug.replace("_", " ").title(),
-                        slug=slug,
-                        display_order=999,
-                        is_active=True,
-                    )
-                self.category = category
+        # Category is optional — do not auto-assign from service_type.
         super().save(*args, **kwargs)
 
 
@@ -272,7 +298,7 @@ class OriginCountryVisaOption(models.Model):
     )
     service = models.ForeignKey(
         Service,
-        on_delete=models.PROTECT,
+        on_delete=models.CASCADE,
         related_name="origin_country_visa_options",
     )
     label = models.CharField(max_length=160)
@@ -320,6 +346,98 @@ class HomepageModule(models.Model):
 
     def __str__(self):
         return f"{self.label} ({self.key})"
+
+
+class HomepageSettings(models.Model):
+    """Singleton homepage content settings (id=1)."""
+
+    pricing_preview_count = models.PositiveIntegerField(
+        default=6,
+        help_text="How many service fee cards to show on the homepage pricing teaser.",
+    )
+    pricing_title = models.CharField(
+        max_length=160,
+        blank=True,
+        default="Our services & fees",
+    )
+    pricing_subtitle = models.CharField(
+        max_length=320,
+        blank=True,
+        default="Transparent pricing, clearly separated from government fees where they apply.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "homepage_settings"
+        verbose_name = "Homepage settings"
+        verbose_name_plural = "Homepage settings"
+
+    def __str__(self):
+        return "Homepage settings"
+
+    @classmethod
+    def get_solo(cls):
+        row, _ = cls.objects.get_or_create(
+            id=1,
+            defaults={
+                "pricing_preview_count": 6,
+                "pricing_title": "Our services & fees",
+                "pricing_subtitle": "Transparent pricing, clearly separated from government fees where they apply.",
+            },
+        )
+        return row
+
+
+class MailCredential(models.Model):
+    """SMTP mailbox credentials managed from admin (password stored encrypted)."""
+
+    ROUTING_SUPPORT = "support"
+    ROUTING_CHOICES = [
+        (ROUTING_SUPPORT, "Support"),
+    ]
+
+    label = models.CharField(max_length=120, blank=True, default="")
+    email = models.EmailField(db_index=True)
+    smtp_host = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Leave blank to use EMAIL_HOST from the server environment.",
+    )
+    smtp_port = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Leave blank to use EMAIL_PORT. 465 = SSL, 587 = STARTTLS.",
+    )
+    password_encrypted = models.TextField(blank=True, default="")
+    routing_key = models.CharField(
+        max_length=40,
+        choices=ROUTING_CHOICES,
+        default=ROUTING_SUPPORT,
+        db_index=True,
+    )
+    is_default = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="Use for outgoing mail (default sender).",
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "mail_credentials"
+        verbose_name = "Mail credential"
+        verbose_name_plural = "Mail credentials"
+        ordering = ["-is_default", "label", "email", "id"]
+
+    def __str__(self):
+        name = (self.label or "").strip() or self.email
+        return f"{name} ({self.routing_key})"
+
+    @property
+    def has_password(self) -> bool:
+        return bool((self.password_encrypted or "").strip())
 
 
 class DocumentRequirement(models.Model):
@@ -389,6 +507,7 @@ class ServiceQuestion(models.Model):
         ("single", "Single choice"),
         ("yes_no", "Yes / No"),
         ("text", "Free text"),
+        ("country", "Country → State"),
     ]
 
     service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="questions")
@@ -402,6 +521,17 @@ class ServiceQuestion(models.Model):
         default=list,
         blank=True,
         help_text="List of option strings for single/yes_no questions.",
+    )
+    depends_on_code = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Parent question code (e.g. country). When set, this question is shown after the parent is answered.",
+    )
+    options_by_answer = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text='Cascading choices: map parent answer → list of options, e.g. {"United Kingdom": ["England", "Scotland"]}.',
     )
     help_text = models.CharField(max_length=512, blank=True, default="")
     is_required = models.BooleanField(default=True)
@@ -518,7 +648,7 @@ class CountryServiceOffering(models.Model):
     """Per-country pricing/timing for a catalog Service."""
 
     country = models.ForeignKey(Country, on_delete=models.CASCADE, related_name="service_offerings")
-    service = models.ForeignKey(Service, on_delete=models.PROTECT, related_name="country_offerings")
+    service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="country_offerings")
     govt_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     service_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     processing_time = models.CharField(max_length=64, blank=True, default="")
@@ -549,7 +679,7 @@ class CityServiceOffering(models.Model):
     """Optional city-level override of country offering fees/timing."""
 
     city = models.ForeignKey(City, on_delete=models.CASCADE, related_name="service_offerings")
-    service = models.ForeignKey(Service, on_delete=models.PROTECT, related_name="city_offerings")
+    service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="city_offerings")
     govt_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     service_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     processing_time = models.CharField(max_length=64, blank=True, default="")
@@ -625,7 +755,7 @@ class Application(models.Model):
         ('email_confirmed', 'Email Confirmed'),
         ('payment_pending', 'Payment Pending'),
         ('paid', 'Payment Confirmed'),
-        ('audit_pending', 'Audit Pending'),
+        ('audit_pending', 'Assessment Pending'),
         ('docs_received', 'Documents Received'),
         ('initial_review', 'Initial Review'),
         ('in_preparation', 'In Preparation'),
@@ -637,7 +767,7 @@ class Application(models.Model):
 
     STATUS_CHOICES = [
         ('draft', 'Draft'),
-        ('audit_pending', 'Audit Pending'),
+        ('audit_pending', 'Assessment Pending'),
         ('pending_quote', 'Pending Quote'),
         ('quoted', 'Quoted'),
         ('submitted', 'Submitted'),
@@ -664,7 +794,14 @@ class Application(models.Model):
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='applications')
-    service = models.ForeignKey(Service, on_delete=models.PROTECT, related_name='applications')
+    service = models.ForeignKey(
+        Service,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='applications',
+        help_text="Catalog service. Null if the service was deleted from the admin catalog.",
+    )
     case_type = models.CharField(max_length=20, choices=CASE_TYPE_CHOICES, default='oci')
     file_number = models.CharField(max_length=30, unique=True, null=True, blank=True)
     current_stage = models.CharField(max_length=40, choices=STAGE_CHOICES, default='registered')
@@ -803,6 +940,65 @@ class Document(models.Model):
 
     def __str__(self):
         return f"{self.document_type} - {self.application.reference_number}"
+
+
+class DocumentDeletionRequest(models.Model):
+    """User request to purge application documents after service completion."""
+
+    STATUS_PENDING = "pending"
+    STATUS_APPROVED = "approved"
+    STATUS_REJECTED = "rejected"
+    STATUS_EXECUTED = "executed"
+    STATUS_CANCELLED = "cancelled"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_REJECTED, "Rejected"),
+        (STATUS_EXECUTED, "Executed"),
+        (STATUS_CANCELLED, "Cancelled"),
+    ]
+    EXECUTED_BY_USER = "user"
+    EXECUTED_BY_STAFF = "staff"
+    EXECUTED_BY_CHOICES = [
+        (EXECUTED_BY_USER, "User"),
+        (EXECUTED_BY_STAFF, "Staff"),
+    ]
+
+    application = models.ForeignKey(
+        Application,
+        on_delete=models.CASCADE,
+        related_name="document_deletion_requests",
+    )
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="document_deletion_requests")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    reason = models.TextField(blank=True, default="")
+    reference_number = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    file_number = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    customer_email = models.EmailField(blank=True, default="", db_index=True)
+    service_name = models.CharField(max_length=255, blank=True, default="")
+    service_type = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    requested_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    # Stored as bigint id (no DB FK): staff_users.id is bigint while migration state
+    # still treats StaffUser PK as AutoField, which breaks MySQL FK creation.
+    reviewed_by_staff_id = models.PositiveBigIntegerField(null=True, blank=True, db_index=True)
+    reviewed_by_name = models.CharField(max_length=255, blank=True, default="")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_notes = models.TextField(blank=True, default="")
+    executed_at = models.DateTimeField(null=True, blank=True)
+    executed_by = models.CharField(max_length=20, choices=EXECUTED_BY_CHOICES, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "document_deletion_requests"
+        ordering = ["-requested_at", "-id"]
+        indexes = [
+            models.Index(fields=["status", "requested_at"]),
+            models.Index(fields=["service_type", "status"]),
+            models.Index(fields=["application", "status"]),
+        ]
+
+    def __str__(self):
+        return f"Doc delete {self.reference_number or self.application_id} ({self.status})"
 
 
 class AuditReport(models.Model):
@@ -1137,7 +1333,7 @@ class Lead(models.Model):
 
 class Task(models.Model):
     TASK_TYPE_CHOICES = [
-        ('audit', 'Audit'),
+        ('audit', 'Assessment'),
         ('document_review', 'Document Review'),
         ('form_filling', 'Form Filling'),
         ('form_review', 'Form Review'),
@@ -1339,7 +1535,7 @@ class Invoice(models.Model):
 
 class SLAPolicy(models.Model):
     STAGE_CHOICES = [
-        ('audit', 'Audit'),
+        ('audit', 'Assessment'),
         ('document_review', 'Document Review'),
         ('form_filling', 'Form Filling'),
         ('submission', 'Submission'),
@@ -1435,7 +1631,7 @@ class TeamPerformance(models.Model):
 class WorkflowStage(models.Model):
     STAGE_CHOICES = [
         ('new_lead', 'New Lead'),
-        ('audit_pending', 'Audit Pending'),
+        ('audit_pending', 'Assessment Pending'),
         ('audit_completed', 'Audit Completed'),
         ('docs_required', 'Docs Required'),
         ('payment_pending', 'Payment Pending'),

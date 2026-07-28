@@ -26,7 +26,7 @@ SERVICE_HREF_MAP = {
     "evisa_1year": "/indian-e-visa",
     "evisa_5year": "/indian-e-visa",
     "passport_renewal": "/services/passport-renewal",
-    "document_audit": "/document-audit",
+    "document_audit": "/dashboard/start",
 }
 
 ORIGIN_OPTION_PLAN_PREFIX = "origin_opt_"
@@ -461,6 +461,7 @@ class AdminOriginCountryListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "origin_countries"
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request):
@@ -492,6 +493,7 @@ class AdminOriginCountryReorderAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "origin_countries"
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
@@ -536,6 +538,7 @@ class AdminOriginCountryDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "origin_countries"
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request, country_id: int):

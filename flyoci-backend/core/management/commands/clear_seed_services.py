@@ -1,4 +1,4 @@
-"""Clear seeded catalog services and hide Document Audit as a category."""
+"""Clear seeded catalog services and hide Assessment as a category."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ class Command(BaseCommand):
             # Repoint any leftover services off the audit category, then remove/hide it.
             Service.objects.filter(category=cat).update(category=None)
             cat.is_active = False
-            cat.name = "Document Audit (hidden)"
+            cat.name = "Assessment (hidden)"
             cat.save(update_fields=["is_active", "name", "updated_at"])
             self.stdout.write(self.style.SUCCESS(f"Deactivated category {cat.slug!r} (id={cat.id})."))
 

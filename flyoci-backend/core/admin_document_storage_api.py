@@ -17,6 +17,7 @@ class AdminApplicationDocumentsListAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "docs"
 
     def get(self, request):
         applications = list_applications_with_documents()
@@ -28,6 +29,7 @@ class AdminApplicationDocumentsDeleteAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "docs"
 
     def delete(self, request, application_id: str):
         application = resolve_application_by_folder_id(application_id)

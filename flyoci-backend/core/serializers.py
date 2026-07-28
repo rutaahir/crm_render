@@ -549,6 +549,7 @@ class ServiceSerializer(serializers.ModelSerializer):
             "plans",
             "processing_time_days",
             "is_active",
+            "show_on_homepage",
             "created_at",
             "updated_at",
         ]
@@ -574,13 +575,30 @@ class ServiceSerializer(serializers.ModelSerializer):
 
 
 class ApplicationSerializer(serializers.ModelSerializer):
-    service_name = serializers.CharField(source="service.service_name", read_only=True)
-    service_type = serializers.CharField(source="service.service_type", read_only=True)
+    service_name = serializers.SerializerMethodField()
+    service_type = serializers.SerializerMethodField()
     kanban_stage = serializers.CharField(read_only=True)
     customer_name = serializers.SerializerMethodField()
     assigned_staff = serializers.SerializerMethodField()
     document_count = serializers.SerializerMethodField()
     latest_audit_id = serializers.SerializerMethodField()
+    is_express = serializers.SerializerMethodField()
+
+    def get_service_name(self, obj):
+        service = getattr(obj, "service", None)
+        if service is not None:
+            return service.service_name
+        return getattr(obj, "service_type", "") or ""
+
+    def get_service_type(self, obj):
+        service = getattr(obj, "service", None)
+        if service is not None:
+            return service.service_type
+        return getattr(obj, "service_type", "") or ""
+
+    def get_is_express(self, obj):
+        code = str(getattr(obj, "fee_plan_code", "") or "").strip().lower()
+        return code == "express" or code.startswith("express")
 
     def get_latest_audit_id(self, obj):
         latest = obj.audit_reports.order_by("-created_at").only("id").first()
@@ -645,6 +663,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "amount_due_pence",
             "fee_plan_code",
             "fee_plan_fee_pence",
+            "is_express",
             "quoted_fee",
             "quote_amount_pence",
             "quote_notes",
@@ -684,6 +703,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "amount_due_pence",
             "fee_plan_code",
             "fee_plan_fee_pence",
+            "is_express",
             "quoted_fee",
             "quote_amount_pence",
             "quote_notes",
@@ -967,6 +987,23 @@ class FullPaymentCreateOrderSerializer(serializers.Serializer):
 
 class FullPaymentSerializer(serializers.Serializer):
     reference_number = serializers.CharField(max_length=100)
+    stripe_session_id = serializers.CharField(max_length=255)
+
+
+class CartFullPaymentCreateOrderSerializer(serializers.Serializer):
+    reference_numbers = serializers.ListField(
+        child=serializers.CharField(max_length=100),
+        min_length=1,
+        max_length=20,
+    )
+
+
+class CartFullPaymentSerializer(serializers.Serializer):
+    reference_numbers = serializers.ListField(
+        child=serializers.CharField(max_length=100),
+        min_length=1,
+        max_length=20,
+    )
     stripe_session_id = serializers.CharField(max_length=255)
 
 

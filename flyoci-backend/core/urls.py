@@ -27,6 +27,13 @@ from core.admin_document_storage_api import (
     AdminApplicationDocumentsDeleteAPIView,
     AdminApplicationDocumentsListAPIView,
 )
+from core.document_deletion_api import (
+    AdminDocumentDeletionRequestApproveAPIView,
+    AdminDocumentDeletionRequestListAPIView,
+    AdminDocumentDeletionRequestRejectAPIView,
+    ApplicationDocumentDeletionExecuteAPIView,
+    ApplicationDocumentDeletionRequestAPIView,
+)
 from core.admin_console_crud import (
     AdminNotificationModuleDetailAPIView,
     AdminNotificationModulesAPIView,
@@ -58,6 +65,7 @@ from core.fee_category_api import (
     AdminServiceFeePlanDetailAPIView,
     AdminServiceFeePlanListCreateAPIView,
 )
+from core.geo_api import PublicGeoCountriesAPIView, PublicGeoCountryStatesAPIView
 from core.origin_countries_api import (
     AdminOriginCountryDetailAPIView,
     AdminOriginCountryListCreateAPIView,
@@ -85,7 +93,15 @@ from core.homepage_modules_api import (
     AdminHomepageModuleDetailAPIView,
     AdminHomepageModuleListAPIView,
     AdminHomepageModuleReorderAPIView,
+    AdminHomepageSettingsAPIView,
     PublicHomepageModulesAPIView,
+    PublicHomepageSettingsAPIView,
+)
+from core.mail_credentials_api import (
+    AdminMailCredentialDetailAPIView,
+    AdminMailCredentialListCreateAPIView,
+    AdminMailCredentialSetDefaultAPIView,
+    PublicSupportEmailAPIView,
 )
 from core.passport_extraction import extract_passport
 from core.views import (
@@ -165,6 +181,8 @@ from core.views import (
     FullPaymentCreateOrderAPIView,
     FullPaymentSelectPlanAPIView,
     FullPaymentVerifyAPIView,
+    CartFullPaymentCreateOrderAPIView,
+    CartFullPaymentVerifyAPIView,
     PublicFaqAPIView,
     PublicHomeAPIView,
     PublicPricingAPIView,
@@ -281,6 +299,18 @@ urlpatterns = [
     path("admin/blog/posts/", AdminBlogPostListCreateAPIView.as_view(), name="admin-blog-posts"),
     path("admin/blog/posts/<int:post_id>/", AdminBlogPostDetailAPIView.as_view(), name="admin-blog-post-detail"),
     path("admin/homepage-modules/", AdminHomepageModuleListAPIView.as_view(), name="admin-homepage-modules"),
+    path("admin/homepage-settings/", AdminHomepageSettingsAPIView.as_view(), name="admin-homepage-settings"),
+    path("admin/mail-credentials/", AdminMailCredentialListCreateAPIView.as_view(), name="admin-mail-credentials"),
+    path(
+        "admin/mail-credentials/<int:credential_id>/",
+        AdminMailCredentialDetailAPIView.as_view(),
+        name="admin-mail-credential-detail",
+    ),
+    path(
+        "admin/mail-credentials/<int:credential_id>/set-default/",
+        AdminMailCredentialSetDefaultAPIView.as_view(),
+        name="admin-mail-credential-set-default",
+    ),
     path(
         "admin/homepage-modules/reorder/",
         AdminHomepageModuleReorderAPIView.as_view(),
@@ -394,12 +424,37 @@ urlpatterns = [
     path("admin/documents/<int:document_id>/status/", AdminDocumentStatusAPIView.as_view(), name="admin-document-status"),
     path("admin/docs/", AdminApplicationDocumentsListAPIView.as_view(), name="admin-docs-list"),
     path("admin/docs/<str:application_id>/", AdminApplicationDocumentsDeleteAPIView.as_view(), name="admin-docs-delete"),
+    path(
+        "admin/document-deletion-requests/",
+        AdminDocumentDeletionRequestListAPIView.as_view(),
+        name="admin-document-deletion-requests",
+    ),
+    path(
+        "admin/document-deletion-requests/<int:request_id>/approve/",
+        AdminDocumentDeletionRequestApproveAPIView.as_view(),
+        name="admin-document-deletion-approve",
+    ),
+    path(
+        "admin/document-deletion-requests/<int:request_id>/reject/",
+        AdminDocumentDeletionRequestRejectAPIView.as_view(),
+        name="admin-document-deletion-reject",
+    ),
     path("applications/<str:reference_number>/", ApplicationDetailAPIView.as_view(), name="applications-detail"),
     path("applications/<str:reference_number>/resubmit-for-review/", ApplicationResubmitForReviewAPIView.as_view(), name="applications-resubmit-for-review"),
     path("applications/<str:reference_number>/status/", ApplicationStatusAPIView.as_view(), name="applications-status"),
     path("applications/<int:application_id>/messages/", ApplicationMessagesListAPIView.as_view(), name="applications-messages-list"),
     path("applications/<int:application_id>/messages/<str:msg_id>/read/", ApplicationMessageMarkReadAPIView.as_view(), name="applications-messages-read"),
     path("applications/<str:reference_number>/documents/", ApplicationDocumentsAPIView.as_view(), name="applications-documents"),
+    path(
+        "applications/<str:reference_number>/document-deletion-requests/",
+        ApplicationDocumentDeletionRequestAPIView.as_view(),
+        name="applications-document-deletion-requests",
+    ),
+    path(
+        "applications/<str:reference_number>/document-deletion-requests/<int:request_id>/execute/",
+        ApplicationDocumentDeletionExecuteAPIView.as_view(),
+        name="applications-document-deletion-execute",
+    ),
     path("apostille/pre-check/", ApostillePreCheckAPIView.as_view(), name="apostille-pre-check"),
     path("apostille/track/", ApostilleTrackPostAPIView.as_view(), name="apostille-track-post"),
     path("apostille/track/<str:reference_number>/", ApostilleTrackLegacyAPIView.as_view(), name="apostille-track-legacy"),
@@ -428,6 +483,8 @@ urlpatterns = [
     path("payment/full/create-order/", FullPaymentCreateOrderAPIView.as_view(), name="full-payment-create-order"),
     path("payment/full/select-plan/", FullPaymentSelectPlanAPIView.as_view(), name="full-payment-select-plan"),
     path("payment/full/verify/", FullPaymentVerifyAPIView.as_view(), name="full-payment-verify"),
+    path("payment/cart/create-order/", CartFullPaymentCreateOrderAPIView.as_view(), name="cart-full-payment-create-order"),
+    path("payment/cart/verify/", CartFullPaymentVerifyAPIView.as_view(), name="cart-full-payment-verify"),
     path("passport-renewal/request/", PassportRenewalRequestSubmitAPIView.as_view(), name="passport-renewal-request"),
     path("admin/passport-renewal/pending-quotes/", AdminPassportRenewalPendingQuotesAPIView.as_view(), name="admin-passport-pending-quotes"),
     path("admin/passport-renewal/<int:application_id>/set-quote/", AdminPassportRenewalSetQuoteAPIView.as_view(), name="admin-passport-set-quote"),
@@ -446,6 +503,8 @@ urlpatterns = [
     path("public/blog/", PublicBlogListAPIView.as_view(), name="public-blog-list"),
     path("public/blog/<slug:slug>/", PublicBlogDetailAPIView.as_view(), name="public-blog-detail"),
     path("public/homepage-modules/", PublicHomepageModulesAPIView.as_view(), name="public-homepage-modules"),
+    path("public/homepage-settings/", PublicHomepageSettingsAPIView.as_view(), name="public-homepage-settings"),
+    path("public/support-email/", PublicSupportEmailAPIView.as_view(), name="public-support-email"),
     path("public/faqs/", PublicFaqAPIView.as_view(), name="public-faqs"),
     path("public/pricing/", PublicPricingAPIView.as_view(), name="public-pricing"),
     path("public/origin-countries/", PublicOriginCountriesAPIView.as_view(), name="public-origin-countries"),
@@ -453,6 +512,12 @@ urlpatterns = [
         "public/origin-countries/<slug:slug>/",
         PublicOriginCountryDetailAPIView.as_view(),
         name="public-origin-country-detail",
+    ),
+    path("public/geo/countries/", PublicGeoCountriesAPIView.as_view(), name="public-geo-countries"),
+    path(
+        "public/geo/countries/<path:country>/states/",
+        PublicGeoCountryStatesAPIView.as_view(),
+        name="public-geo-country-states",
     ),
     path("countries/", PublicHubCountriesAPIView.as_view(), name="hub-countries"),
     path(

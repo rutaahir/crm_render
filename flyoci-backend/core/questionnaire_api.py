@@ -12,6 +12,7 @@ from core.views import api_error, api_success
 
 def _question_payload(row: ServiceQuestion) -> dict:
     options = row.options if isinstance(row.options, list) else []
+    options_by_answer = row.options_by_answer if isinstance(row.options_by_answer, dict) else {}
     return {
         "id": row.id,
         "service_id": row.service_id,
@@ -19,6 +20,8 @@ def _question_payload(row: ServiceQuestion) -> dict:
         "label": row.label,
         "question_type": row.question_type,
         "options": options,
+        "depends_on_code": row.depends_on_code or "",
+        "options_by_answer": options_by_answer,
         "help_text": row.help_text or "",
         "is_required": row.is_required,
         "display_order": row.display_order,
@@ -36,22 +39,68 @@ def _normalize_code(raw: str) -> str:
     return code[:64]
 
 
-def _normalize_options(raw) -> list[str]:
+def _normalize_options(raw, *, max_items: int = 32) -> list[str]:
     if raw is None:
         return []
+    limit = max(1, int(max_items))
     if isinstance(raw, str):
         parts = [part.strip() for part in raw.replace("\n", ",").split(",")]
-        return [part for part in parts if part][:32]
+        return [part for part in parts if part][:limit]
     if isinstance(raw, list):
         out: list[str] = []
         for item in raw:
             text = str(item or "").strip()
             if text:
                 out.append(text[:255])
-            if len(out) >= 32:
+            if len(out) >= limit:
                 break
         return out
     return []
+
+
+def _normalize_options_by_answer(raw) -> dict[str, list[str]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for key, value in raw.items():
+        parent = str(key or "").strip()[:255]
+        if not parent:
+            continue
+        children = _normalize_options(value, max_items=120)
+        if children:
+            out[parent] = children
+        if len(out) >= 64:
+            break
+    return out
+
+
+def _validate_cascading_fields(
+    *,
+    question_type: str,
+    options: list[str],
+    depends_on_code: str,
+    options_by_answer: dict[str, list[str]],
+    service_id: int | None = None,
+    self_code: str | None = None,
+):
+    if question_type == "country":
+        if len(options) < 1:
+            return {"options": ["Add at least one country."]}
+        return None
+    if options_by_answer and not depends_on_code:
+        return {"depends_on_code": ["Required when options_by_answer is set."]}
+    if depends_on_code and self_code and depends_on_code == self_code:
+        return {"depends_on_code": ["A question cannot depend on itself."]}
+    if depends_on_code and service_id:
+        parent = ServiceQuestion.objects.filter(service_id=service_id, code=depends_on_code).first()
+        if not parent:
+            return {"depends_on_code": ["Parent question code was not found on this service."]}
+    if question_type == "single" and len(options) < 2 and not options_by_answer:
+        return {"options": ["Provide at least two options, or configure options_by_answer for cascading."]}
+    return None
+
+
+VALID_QUESTION_TYPES = {"single", "yes_no", "text", "country"}
 
 
 def _find_service_by_type(service_type: str) -> Service | None:
@@ -153,6 +202,7 @@ class AdminServiceQuestionListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "services"
 
     def get(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).first()
@@ -196,17 +246,28 @@ class AdminServiceQuestionListCreateAPIView(APIView):
             )
 
         question_type = str(data.get("question_type") or "single").strip().lower()
-        if question_type not in {"single", "yes_no", "text"}:
-            return api_error({"question_type": ["Must be single, yes_no, or text."]}, error_code="VALIDATION_ERROR")
+        if question_type not in VALID_QUESTION_TYPES:
+            return api_error({"question_type": ["Must be single, yes_no, text, or country."]}, error_code="VALIDATION_ERROR")
 
-        options = _normalize_options(data.get("options"))
+        options = _normalize_options(data.get("options"), max_items=120)
         if question_type == "yes_no" and not options:
             options = ["Yes", "No"]
-        if question_type == "single" and len(options) < 2:
-            return api_error(
-                {"options": ["Provide at least two options for a single-choice question."]},
-                error_code="VALIDATION_ERROR",
-            )
+        if question_type == "country":
+            depends_on_code = ""
+            options_by_answer = {}
+        else:
+            depends_on_code = _normalize_code(str(data.get("depends_on_code") or ""))
+            options_by_answer = _normalize_options_by_answer(data.get("options_by_answer"))
+        cascade_error = _validate_cascading_fields(
+            question_type=question_type,
+            options=options,
+            depends_on_code=depends_on_code,
+            options_by_answer=options_by_answer,
+            service_id=service.id,
+            self_code=code,
+        )
+        if cascade_error:
+            return api_error(cascade_error, error_code="VALIDATION_ERROR")
 
         try:
             display_order = int(data.get("display_order") if data.get("display_order") not in (None, "") else 0)
@@ -228,6 +289,8 @@ class AdminServiceQuestionListCreateAPIView(APIView):
             label=label,
             question_type=question_type,
             options=options,
+            depends_on_code=depends_on_code,
+            options_by_answer=options_by_answer,
             help_text=str(data.get("help_text") or "").strip()[:512],
             is_required=bool(data.get("is_required", True)),
             display_order=display_order,
@@ -244,6 +307,7 @@ class AdminServiceQuestionDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "services"
 
     def patch(self, request, service_id: int, question_id: int):
         row = ServiceQuestion.objects.filter(id=question_id, service_id=service_id).select_related("service").first()
@@ -274,26 +338,63 @@ class AdminServiceQuestionDetailAPIView(APIView):
 
         if "question_type" in data:
             question_type = str(data.get("question_type") or "").strip().lower()
-            if question_type not in {"single", "yes_no", "text"}:
+            if question_type not in VALID_QUESTION_TYPES:
                 return api_error(
-                    {"question_type": ["Must be single, yes_no, or text."]},
+                    {"question_type": ["Must be single, yes_no, text, or country."]},
                     error_code="VALIDATION_ERROR",
                 )
             row.question_type = question_type
             updates.append("question_type")
+            if question_type == "country":
+                row.depends_on_code = ""
+                row.options_by_answer = {}
+                updates.extend(["depends_on_code", "options_by_answer"])
 
         if "options" in data:
-            options = _normalize_options(data.get("options"))
+            options = _normalize_options(data.get("options"), max_items=120)
             effective_type = row.question_type
-            if effective_type == "single" and len(options) < 2:
+            effective_map = (
+                _normalize_options_by_answer(data.get("options_by_answer"))
+                if "options_by_answer" in data
+                else (row.options_by_answer if isinstance(row.options_by_answer, dict) else {})
+            )
+            if effective_type == "single" and len(options) < 2 and not effective_map:
                 return api_error(
-                    {"options": ["Provide at least two options for a single-choice question."]},
+                    {"options": ["Provide at least two options, or configure options_by_answer for cascading."]},
                     error_code="VALIDATION_ERROR",
                 )
+            if effective_type == "country" and len(options) < 1:
+                return api_error({"options": ["Add at least one country."]}, error_code="VALIDATION_ERROR")
             if effective_type == "yes_no" and not options:
                 options = ["Yes", "No"]
             row.options = options
             updates.append("options")
+
+        if "depends_on_code" in data and row.question_type != "country":
+            depends_on_code = _normalize_code(str(data.get("depends_on_code") or ""))
+            row.depends_on_code = depends_on_code
+            updates.append("depends_on_code")
+
+        if "options_by_answer" in data and row.question_type != "country":
+            row.options_by_answer = _normalize_options_by_answer(data.get("options_by_answer"))
+            updates.append("options_by_answer")
+
+        # Re-validate cascading after potential field updates.
+        if any(field in updates for field in ("options", "depends_on_code", "options_by_answer", "question_type", "code")):
+            # Country questions never use cascading parent maps.
+            if row.question_type == "country":
+                row.depends_on_code = ""
+                row.options_by_answer = {}
+            cascade_error = _validate_cascading_fields(
+                question_type=row.question_type,
+                options=row.options if isinstance(row.options, list) else [],
+                depends_on_code=row.depends_on_code or "",
+                options_by_answer=row.options_by_answer if isinstance(row.options_by_answer, dict) else {},
+                service_id=service_id,
+                self_code=row.code,
+            )
+            if cascade_error:
+                return api_error(cascade_error, error_code="VALIDATION_ERROR")
 
         if "help_text" in data:
             row.help_text = str(data.get("help_text") or "").strip()[:512]
@@ -332,6 +433,7 @@ class AdminServiceQuestionReorderAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "services"
 
     def post(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).first()

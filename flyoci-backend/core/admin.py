@@ -2,9 +2,10 @@ from django import forms
 from django.contrib import admin
 from core.services.passport_quote_service import send_passport_quote_dashboard_email
 from .models import (
-    User, Service, Category, FeePlan, OriginCountry, OriginCountryVisaOption, HomepageModule,
+    User, Service, Category, FeePlan, OriginCountry, OriginCountryVisaOption, HomepageModule, HomepageSettings,
+    MailCredential,
     Country, City, CountryServiceOffering, CityServiceOffering,
-    Application, Document, DocumentRequirement, ServiceQuestion, ServiceReminder, ServiceReminderSendLog, AuditReport,
+    Application, Document, DocumentDeletionRequest, DocumentRequirement, ServiceQuestion, ServiceReminder, ServiceReminderSendLog, AuditReport,
     AuditFinding, Order, Payment, SupportTicket, Testimonial, BlogCategory, BlogPost,
     Lead, Task, InternalChat, ActivityLog, Invoice,
     SLAPolicy, ComplianceRecord, TeamPerformance, WorkflowStage,
@@ -49,8 +50,9 @@ class BlogPostAdmin(admin.ModelAdmin):
 
 @admin.register(Service)
 class ServiceAdmin(admin.ModelAdmin):
-    list_display = ('service_name', 'service_type', 'category', 'base_fee', 'government_fee', 'total_fee', 'audit_fee', 'is_active')
-    list_filter = ('service_type', 'category', 'is_active', 'created_at')
+    list_display = ('service_name', 'service_type', 'category', 'base_fee', 'government_fee', 'total_fee', 'audit_fee', 'show_on_homepage', 'is_active')
+    list_filter = ('service_type', 'category', 'show_on_homepage', 'is_active', 'created_at')
+    list_editable = ('show_on_homepage', 'is_active')
     search_fields = ('service_name', 'service_type')
     readonly_fields = ('created_at', 'updated_at')
 
@@ -86,6 +88,27 @@ class HomepageModuleAdmin(admin.ModelAdmin):
     ordering = ('display_order', 'id')
     list_editable = ('display_order', 'is_active')
     readonly_fields = ('created_at', 'updated_at')
+
+
+@admin.register(HomepageSettings)
+class HomepageSettingsAdmin(admin.ModelAdmin):
+    list_display = ('pricing_preview_count', 'pricing_title', 'updated_at')
+    readonly_fields = ('updated_at',)
+
+    def has_add_permission(self, request):
+        return not HomepageSettings.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(MailCredential)
+class MailCredentialAdmin(admin.ModelAdmin):
+    list_display = ('label', 'email', 'routing_key', 'is_default', 'is_active', 'smtp_host', 'smtp_port', 'updated_at')
+    list_filter = ('routing_key', 'is_default', 'is_active')
+    search_fields = ('label', 'email', 'smtp_host')
+    readonly_fields = ('password_encrypted', 'created_at', 'updated_at')
+    list_editable = ('is_default', 'is_active')
 
 
 class CityInline(admin.TabularInline):
@@ -282,6 +305,23 @@ class DocumentAdmin(admin.ModelAdmin):
     list_filter = ('document_type', 'verification_status', 'upload_date')
     search_fields = ('application__reference_number', 'document_name')
     readonly_fields = ('created_at', 'updated_at', 'upload_date')
+
+
+@admin.register(DocumentDeletionRequest)
+class DocumentDeletionRequestAdmin(admin.ModelAdmin):
+    list_display = (
+        'id',
+        'reference_number',
+        'customer_email',
+        'service_name',
+        'status',
+        'requested_at',
+        'reviewed_by_name',
+        'executed_at',
+    )
+    list_filter = ('status', 'service_type', 'requested_at')
+    search_fields = ('reference_number', 'file_number', 'customer_email', 'service_name')
+    readonly_fields = ('requested_at', 'updated_at', 'executed_at', 'reviewed_at')
 
 
 @admin.register(AuditReport)

@@ -53,6 +53,7 @@ class AdminServiceListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "services"
 
     def get(self, request):
         queryset = Service.objects.select_related("category").prefetch_related("fee_plans").order_by("service_name")
@@ -127,13 +128,10 @@ class AdminServiceListCreateAPIView(APIView):
         if Service.objects.filter(service_name__iexact=service_name).exists():
             return api_error({"service_name": ["A service with this name already exists."]}, error_code="VALIDATION_ERROR")
 
-        if not category_raw:
-            category_raw = Service.category_slug_for_service_type(service_type)
-        category = resolve_category(category_raw) if category_raw else None
-        if category_raw and not category:
+        # Category is optional — empty/null is allowed.
+        category = resolve_category(category_raw) if category_raw not in (None, "") else None
+        if category_raw not in (None, "") and not category:
             return api_error({"category": ["Invalid category."]}, error_code="VALIDATION_ERROR")
-        if service_type != "document_audit" and not category:
-            return api_error({"category": ["Category is required."]}, error_code="VALIDATION_ERROR")
 
         try:
             base_fee = _to_decimal(data.get("base_fee", 0), "base_fee")
@@ -154,6 +152,7 @@ class AdminServiceListCreateAPIView(APIView):
                 return api_error({"processing_time_days": ["Must be an integer."]}, error_code="VALIDATION_ERROR")
 
         is_active = bool(data.get("is_active", True))
+        show_on_homepage = bool(data.get("show_on_homepage", False))
 
         service = Service.objects.create(
             service_name=service_name,
@@ -166,6 +165,7 @@ class AdminServiceListCreateAPIView(APIView):
             category=category,
             processing_time_days=processing_time_days,
             is_active=is_active,
+            show_on_homepage=show_on_homepage,
         )
         FeePlan.objects.create(
             service=service,
@@ -187,6 +187,7 @@ class AdminServiceDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "services"
 
     def get(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).select_related("category").prefetch_related("fee_plans").first()
@@ -240,23 +241,18 @@ class AdminServiceDetailAPIView(APIView):
                     )
                 service.service_type = next_type
                 updates.append("service_type")
-                if "category" not in data:
-                    next_slug = Service.category_slug_for_service_type(next_type)
-                    if next_slug:
-                        category = resolve_category(next_slug)
-                        if category:
-                            service.category = category
-                            updates.append("category")
-                    else:
-                        service.category = None
-                        updates.append("category")
 
         if "category" in data:
-            category = resolve_category(data.get("category"))
-            if not category:
-                return api_error({"category": ["Invalid category."]}, error_code="VALIDATION_ERROR")
-            service.category = category
-            updates.append("category")
+            raw_category = data.get("category")
+            if raw_category in (None, ""):
+                service.category = None
+                updates.append("category")
+            else:
+                category = resolve_category(raw_category)
+                if not category:
+                    return api_error({"category": ["Invalid category."]}, error_code="VALIDATION_ERROR")
+                service.category = category
+                updates.append("category")
 
         for field in ("base_fee", "government_fee", "total_fee", "audit_fee"):
             if field in data and data.get(field) not in (None, ""):
@@ -281,6 +277,10 @@ class AdminServiceDetailAPIView(APIView):
             service.is_active = bool(data.get("is_active"))
             updates.append("is_active")
 
+        if "show_on_homepage" in data:
+            service.show_on_homepage = bool(data.get("show_on_homepage"))
+            updates.append("show_on_homepage")
+
         if not updates:
             return api_error("No fields to update.", error_code="VALIDATION_ERROR")
 
@@ -303,15 +303,28 @@ class AdminServiceDetailAPIView(APIView):
         return api_success("Service updated successfully.", {"service": _service_payload(service)})
 
     def delete(self, request, service_id: int):
+        from django.db import transaction
+
+        from core.models import Application
+
         service = Service.objects.filter(id=service_id).first()
         if not service:
             return api_error("Service not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
-        if service.applications.exists():
-            return api_error(
-                "Cannot delete a service that has applications. Deactivate it instead.",
-                error_code="VALIDATION_ERROR",
+        with transaction.atomic():
+            application_count = Application.objects.filter(service_id=service.id).count()
+            # Detach historical cases (service_type remains on the application row).
+            Application.objects.filter(service_id=service.id).update(service_id=None)
+            # Clear catalog links that may still PROTECT until migration CASCADE applies.
+            service.country_offerings.all().delete()
+            service.city_offerings.all().delete()
+            service.origin_country_visa_options.all().delete()
+            service.delete()
+            return api_success(
+                "Service deleted successfully.",
+                {
+                    "deleted": True,
+                    "archived": False,
+                    "application_count": application_count,
+                },
             )
-
-        service.delete()
-        return api_success("Service deleted successfully.", {"deleted": True})

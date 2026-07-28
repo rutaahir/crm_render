@@ -60,7 +60,7 @@ SAMPLE_HTML = """
 <p>Always ensure documents are legible and complete — errors are a common cause of delay or rejection.</p>
 
 <h2>Final Thoughts</h2>
-<p>Once you have an OCI card, travel and stay planning for India becomes far simpler for most overseas families. If you are evaluating OCI after entering on a temporary visa, get the eligibility path and document checklist right first. FlyOCI can help with document audit, form preparation, and clear next steps so you avoid guesswork.</p>
+<p>Once you have an OCI card, travel and stay planning for India becomes far simpler for most overseas families. If you are evaluating OCI after entering on a temporary visa, get the eligibility path and document checklist right first. FlyOCI can help with document checks, form preparation, and clear next steps so you avoid guesswork.</p>
 """.strip()
 
 FAQS = [
@@ -113,15 +113,15 @@ class Command(BaseCommand):
                 "author_name": "FlyOCI Editorial",
                 "author_title": "Consular & OCI Services Expert",
                 "author_bio": (
-                    "FlyOCI helps UK and US families with OCI, e-Visa, passport, and document audit support — "
+                    "FlyOCI helps UK and US families with OCI, e-Visa, passport, and document check support — "
                     "clear checklists, expert review, and structured next steps."
                 ),
                 "read_time_minutes": 9,
                 "faqs": FAQS,
                 "cta_title": "Get expert help for your OCI card",
                 "cta_body": "Have questions? Our specialists guide you through documents and filing steps — no confusion.",
-                "cta_button_text": "Start document audit",
-                "cta_button_url": "/document-audit",
+                "cta_button_text": "Start application",
+                "cta_button_url": "/dashboard/start",
                 "meta_title": "OCI Card Timeline with Indian e-Visa Extension | FlyOCI",
                 "meta_description": (
                     "Learn an illustrative OCI card timeline alongside Indian e-visa stay limits, document prep, "

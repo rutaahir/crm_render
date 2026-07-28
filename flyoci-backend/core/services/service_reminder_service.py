@@ -6,10 +6,17 @@ import logging
 from datetime import timedelta
 from html import escape
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from core.email_branding import render_email_html
+from core.currency_helper import to_major_units
+from core.email_branding import (
+    format_email_datetime,
+    format_email_money,
+    get_frontend_base_url,
+    render_email_html,
+)
 from core.models import Application, ServiceReminder, ServiceReminderSendLog
 from core.services.email_delivery_log_service import send_tracked_email
 
@@ -24,13 +31,32 @@ def _customer_name(application: Application) -> str:
     return name or (getattr(user, "email", None) or "Customer")
 
 
-def _apply_placeholders(template: str, *, reference_number: str, service_name: str, customer_name: str) -> str:
-    return (
-        (template or "")
-        .replace("{reference_number}", reference_number)
-        .replace("{service_name}", service_name)
-        .replace("{customer_name}", customer_name)
-    )
+def _application_placeholders(application: Application) -> dict[str, str]:
+    currency = str(getattr(settings, "AUDIT_CURRENCY", "GBP") or "GBP")
+    amount_due_major = to_major_units(int(application.amount_due_pence or 0), currency)
+    amount_due = format_email_money(amount_due_major, currency=currency)
+    reference = (application.reference_number or "").strip() or "—"
+    file_number = (application.file_number or application.reference_number or "").strip() or "—"
+    service_name = getattr(application.service, "service_name", None) or ""
+    customer_name = _customer_name(application)
+    sent_at = format_email_datetime()
+
+    return {
+        "reference_number": reference,
+        "file_number": file_number,
+        "service_name": service_name,
+        "customer_name": customer_name,
+        "amount_due": amount_due,
+        "sent_at": sent_at,
+        "time": sent_at,
+    }
+
+
+def _apply_placeholders(template: str, values: dict[str, str]) -> str:
+    text = template or ""
+    for key, value in values.items():
+        text = text.replace("{" + key + "}", value)
+    return text
 
 
 def _body_to_html(plain: str) -> str:
@@ -44,6 +70,29 @@ def _body_to_html(plain: str) -> str:
     return "".join(chunks)
 
 
+def _details_card_html(values: dict[str, str]) -> str:
+    rows = [
+        ("File number", values.get("file_number") or "—"),
+        ("Reference", values.get("reference_number") or "—"),
+        ("Amount due", values.get("amount_due") or "—"),
+        ("Sent", values.get("sent_at") or "—"),
+    ]
+    parts: list[str] = []
+    for index, (label, value) in enumerate(rows):
+        border = "" if index == 0 else "border-top:1px solid #e8f0f8;"
+        parts.append(
+            "<tr>"
+            f'<td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;width:42%;{border}">{escape(label)}</td>'
+            f'<td style="padding:12px 16px;font-size:15px;font-weight:700;color:#041020;{border}">{escape(value)}</td>'
+            "</tr>"
+        )
+    return (
+        '<table cellpadding="0" cellspacing="0" style="width:100%;margin:20px 0;border:1px solid #dce7f8;border-radius:12px;overflow:hidden;">'
+        f"{''.join(parts)}"
+        "</table>"
+    )
+
+
 def _send_one(reminder: ServiceReminder, application: Application) -> bool:
     user = application.user
     email = (getattr(user, "email", None) or "").strip()
@@ -55,23 +104,28 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
         )
         return False
 
-    reference = application.reference_number or ""
-    service_name = getattr(application.service, "service_name", None) or ""
-    customer_name = _customer_name(application)
+    values = _application_placeholders(application)
+    subject = _apply_placeholders(reminder.email_subject, values)
+    plain = _apply_placeholders(reminder.email_body, values)
 
-    subject = _apply_placeholders(
-        reminder.email_subject,
-        reference_number=reference,
-        service_name=service_name,
-        customer_name=customer_name,
+    # Always append structured details so amount / file number / time are present
+    # even when the admin template forgot the placeholders.
+    details_plain = (
+        f"\n\nFile number: {values['file_number']}\n"
+        f"Reference: {values['reference_number']}\n"
+        f"Amount due: {values['amount_due']}\n"
+        f"Sent: {values['sent_at']}\n"
+        f"Dashboard: {get_frontend_base_url()}/dashboard\n"
     )
-    plain = _apply_placeholders(
-        reminder.email_body,
-        reference_number=reference,
-        service_name=service_name,
-        customer_name=customer_name,
+    if "{amount_due}" not in (reminder.email_body or "") and "{file_number}" not in (reminder.email_body or ""):
+        plain = f"{plain.rstrip()}{details_plain}"
+
+    html = render_email_html(
+        subject,
+        f"{_body_to_html(_apply_placeholders(reminder.email_body, values))}{_details_card_html(values)}",
+        cta_label="Open dashboard",
+        cta_url=f"{get_frontend_base_url()}/dashboard",
     )
-    html = render_email_html(subject, _body_to_html(plain))
 
     try:
         with transaction.atomic():
@@ -84,7 +138,7 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
                 html_message=html,
                 recipient_type="customer",
                 context_label=f"service_reminder:{reminder.id}",
-                application_reference=reference,
+                application_reference=values["reference_number"],
                 triggered_by="system",
             )
             if not sent:

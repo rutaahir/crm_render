@@ -103,6 +103,7 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "core.security.BlockedIpMiddleware",
+    "core.security.FileAccessGuardMiddleware",
     "core.security.AntiScrapingMiddleware",
     "core.security.SanitizeResponseMiddleware",
     "core.security.SecurityHeadersMiddleware",
@@ -242,7 +243,7 @@ CELERY_BEAT_SCHEDULE = {
 
 DOCUMENT_AES256_KEY = os.getenv("DOCUMENT_AES256_KEY", "")
 
-EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+EMAIL_BACKEND = "core.mail_backend.DatabaseCredentialsEmailBackend"
 EMAIL_HOST = os.getenv("EMAIL_HOST", "smtp.gmail.com")
 EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
@@ -291,6 +292,16 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
     "DEFAULT_THROTTLE_CLASSES": [],
+    # Never expose browsable HTML API / schema explorers publicly.
+    "DEFAULT_RENDERER_CLASSES": (
+        "rest_framework.renderers.JSONRenderer",
+    ),
+    "DEFAULT_PARSER_CLASSES": (
+        "rest_framework.parsers.JSONParser",
+        "rest_framework.parsers.FormParser",
+        "rest_framework.parsers.MultiPartParser",
+    ),
+    "EXCEPTION_HANDLER": "core.security.safe_exception_handler",
 }
 
 SIMPLE_JWT = {
@@ -392,6 +403,10 @@ FRAME_DENY = True
 
 # Enforce no-referrer for API responses (prevent leaking query params)
 SECURE_REFERRER_POLICY = "no-referrer"
+
+# Google reCAPTCHA v2 (leave empty until keys are provided)
+RECAPTCHA_SECRET_KEY = os.getenv("RECAPTCHA_SECRET_KEY", "").strip()
+RECAPTCHA_SITE_KEY = os.getenv("RECAPTCHA_SITE_KEY", "").strip()
 
 # Disable autocomplete on sensitive fields
 SECURE_AUTOCOMPLETE_FIELDS = False

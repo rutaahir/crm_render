@@ -7,7 +7,7 @@ from typing import Any
 MAX_NOTIFICATION_LENGTH = 100
 
 TASK_TYPE_LABEL_MAP = {
-    "audit": "Audit",
+    "audit": "Assessment",
     "document_review": "Document Review",
     "form_filling": "Form Filling",
     "form_review": "Form Review",
@@ -245,7 +245,7 @@ ALERT_TYPE_LABEL_MAP = {
     "document_uploaded": "Document Upload",
     "correction_requested": "Correction",
     "sla_breach": "SLA Breach",
-    "audit_completed": "Audit Done",
+    "audit_completed": "Assessment Done",
     "security_breach": "Security Breach",
     "follow_up_required": "Follow Up Required",
     "lead_converted": "Lead Converted",

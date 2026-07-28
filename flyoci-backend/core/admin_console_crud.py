@@ -75,6 +75,7 @@ class AdminRoleDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "roles"
 
     def patch(self, request, role_slug):
         if not _admin_only(request):
@@ -151,6 +152,7 @@ class AdminPermissionModuleDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "permissions"
 
     def patch(self, request, module_key):
         if not _admin_only(request):
@@ -202,6 +204,7 @@ class AdminNotificationModulesAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "notifications"
 
     def get(self, request):
         _ensure_default_notification_modules_seeded()
@@ -247,6 +250,7 @@ class AdminNotificationModuleDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
+    required_module = "notifications"
 
     def patch(self, request, module_key):
         if not _admin_only(request):
