@@ -23,9 +23,13 @@ def verify_recaptcha_token(token: str, remote_ip: str | None = None) -> tuple[bo
     """
     Verify a reCAPTCHA response token.
 
-    When RECAPTCHA_SECRET_KEY is empty (local / keys not set yet), any non-empty
-    token is accepted so forms remain usable while still requiring the widget.
+    Local/DEBUG: always accept (captcha bypassed for local development).
+    Live: require a valid Google reCAPTCHA response when RECAPTCHA_SECRET_KEY is set.
+    When secret is empty outside DEBUG, any non-empty token is accepted (keys not set yet).
     """
+    if getattr(settings, "DEBUG", False):
+        return True, ""
+
     cleaned = (token or "").strip()
     if not cleaned:
         return False, "Please complete the captcha."
@@ -59,6 +63,9 @@ def _client_ip(request) -> str | None:
 
 def captcha_error_response(request) -> Response | None:
     """Return an error Response if captcha fails, else None."""
+    if getattr(settings, "DEBUG", False):
+        return None
+
     token = (
         request.data.get("captcha_token")
         or request.data.get("recaptcha_token")

@@ -124,6 +124,7 @@ def build_staff_team_performance(
                 or staff.username[:2].upper(),
                 "role": staff.get_role_display(),
                 "role_key": staff.role,
+                "access_scope": getattr(staff, "access_scope", "all") or "all",
                 "cases_generated": cases_generated,
                 "cases_completed": cases_completed_map.get(staff.id, 0),
                 "assigned": assigned,

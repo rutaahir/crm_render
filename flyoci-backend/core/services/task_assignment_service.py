@@ -26,6 +26,7 @@ def get_available_staff(roles=None):
         roles = AUTO_ASSIGN_ROLES
     staff = (
         StaffUser.objects.filter(is_active=True, role__in=roles)
+        .exclude(access_scope="easyfly_only")
         .annotate(
             pending_count=Count(
                 'assigned_tasks',
@@ -43,10 +44,14 @@ def get_least_loaded_staff(roles=None):
 
 
 def _unassigned_pending_queryset():
-    """Tasks eligible for auto-assign: pending status and no active assignee."""
+    """Tasks eligible for auto-assign: pending status and no eligible FlyOCI assignee."""
     return (
         Task.objects.filter(status__in=PENDING_STATUSES)
-        .filter(Q(assigned_staff__isnull=True) | Q(assigned_staff__is_active=False))
+        .filter(
+            Q(assigned_staff__isnull=True)
+            | Q(assigned_staff__is_active=False)
+            | Q(assigned_staff__access_scope="easyfly_only")
+        )
         .select_related("application", "assigned_staff")
         .annotate(priority_rank=PRIORITY_ORDER)
         .order_by('-priority_rank', 'deadline', 'created_at')
@@ -72,7 +77,10 @@ def auto_assign_unassigned_tasks(
     unassigned_tasks = list(_unassigned_pending_queryset())
     unassigned_pending_count = len(unassigned_tasks)
 
-    staff_filter = StaffUser.objects.filter(is_active=True, role__in=roles)
+    staff_filter = (
+        StaffUser.objects.filter(is_active=True, role__in=roles)
+        .exclude(access_scope="easyfly_only")
+    )
     if exclude_roles:
         staff_filter = staff_filter.exclude(role__in=exclude_roles)
     if exclude_staff_ids:

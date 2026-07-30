@@ -321,7 +321,12 @@ def notify_admins_task_status_change(
         staff_name = task.assigned_staff.full_name or task.assigned_staff.username
     actor_name = (actor.full_name or actor.username) if actor else staff_name
 
-    status_label = normalized_new.replace("_", " ")
+    status_label_map = {
+        "in_progress": "in progress",
+        "completed": "completed",
+        "blocked": "waiting",
+    }
+    status_label = status_label_map.get(normalized_new, normalized_new.replace("_", " "))
     title = f"Task {status_label}: {ctx['reference']}"
     message = (
         f"{actor_name} marked task as {status_label}.\n"

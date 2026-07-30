@@ -1,3 +1,4 @@
+import re
 import secrets
 
 from pathlib import Path
@@ -327,6 +328,8 @@ class EasyFlyStaffRevenueEntrySerializer(serializers.ModelSerializer):
             "supplier",
             "amount_paid",
             "amount_received",
+            "pay_agreed",
+            "govt_fees",
             "payment_mode",
             "receipt_file",
             "receipt_uploaded",
@@ -403,6 +406,7 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "return_date",
             "amount_paid",
             "amount_received",
+            "pay_agreed",
             "amount_due",
             "extra_amount",
             "payment_due_date",
@@ -497,12 +501,16 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
         }
 
     def create(self, validated_data):
-        validated_data["amount_due"] = max(0, int(validated_data.get("amount_paid", 0)) - int(validated_data.get("amount_received", 0)))
+        pay_agreed = int(validated_data.get("pay_agreed", 0) or 0)
+        amount_received = int(validated_data.get("amount_received", 0) or 0)
+        validated_data["amount_due"] = max(0, pay_agreed - amount_received)
         return super().create(validated_data)
 
     def update(self, instance, validated_data):
         updated = super().update(instance, validated_data)
-        updated.amount_due = max(0, int(updated.amount_paid or 0) - int(updated.amount_received or 0))
+        pay_agreed = int(updated.pay_agreed or 0)
+        amount_received = int(updated.amount_received or 0)
+        updated.amount_due = max(0, pay_agreed - amount_received)
         updated.save(update_fields=["amount_due", "updated_at"])
         return updated
 
@@ -605,17 +613,74 @@ class ApplicationSerializer(serializers.ModelSerializer):
         return latest.id if latest else None
 
     def get_customer_name(self, obj):
+        notes = (getattr(obj, "notes", "") or "").strip()
+        if notes:
+            match = re.search(r"Applicant:\s*([^|]+)", notes, flags=re.IGNORECASE)
+            if match:
+                from_notes = match.group(1).strip()
+                if from_notes:
+                    return from_notes
         first_name = (getattr(obj.user, "first_name", "") or "").strip()
         last_name = (getattr(obj.user, "last_name", "") or "").strip()
         full_name = f"{first_name} {last_name}".strip()
         return full_name or getattr(obj.user, "email", "") or f"Customer {obj.user_id}"
 
     def get_assigned_staff(self, obj):
+        """
+        Prefer live Task assignee (same source as My Cases / workload).
+        Fall back to last audit-log staff actor for older cases with no tasks.
+        """
+        open_statuses = {"new", "in_progress", "blocked"}
+        staff = None
+
+        # Use prefetched tasks when available to avoid N+1 on list endpoints.
+        prefetched = getattr(obj, "_prefetched_objects_cache", None)
+        if isinstance(prefetched, dict) and "tasks" in prefetched:
+            tasks = list(obj.tasks.all())
+            for task in tasks:
+                if task.assigned_staff_id and str(getattr(task, "status", "") or "").lower() in open_statuses:
+                    staff = task.assigned_staff
+                    break
+            if staff is None:
+                for task in tasks:
+                    if task.assigned_staff_id:
+                        staff = task.assigned_staff
+                        break
+        else:
+            open_task = (
+                Task.objects.filter(
+                    application_id=obj.pk,
+                    assigned_staff__isnull=False,
+                    status__in=list(open_statuses),
+                )
+                .select_related("assigned_staff")
+                .order_by("-updated_at", "-id")
+                .first()
+            )
+            if open_task:
+                staff = open_task.assigned_staff
+            else:
+                any_task = (
+                    Task.objects.filter(application_id=obj.pk, assigned_staff__isnull=False)
+                    .select_related("assigned_staff")
+                    .order_by("-updated_at", "-id")
+                    .first()
+                )
+                if any_task:
+                    staff = any_task.assigned_staff
+
+        if staff and getattr(staff, "is_active", True):
+            label = (getattr(staff, "full_name", None) or getattr(staff, "username", None) or "").strip()
+            if label:
+                return label
+
         logs = getattr(obj, "audit_logs", []) or []
         for entry in reversed(logs):
-            actor = entry.get("actor", "")
+            if not isinstance(entry, dict):
+                continue
+            actor = str(entry.get("actor") or "")
             if actor.startswith("staff:"):
-                return actor.replace("staff:", "")
+                return actor.replace("staff:", "", 1).strip() or None
         return None
 
     def get_document_count(self, obj):
@@ -643,6 +708,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "approval_date",
             "completion_date",
             "notes",
+            "created_by",
             "audit_fee_pence",
             "audit_fee_paid",
             "audit_fee_paid_at",
@@ -683,6 +749,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "file_number",
             "case_type",
             "application_date",
+            "created_by",
             "audit_fee_pence",
             "audit_fee_paid",
             "audit_fee_paid_at",

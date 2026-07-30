@@ -794,6 +794,14 @@ class Application(models.Model):
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='applications')
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_applications',
+        help_text="Customer who started the order when the application belongs to a verified co-applicant email.",
+    )
     service = models.ForeignKey(
         Service,
         on_delete=models.SET_NULL,
@@ -1346,7 +1354,7 @@ class Task(models.Model):
         ('new', 'New'),
         ('in_progress', 'In Progress'),
         ('completed', 'Completed'),
-        ('blocked', 'Blocked'),
+        ('blocked', 'Waiting'),
         ('cancelled', 'Cancelled'),
     ]
 
@@ -2090,8 +2098,18 @@ class EasyFlyBooking(models.Model):
     airline_code = models.CharField(max_length=10)
     dep_date = models.DateField()
     return_date = models.DateField()
-    amount_paid = models.PositiveIntegerField(default=0)
-    amount_received = models.PositiveIntegerField(default=0)
+    amount_paid = models.PositiveIntegerField(
+        default=0,
+        help_text="Supplier fees / amount paid to supplier.",
+    )
+    amount_received = models.PositiveIntegerField(
+        default=0,
+        help_text="Amount paid by the customer.",
+    )
+    pay_agreed = models.PositiveIntegerField(
+        default=0,
+        help_text="Agreed total payable by the customer.",
+    )
     amount_due = models.PositiveIntegerField(default=0)
     extra_amount = models.PositiveIntegerField(
         default=0,
@@ -2230,6 +2248,8 @@ class EasyFlyStaffRevenueEntry(models.Model):
     supplier = models.CharField(max_length=255)
     amount_paid = models.DecimalField(max_digits=10, decimal_places=2)
     amount_received = models.DecimalField(max_digits=10, decimal_places=2)
+    pay_agreed = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    govt_fees = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     payment_mode = models.CharField(max_length=20, choices=PAYMENT_MODE_CHOICES, default="cash")
     receipt_file = models.FileField(upload_to="easyfly/revenue/receipts/", blank=True, null=True)
     attachment_name_tokens = models.JSONField(default=dict, blank=True)

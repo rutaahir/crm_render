@@ -21,7 +21,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.cache import cache
 from django.core.mail import send_mail
 from django.db import transaction
-from django.db.models import Avg, Case, Count, IntegerField, Max, OuterRef, Q, Subquery, Sum, When
+from django.db.models import Avg, Case, Count, IntegerField, Max, OuterRef, Prefetch, Q, Subquery, Sum, When
 from django.db.models.functions import TruncDate, TruncMonth
 from django.http import HttpResponse
 from django.utils import timezone
@@ -461,21 +461,118 @@ def _payment_upload_link(application: Application) -> str:
 
 
 def _send_payment_confirmed_upload_email(application: Application) -> None:
-	upload_link = _payment_upload_link(application)
+	from core.email_branding import format_email_datetime, format_email_money, get_frontend_base_url
+	from core.services.staff_revenue_service import full_payment_amount_major
+
+	frontend_base = get_frontend_base_url()
+	upload_link = f"{frontend_base}{_build_service_upload_url(application)}"
+
+	currency = _audit_currency()
+	file_number = (application.file_number or application.reference_number or "").strip() or "—"
+	reference = (application.reference_number or "").strip() or "—"
+	service_name = getattr(getattr(application, "service", None), "service_name", None) or "your service"
+	customer_name = (
+		f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip()
+		or (getattr(application.user, "email", "") or "there")
+	)
+
+	service_total_pence = int(application.service_total_pence or 0)
+	audit_credit_pence = int(application.audit_credit_pence or 0)
+	if service_total_pence <= 0 and getattr(application, "quote_amount_pence", None):
+		service_total_pence = int(application.quote_amount_pence or 0)
+	if service_total_pence <= 0 and getattr(application, "quoted_fee", None) is not None:
+		try:
+			service_total_pence = int(to_minor_units(application.quoted_fee, currency))
+		except Exception:
+			service_total_pence = 0
+
+	amount_paid_major = full_payment_amount_major(application)
+	if amount_paid_major <= 0 and service_total_pence > 0:
+		amount_paid_major = to_major_units(max(service_total_pence - audit_credit_pence, 0), currency)
+
+	amount_paid_label = format_email_money(amount_paid_major, currency=currency)
+	service_total_label = format_email_money(to_major_units(service_total_pence, currency), currency=currency)
+	credit_label = (
+		format_email_money(to_major_units(audit_credit_pence, currency), currency=currency)
+		if audit_credit_pence > 0
+		else ""
+	)
+	payment_id = (application.full_payment_id or "").strip() or "—"
+	paid_at = format_email_datetime(getattr(application, "payment_confirmed_at", None) or timezone.now())
+
+	plain_lines = [
+		f"Hi {customer_name},",
+		"",
+		f"Your payment for {service_name} is confirmed. Thank you.",
+		"",
+		f"File number: {file_number}",
+		f"Reference: {reference}",
+		f"Service: {service_name}",
+		f"Service fee: {service_total_label}",
+	]
+	if credit_label:
+		plain_lines.append(f"Assessment credit: -{credit_label}")
+	plain_lines.extend(
+		[
+			f"Amount paid: {amount_paid_label}",
+			f"Payment ID: {payment_id}",
+			f"Paid at: {paid_at}",
+			"",
+			"Please upload your documents using the link below.",
+			f"Upload documents: {upload_link}",
+			"",
+			"FlyOCI",
+		]
+	)
+	plain = "\n".join(plain_lines)
+
+	detail_rows = [
+		("File number", file_number, True),
+		("Reference", reference, False),
+		("Service", service_name, False),
+		("Service fee", service_total_label, False),
+	]
+	if credit_label:
+		detail_rows.append(("Assessment credit", f"-{credit_label}", False))
+	detail_rows.extend(
+		[
+			("Amount paid", amount_paid_label, True),
+			("Payment ID", payment_id, False),
+			("Paid at", paid_at, False),
+		]
+	)
+
+	row_html = []
+	for index, (label, value, emphasize) in enumerate(detail_rows):
+		border = "" if index == 0 else "border-top:1px solid #e8f0f8;"
+		value_style = (
+			"font-size:18px;font-weight:800;color:#0f7ee8;"
+			if label == "Amount paid"
+			else ("font-size:15px;font-weight:700;color:#041020;" if emphasize else "font-size:15px;font-weight:600;color:#041020;")
+		)
+		row_html.append(
+			f'<tr>'
+			f'<td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;width:42%;{border}">{escape(label)}</td>'
+			f'<td style="padding:12px 16px;{value_style}{border}">{escape(str(value))}</td>'
+			f"</tr>"
+		)
+
+	body_html = f"""
+		<p>Hi {escape(customer_name)},</p>
+		<p>Your payment for <strong>{escape(service_name)}</strong> is confirmed. Thank you.</p>
+		<table cellpadding="0" cellspacing="0" style="width:100%;margin:20px 0;border:1px solid #dce7f8;border-radius:12px;overflow:hidden;">
+		  {"".join(row_html)}
+		</table>
+		<p style="margin:0;font-size:13px;color:#627d98;">Please upload your required documents to continue processing your application.</p>
+	"""
+
 	_send_application_email(
 		application,
-		subject="FlyOCI - Payment Confirmed",
-		message=(
-			f"Reference number: {application.reference_number}\n"
-			"Your payment is confirmed. Please upload your documents using the link below.\n"
-			f"Upload documents: {upload_link}"
-		),
+		subject=f"FlyOCI — Payment confirmed · {file_number} · {amount_paid_label}",
+		message=plain,
 		html_message=_render_email_html(
 			title="Payment Confirmed",
-			body_html=(
-				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-				"<p>Your payment is confirmed. Please upload your documents using the link below.</p>"
-			),
+			body_html=body_html,
 			cta_label="Upload Documents",
 			cta_url=upload_link,
 		),
@@ -647,12 +744,18 @@ def _ensure_review_task_and_ops_notification(application: Application) -> None:
 
 def _fallback_operational_staff(roles: list[str] | None = None) -> StaffUser | None:
 	role_filters = roles or ["case_processor", "reviewer", "ops_manager", "admin"]
-	return StaffUser.objects.filter(is_active=True, role__in=role_filters).order_by("id").first()
+	return (
+		StaffUser.objects.filter(is_active=True, role__in=role_filters)
+		.exclude(access_scope="easyfly_only")
+		.order_by("id")
+		.first()
+	)
 
 
 def _resolve_case_ops_owner(application: Application, include_fallback: bool = True) -> StaffUser | None:
 	recent_task = (
 		Task.objects.filter(application=application, assigned_staff__isnull=False)
+		.exclude(assigned_staff__access_scope="easyfly_only")
 		.select_related("assigned_staff")
 		.order_by("-updated_at", "-id")
 		.first()
@@ -674,7 +777,7 @@ def _resolve_case_ops_owner(application: Application, include_fallback: bool = T
 			is_active=True,
 			username__iexact=username,
 			role__in=["case_processor", "reviewer", "ops_manager"],
-		).first()
+		).exclude(access_scope="easyfly_only").first()
 		if staff_user:
 			return staff_user
 
@@ -859,7 +962,12 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 	if not is_paid:
 		return
 
-	assignee = task_assignment_service.get_least_loaded_staff(roles=["case_processor", "reviewer", "ops_manager"]) or _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
+	# Keep continuity with existing case owner when present; otherwise least-loaded staff.
+	assignee = (
+		_resolve_case_ops_owner(application, include_fallback=False)
+		or task_assignment_service.get_least_loaded_staff(roles=["case_processor", "reviewer", "ops_manager"])
+		or _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
+	)
 	if not assignee:
 		return
 
@@ -1449,6 +1557,17 @@ def _login_otp_cache_key(email: str) -> str:
 
 def _login_otp_draft_cache_key(email: str) -> str:
 	return f"login_otp_draft:{email}"
+
+
+def _applicant_email_otp_cache_key(payer_id: int, email: str) -> str:
+	return f"applicant_email_otp:{payer_id}:{email.strip().lower()}"
+
+
+def _applicant_email_verified_cache_key(token: str) -> str:
+	return f"applicant_email_verified:{token}"
+
+
+APPLICANT_EMAIL_VERIFIED_TTL_SECONDS = 30 * 60
 
 
 def _generate_numeric_otp() -> str:
@@ -2147,6 +2266,93 @@ def get_or_create_core_user(auth_user):
 	return core_user
 
 
+def customer_application_q(core_user) -> Q:
+	"""Apps owned by the customer or started by them for a verified co-applicant."""
+	return Q(user=core_user) | Q(created_by=core_user)
+
+
+def customer_application_related_q(core_user, prefix: str = "application") -> Q:
+	return Q(**{f"{prefix}__user": core_user}) | Q(**{f"{prefix}__created_by": core_user})
+
+
+def ensure_applicant_account(email: str, full_name: str = "", phone: str = ""):
+	"""Create or fetch AuthUser + core User so a verified co-applicant can log in later."""
+	email = (email or "").strip()
+	if not email:
+		raise ValueError("email is required")
+
+	auth_user = AuthUser.objects.filter(email__iexact=email).first()
+	if not auth_user:
+		base_username = (email.split("@")[0] or "user")[:100]
+		username = base_username
+		suffix = 1
+		while AuthUser.objects.filter(username=username).exists():
+			username = f"{base_username}{suffix}"[:150]
+			suffix += 1
+		parts = (full_name or "").strip().split(None, 1)
+		auth_user = AuthUser(
+			username=username,
+			email=email,
+			first_name=parts[0] if parts else "",
+			last_name=parts[1] if len(parts) > 1 else "",
+		)
+		auth_user.set_unusable_password()
+		auth_user.save()
+
+	core_user = User.objects.filter(email__iexact=email).first()
+	if not core_user:
+		parts = (full_name or "").strip().split(None, 1)
+		core_user = User.objects.create(
+			email=auth_user.email or email,
+			first_name=parts[0] if parts else (auth_user.first_name or ""),
+			last_name=parts[1] if len(parts) > 1 else (auth_user.last_name or ""),
+			phone_number=phone or "",
+		)
+	elif phone and not (core_user.phone_number or "").strip():
+		core_user.phone_number = phone
+		core_user.save(update_fields=["phone_number"])
+
+	return auth_user, core_user
+
+
+def resolve_application_owner_for_create(
+	payer_core_user,
+	*,
+	applicant_email: str = "",
+	applicant_name: str = "",
+	applicant_mobile: str = "",
+	verification_token: str = "",
+):
+	"""
+	Same email as payer → payer owns the app.
+	Different email → requires a valid OTP verification token; then applicant owns the app
+	and payer is stored as created_by so both dashboards can see it.
+	"""
+	payer_email = (getattr(payer_core_user, "email", "") or "").strip().lower()
+	email = (applicant_email or "").strip()
+	if not email or email.lower() == payer_email:
+		return payer_core_user, None
+
+	token = (verification_token or "").strip()
+	if not token:
+		raise ValueError("Applicant email must be verified with OTP before creating this application.")
+
+	payload = cache.get(_applicant_email_verified_cache_key(token))
+	if not isinstance(payload, dict):
+		raise ValueError("Applicant email verification expired. Please verify again.")
+	if int(payload.get("payer_id") or 0) != int(payer_core_user.id):
+		raise ValueError("Applicant email verification is invalid for this account.")
+	if str(payload.get("email") or "").strip().lower() != email.lower():
+		raise ValueError("Verified email does not match the applicant email.")
+
+	_, owner = ensure_applicant_account(
+		email,
+		full_name=applicant_name or str(payload.get("full_name") or ""),
+		phone=applicant_mobile or str(payload.get("mobile") or ""),
+	)
+	return owner, payer_core_user
+
+
 def generate_reference_number():
 	prefix = timezone.now().strftime("FO-%Y%m")
 	latest = Application.objects.filter(reference_number__startswith=prefix).aggregate(Max("id"))["id__max"]
@@ -2208,7 +2414,7 @@ class RegisterAPIView(APIView):
 		cache.delete(f"signup_draft:{email}")
 
 		latest_application = (
-			Application.objects.filter(user=core_user).order_by("-created_at").only("id", "reference_number").first()
+			Application.objects.filter(customer_application_q(core_user)).order_by("-created_at").only("id", "reference_number").first()
 			if core_user
 			else None
 		)
@@ -2346,11 +2552,14 @@ class RequestLoginOTPAPIView(APIView):
 
 		if not email:
 			return api_error("Email is required.", error_code="VALIDATION_ERROR")
-		if not AuthUser.objects.filter(email=email).exists():
+		if not AuthUser.objects.filter(email__iexact=email).exists():
 			return api_error("Email not found. Please sign up first.", error_code="USER_NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
 		otp = _generate_numeric_otp()
-		cache.set(_login_otp_cache_key(email), otp, timeout=SIGNUP_OTP_EXPIRY_MINUTES * 60)
+		# Normalize cache key to the AuthUser's stored email so verify matches.
+		auth_user = AuthUser.objects.filter(email__iexact=email).first()
+		cache_email = auth_user.email if auth_user else email
+		cache.set(_login_otp_cache_key(cache_email), otp, timeout=SIGNUP_OTP_EXPIRY_MINUTES * 60)
 
 		try:
 			send_mail(
@@ -2404,26 +2613,30 @@ class VerifyLoginOTPAPIView(APIView):
 		if not otp:
 			return api_error("OTP is required.", error_code="VALIDATION_ERROR")
 
-		cached_otp = cache.get(_login_otp_cache_key(email))
+		auth_user = AuthUser.objects.filter(email__iexact=email).first()
+		if not auth_user:
+			return api_error("Email not found. Please sign up first.", error_code="USER_NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		cached_otp = cache.get(_login_otp_cache_key(auth_user.email))
+		if not cached_otp:
+			# Fallback for older clients that cached against the typed email.
+			cached_otp = cache.get(_login_otp_cache_key(email))
 		if not cached_otp:
 			return api_error("OTP expired or not requested.", error_code="OTP_EXPIRED", http_status=status.HTTP_400_BAD_REQUEST)
 		if otp != cached_otp:
 			return api_error("Invalid OTP.", error_code="INVALID_OTP", http_status=status.HTTP_400_BAD_REQUEST)
-
-		auth_user = AuthUser.objects.filter(email=email).first()
-		if not auth_user:
-			return api_error("Email not found. Please sign up first.", error_code="USER_NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
 		refresh = RefreshToken.for_user(auth_user)
 		auth_user.last_login = timezone.now()
 		auth_user.save(update_fields=["last_login"])
 		
 		# Update last_activity on custom User model to reset idle timeout
-		core_user = User.objects.filter(email=email).first()
+		core_user = User.objects.filter(email__iexact=auth_user.email).first()
 		if core_user:
 			core_user.last_activity = timezone.now()
 			core_user.save(update_fields=["last_activity"])
 		
+		cache.delete(_login_otp_cache_key(auth_user.email))
 		cache.delete(_login_otp_cache_key(email))
 
 		return api_success(
@@ -2434,6 +2647,161 @@ class VerifyLoginOTPAPIView(APIView):
 					"access": str(refresh.access_token),
 					"refresh": str(refresh),
 				},
+			},
+		)
+
+
+class ApplicantEmailRequestOTPAPIView(APIView):
+	"""Logged-in customer verifies a co-applicant email before assigning application ownership."""
+
+	permission_classes = [permissions.IsAuthenticated]
+
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		if not core_user:
+			return api_error("Authentication required.", error_code="UNAUTHORIZED", http_status=status.HTTP_401_UNAUTHORIZED)
+
+		email = str(request.data.get("email") or "").strip()
+		full_name = str(request.data.get("full_name") or "").strip()
+		mobile = str(request.data.get("mobile") or request.data.get("mobile_number") or "").strip()
+
+		if not email or "@" not in email:
+			return api_error("A valid applicant email is required.", error_code="VALIDATION_ERROR")
+
+		payer_email = (core_user.email or "").strip().lower()
+		if email.lower() == payer_email:
+			return api_success(
+				"This email matches your account — no OTP required.",
+				{
+					"email": email,
+					"already_owned": True,
+					"otp_expires_in_minutes": 0,
+				},
+			)
+
+		otp = _generate_numeric_otp()
+		cache.set(
+			_applicant_email_otp_cache_key(core_user.id, email),
+			{"otp": otp, "full_name": full_name, "mobile": mobile},
+			timeout=SIGNUP_OTP_EXPIRY_MINUTES * 60,
+		)
+
+		try:
+			send_mail(
+				subject="FlyOCI — Verify applicant email",
+				message=(
+					f"Your FlyOCI verification code is {otp}. "
+					f"It expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes."
+				),
+				from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
+				recipient_list=[email],
+				html_message=_render_email_html(
+					title="Verify applicant email",
+					body_html=(
+						"<p>Someone started a FlyOCI application listing you as an applicant. "
+						"Enter this code to verify your email:</p>"
+						"<div style=\"text-align:center;margin:24px 0;\">"
+						f"  <span style=\"font-size:36px;font-weight:800;letter-spacing:8px;color:#1a56db;background:#eef4ff;padding:16px 32px;border-radius:10px;display:inline-block;\">{otp}</span>"
+						"</div>"
+						f"<p style=\"color:#6b7d92;font-size:13px;\">Expires in {SIGNUP_OTP_EXPIRY_MINUTES} minutes. Do not share this code.</p>"
+					),
+				),
+				fail_silently=False,
+			)
+		except Exception:
+			if settings.DEBUG:
+				return api_success(
+					"OTP generated (DEV mode: email unavailable).",
+					{
+						"email": email,
+						"otp_expires_in_minutes": SIGNUP_OTP_EXPIRY_MINUTES,
+						"otp": otp,
+						"already_owned": False,
+					},
+				)
+			return api_error(
+				"Failed to send verification email.",
+				error_code="SMTP_ERROR",
+				http_status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+			)
+
+		return api_success(
+			"Verification code sent to the applicant email.",
+			{
+				"email": email,
+				"otp_expires_in_minutes": SIGNUP_OTP_EXPIRY_MINUTES,
+				"already_owned": False,
+			},
+		)
+
+
+class ApplicantEmailVerifyOTPAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		if not core_user:
+			return api_error("Authentication required.", error_code="UNAUTHORIZED", http_status=status.HTTP_401_UNAUTHORIZED)
+
+		email = str(request.data.get("email") or "").strip()
+		otp = str(request.data.get("otp") or "").strip()
+		full_name = str(request.data.get("full_name") or "").strip()
+		mobile = str(request.data.get("mobile") or request.data.get("mobile_number") or "").strip()
+
+		if not email or "@" not in email:
+			return api_error("A valid applicant email is required.", error_code="VALIDATION_ERROR")
+		if not otp:
+			return api_error("OTP is required.", error_code="VALIDATION_ERROR")
+
+		payer_email = (core_user.email or "").strip().lower()
+		if email.lower() == payer_email:
+			return api_success(
+				"This email matches your account — already verified.",
+				{
+					"email": email,
+					"already_owned": True,
+					"verification_token": "",
+				},
+			)
+
+		cached = cache.get(_applicant_email_otp_cache_key(core_user.id, email))
+		if not cached:
+			return api_error(
+				"OTP expired or not requested.",
+				error_code="OTP_EXPIRED",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		cached_otp = cached.get("otp") if isinstance(cached, dict) else cached
+		if str(cached_otp) != otp:
+			return api_error("Invalid OTP.", error_code="INVALID_OTP", http_status=status.HTTP_400_BAD_REQUEST)
+
+		if isinstance(cached, dict):
+			full_name = full_name or str(cached.get("full_name") or "")
+			mobile = mobile or str(cached.get("mobile") or "")
+
+		ensure_applicant_account(email, full_name=full_name, phone=mobile)
+		cache.delete(_applicant_email_otp_cache_key(core_user.id, email))
+
+		token = secrets.token_urlsafe(32)
+		cache.set(
+			_applicant_email_verified_cache_key(token),
+			{
+				"email": email,
+				"payer_id": core_user.id,
+				"full_name": full_name,
+				"mobile": mobile,
+			},
+			timeout=APPLICANT_EMAIL_VERIFIED_TTL_SECONDS,
+		)
+
+		return api_success(
+			"Applicant email verified.",
+			{
+				"email": email,
+				"already_owned": False,
+				"verification_token": token,
+				"expires_in_seconds": APPLICANT_EMAIL_VERIFIED_TTL_SECONDS,
 			},
 		)
 
@@ -3051,11 +3419,14 @@ class AdminLoginAPIView(APIView):
 			return api_error("Invalid credentials.", error_code="INVALID_CREDENTIALS", http_status=status.HTTP_401_UNAUTHORIZED)
 
 		if not staff_user.is_active:
-			# Temporary behavior: allow login to reactivate deactivated account.
-			staff_user.is_active = True
+			return api_error(
+				"This staff account is inactive. Ask an admin to reactivate it.",
+				error_code="ACCOUNT_INACTIVE",
+				http_status=status.HTTP_403_FORBIDDEN,
+			)
 		staff_user.last_login = timezone.now()
 		staff_user.last_login_ip = ip_address
-		staff_user.save(update_fields=["is_active", "last_login", "last_login_ip"])
+		staff_user.save(update_fields=["last_login", "last_login_ip"])
 		reset_failed_staff_logins(staff_user)
 		clear_staff_auto_logout(staff_user)
 		record_staff_activity(staff_user)
@@ -3274,8 +3645,46 @@ class AdminStaffListAPIView(APIView):
 	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
 
 	def get(self, request):
-		queryset = StaffUser.objects.filter(is_active=True).order_by("full_name")
-		return api_success("Staff users fetched successfully.", StaffUserPublicSerializer(queryset, many=True).data)
+		queryset = StaffUser.objects.all().order_by("full_name")
+
+		# Assignee pickers can request active-only; staff management lists everyone.
+		active_only = str(request.query_params.get("active_only") or "").strip().lower() in {"1", "true", "yes"}
+		if active_only:
+			queryset = queryset.filter(is_active=True)
+
+		status_filter = str(request.query_params.get("status") or "").strip().lower()
+		if status_filter == "active":
+			queryset = queryset.filter(is_active=True)
+		elif status_filter == "inactive":
+			queryset = queryset.filter(is_active=False)
+
+		exclude_admin = str(request.query_params.get("exclude_admin") or "").strip().lower() in {"1", "true", "yes"}
+		if exclude_admin:
+			queryset = queryset.exclude(role="admin")
+
+		rows = list(queryset)
+		# Summary counts for the same scoped set (before status slice for KPIs).
+		# When status is applied, KPIs should still reflect full scoped totals.
+		summary_qs = StaffUser.objects.all()
+		if exclude_admin:
+			summary_qs = summary_qs.exclude(role="admin")
+		if active_only:
+			summary_qs = summary_qs.filter(is_active=True)
+		total = summary_qs.count()
+		active = summary_qs.filter(is_active=True).count()
+		inactive = total - active
+
+		return api_success(
+			"Staff users fetched successfully.",
+			{
+				"staff_users": StaffUserPublicSerializer(rows, many=True).data,
+				"summary": {
+					"total": total,
+					"active": active,
+					"inactive": inactive,
+				},
+			},
+		)
 
 
 class AdminStaffUpdateAPIView(APIView):
@@ -3310,6 +3719,11 @@ class AdminStaffUpdateAPIView(APIView):
 
 		if "full_name" in validated:
 			staff_user.full_name = validated["full_name"].strip()
+		if "username" in validated and validated["username"]:
+			username = validated["username"].strip()
+			if StaffUser.objects.filter(username=username).exclude(id=staff_user.id).exists():
+				return api_error("A staff user with this username already exists.", error_code="VALIDATION_ERROR")
+			staff_user.username = username
 		if "email" in validated:
 			staff_user.email = validated["email"]
 		if "phone" in validated:
@@ -3321,7 +3735,7 @@ class AdminStaffUpdateAPIView(APIView):
 		if "is_active" in validated:
 			staff_user.is_active = validated["is_active"]
 
-		staff_user.save(update_fields=["full_name", "email", "phone", "role", "access_scope", "is_active"])
+		staff_user.save(update_fields=["full_name", "username", "email", "phone", "role", "access_scope", "is_active"])
 		if "role" in validated and role_before != staff_user.role:
 			_log_staff_audit_action(
 				staff_user=request.user,
@@ -3329,7 +3743,7 @@ class AdminStaffUpdateAPIView(APIView):
 				target=f"staff_id:{staff_user.id}|from:{role_before}|to:{staff_user.role}",
 				ip_address=ip_address,
 			)
-		if any(field in validated for field in ["full_name", "email", "phone", "access_scope", "is_active"]):
+		if any(field in validated for field in ["full_name", "username", "email", "phone", "access_scope", "is_active"]):
 			_log_staff_audit_action(
 				staff_user=request.user,
 				action="updated_user",
@@ -3742,7 +4156,7 @@ class AdminDashboardOverviewAPIView(APIView):
 			for log in recent_access_logs
 		]
 
-		staff_rows = StaffUser.objects.filter(is_active=True)
+		staff_rows = StaffUser.objects.filter(is_active=True).exclude(access_scope="easyfly_only")
 		if not is_admin_viewer:
 			staff_rows = staff_rows.exclude(role="admin")
 		staff_rows = staff_rows.order_by("full_name")
@@ -4615,8 +5029,8 @@ class EasyFlyBookingPaymentConfirmAPIView(APIView):
 		booking.razorpay_payment_id = payment_data["payment_id"]
 		booking.razorpay_signature = "stripe"
 		booking.payment_status = "paid"
-		booking.amount_received = max(int(booking.amount_received or 0), int(booking.amount_paid or 0))
-		booking.amount_due = max(0, int(booking.amount_paid or 0) - int(booking.amount_received or 0))
+		booking.amount_received = max(int(booking.amount_received or 0), int(booking.pay_agreed or booking.amount_paid or 0))
+		booking.amount_due = max(0, int(booking.pay_agreed or 0) - int(booking.amount_received or 0))
 		booking.save(update_fields=["razorpay_order_id", "razorpay_payment_id", "razorpay_signature", "payment_status", "amount_received", "amount_due", "updated_at"])
 
 		return api_success("EasyFly payment confirmed.", EasyFlyBookingSerializer(booking, context={"request": request}).data, http_status=status.HTTP_200_OK)
@@ -5670,11 +6084,24 @@ class ApplicationListCreateAPIView(APIView):
 		return None
 
 	def get(self, request):
+		task_prefetch = Prefetch(
+			"tasks",
+			queryset=Task.objects.select_related("assigned_staff").order_by("-updated_at", "-id"),
+		)
 		if self._is_staff_request(request):
-			queryset = Application.objects.select_related("service", "user").order_by("-created_at")
+			queryset = (
+				Application.objects.select_related("service", "user")
+				.prefetch_related(task_prefetch)
+				.order_by("-created_at")
+			)
 		else:
 			core_user = get_or_create_core_user(request.user)
-			queryset = Application.objects.filter(user=core_user).select_related("service", "user").order_by("-created_at")
+			queryset = (
+				Application.objects.filter(customer_application_q(core_user))
+				.select_related("service", "user", "created_by")
+				.prefetch_related(task_prefetch)
+				.order_by("-created_at")
+			)
 		serialized = ApplicationSerializer(queryset, many=True).data
 		for index, app in enumerate(queryset):
 			serialized[index]["stage"] = self.resolve_kanban_stage_for_app(app)
@@ -5763,6 +6190,11 @@ class ApplicationCreateAPIView(APIView):
 		applicant_email = str(request.data.get("applicant_email") or "").strip()
 		applicant_mobile = str(request.data.get("applicant_mobile") or "").strip()
 		applicant_from = str(request.data.get("applying_from") or "").strip()
+		verification_token = str(
+			request.data.get("applicant_email_verification_token")
+			or request.data.get("email_verification_token")
+			or ""
+		).strip()
 		note_parts = []
 		if applicant_name:
 			note_parts.append(f"Applicant: {applicant_name}")
@@ -5774,8 +6206,20 @@ class ApplicationCreateAPIView(APIView):
 			note_parts.append(f"Applying from: {applicant_from}")
 		applicant_notes = " | ".join(note_parts)
 
+		try:
+			owner_user, created_by_user = resolve_application_owner_for_create(
+				core_user,
+				applicant_email=applicant_email,
+				applicant_name=applicant_name,
+				applicant_mobile=applicant_mobile,
+				verification_token=verification_token,
+			)
+		except ValueError as exc:
+			return api_error(str(exc), error_code="EMAIL_NOT_VERIFIED", http_status=status.HTTP_400_BAD_REQUEST)
+
 		app = Application.objects.create(
-			user=core_user,
+			user=owner_user,
+			created_by=created_by_user,
 			service=service,
 			case_type=case_type,
 			reference_number=generate_reference_number(),
@@ -5790,7 +6234,12 @@ class ApplicationCreateAPIView(APIView):
 			app,
 			action="application_created",
 			actor=f"customer:{core_user.email or core_user.id}",
-			metadata={"current_stage": app.current_stage, "application_status": app.application_status},
+			metadata={
+				"current_stage": app.current_stage,
+				"application_status": app.application_status,
+				"owner_email": getattr(owner_user, "email", None),
+				"created_by_email": getattr(created_by_user, "email", None) if created_by_user else None,
+			},
 		)
 		app.save(update_fields=["audit_logs", "updated_at"])
 		_send_application_email(
@@ -5814,6 +6263,8 @@ class ApplicationCreateAPIView(APIView):
 				"application_id": str(app.id),
 				"status": "created",
 				"reference_number": app.reference_number,
+				"owner_email": getattr(owner_user, "email", None),
+				"created_for_other": bool(created_by_user),
 			},
 			http_status=status.HTTP_201_CREATED,
 		)
@@ -5827,7 +6278,7 @@ class ApplicationDetailAPIView(APIView):
 		if isinstance(getattr(request, "user", None), StaffUser):
 			return Application.objects.filter(reference_number=reference_number).select_related("service", "user").first()
 		core_user = get_or_create_core_user(request.user)
-		return Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		return Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service", "user", "created_by").first()
 
 	def get(self, request, reference_number):
 		app = self.get_object(request, reference_number)
@@ -5907,7 +6358,7 @@ class ApplicationStatusAPIView(APIView):
 
 	def get(self, request, reference_number):
 		core_user = get_or_create_core_user(request.user)
-		app = Application.objects.filter(reference_number=reference_number, user=core_user).first()
+		app = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -5929,7 +6380,7 @@ class ApplicationDetailByIdAPIView(APIView):
 		if isinstance(getattr(request, "user", None), StaffUser):
 			return Application.objects.filter(id=application_id).select_related("service", "user").first()
 		core_user = get_or_create_core_user(request.user)
-		return Application.objects.filter(id=application_id, user=core_user).select_related("service", "user").first()
+		return Application.objects.filter(customer_application_q(core_user), id=application_id).select_related("service", "user", "created_by").first()
 
 	def get(self, request, application_id):
 		app = self._get_object(request, application_id)
@@ -6740,7 +7191,7 @@ class ApplicationDocumentsAPIView(APIView):
 			return Application.objects.filter(reference_number=reference_number).first()
 
 		core_user = get_or_create_core_user(request.user)
-		return Application.objects.filter(reference_number=reference_number, user=core_user).first()
+		return Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).first()
 
 	def get(self, request, reference_number):
 		app = self.get_application(request, reference_number)
@@ -6813,7 +7264,7 @@ class ApplicationResubmitForReviewAPIView(APIView):
 	@transaction.atomic
 	def post(self, request, reference_number):
 		core_user = get_or_create_core_user(request.user)
-		app = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service").first()
+		app = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service").first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -6888,7 +7339,9 @@ class DocumentFileAccessAPIView(APIView):
 			if document.application.user_id != core_user.id:
 				return api_error("You do not have access to this document.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
 		else:
-			if request.user.role not in {"admin", "ops_manager"}:
+			# Case-working roles need view/download for My Cases and pipeline work.
+			allowed_staff_roles = {"admin", "ops_manager", "case_processor", "reviewer", "support_agent"}
+			if request.user.role not in allowed_staff_roles:
 				return api_error("Your role does not have download permission.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
 			download = request.query_params.get("download", "0") == "1"
 			if download and request.user.role == "admin":
@@ -6932,7 +7385,7 @@ class AuditCreateAPIView(APIView):
 		if not reference_number:
 			return api_error("reference_number is required.", error_code="VALIDATION_ERROR")
 
-		app = Application.objects.filter(reference_number=reference_number, user=core_user).first()
+		app = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -6953,7 +7406,7 @@ class AuditDetailAPIView(APIView):
 
 	def get(self, request, audit_id):
 		core_user = get_or_create_core_user(request.user)
-		audit = AuditReport.objects.filter(id=audit_id, application__user=core_user).first()
+		audit = AuditReport.objects.filter(customer_application_related_q(core_user), id=audit_id).first()
 		if not audit:
 			return api_error("Audit not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -6965,7 +7418,7 @@ class AuditFindingsAPIView(APIView):
 
 	def get(self, request, audit_id):
 		core_user = get_or_create_core_user(request.user)
-		audit = AuditReport.objects.filter(id=audit_id, application__user=core_user).first()
+		audit = AuditReport.objects.filter(customer_application_related_q(core_user), id=audit_id).first()
 		if not audit:
 			return api_error("Audit not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -7017,7 +7470,7 @@ class DocumentAuditUploadAPIView(APIView):
 		if not uploaded_file:
 			return api_error("file is required.", error_code="VALIDATION_ERROR")
 
-		application = Application.objects.filter(reference_number=reference_number, user=core_user).first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		# Block uploads only when application is already back in admin review.
@@ -7128,7 +7581,7 @@ class DocumentAuditStatusAPIView(APIView):
 
 	def get(self, request, audit_id):
 		core_user = get_or_create_core_user(request.user)
-		audit_report = AuditReport.objects.filter(id=audit_id, application__user=core_user).select_related("application", "application__service").first()
+		audit_report = AuditReport.objects.filter(customer_application_related_q(core_user), id=audit_id).select_related("application", "application__service").first()
 		if not audit_report:
 			return api_error("Audit not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -7148,7 +7601,7 @@ class AuditPaymentCreateOrderAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		reference_number = serializer.validated_data["reference_number"]
-		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		if application.audit_fee_paid:
@@ -7249,7 +7702,7 @@ class AuditPaymentVerifyAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		validated_data = serializer.validated_data
-		application = Application.objects.filter(reference_number=validated_data["reference_number"], user=core_user).select_related("service").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=validated_data["reference_number"]).select_related("service").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -7324,7 +7777,7 @@ class AuditSkipAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		reference_number = serializer.validated_data["reference_number"]
-		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		if application.payment_confirmed or application.full_payment_status == "paid":
@@ -7744,7 +8197,7 @@ class FullPaymentCreateOrderAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		validated_data = serializer.validated_data
-		application = Application.objects.filter(reference_number=validated_data["reference_number"], user=core_user).select_related("service").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=validated_data["reference_number"]).select_related("service").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -7869,7 +8322,7 @@ class FullPaymentSelectPlanAPIView(APIView):
 
 		validated_data = serializer.validated_data
 		application = (
-			Application.objects.filter(reference_number=validated_data["reference_number"], user=core_user)
+			Application.objects.filter(customer_application_q(core_user), reference_number=validated_data["reference_number"])
 			.select_related("service")
 			.first()
 		)
@@ -8042,6 +8495,12 @@ class TaskAssignStaffAPIView(APIView):
 		staff = StaffUser.objects.filter(id=staff_id, is_active=True).first()
 		if not staff:
 			return api_error("Staff member not found or is inactive.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if getattr(staff, "access_scope", "all") == "easyfly_only":
+			return api_error(
+				"EasyFly-only staff cannot be assigned FlyOCI cases.",
+				error_code="INVALID_ASSIGNEE",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
 
 		task.assigned_staff = staff
 		task.updated_at = timezone.now()
@@ -8113,6 +8572,12 @@ class AdminTaskAssignDirectAPIView(APIView):
 		staff = StaffUser.objects.filter(id=staff_id).first()
 		if not staff:
 			return api_error("Staff member not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if getattr(staff, "access_scope", "all") == "easyfly_only":
+			return api_error(
+				"EasyFly-only staff cannot be assigned FlyOCI cases.",
+				error_code="INVALID_ASSIGNEE",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
 
 		task.assigned_staff = staff
 		task.updated_at = timezone.now()
@@ -8138,7 +8603,7 @@ class FullPaymentVerifyAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		validated_data = serializer.validated_data
-		application = Application.objects.filter(reference_number=validated_data["reference_number"], user=core_user).select_related("service").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=validated_data["reference_number"]).select_related("service").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8275,7 +8740,7 @@ class CartFullPaymentCreateOrderAPIView(APIView):
 			return api_error("At least one application reference is required.", error_code="VALIDATION_ERROR")
 
 		applications = list(
-			Application.objects.filter(reference_number__in=reference_numbers, user=core_user).select_related("service")
+			Application.objects.filter(customer_application_q(core_user), reference_number__in=reference_numbers).select_related("service")
 		)
 		by_ref = {(app.reference_number or "").strip().upper(): app for app in applications}
 		missing = [ref for ref in reference_numbers if ref not in by_ref]
@@ -8409,7 +8874,7 @@ class CartFullPaymentVerifyAPIView(APIView):
 			return api_error("Payment cart does not match these applications.", error_code="PAYMENT_MISMATCH", http_status=status.HTTP_400_BAD_REQUEST)
 
 		applications = list(
-			Application.objects.filter(reference_number__in=reference_numbers, user=core_user).select_related("service")
+			Application.objects.filter(customer_application_q(core_user), reference_number__in=reference_numbers).select_related("service")
 		)
 		if len(applications) != len(reference_numbers):
 			return api_error("One or more applications were not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
@@ -8455,7 +8920,7 @@ class PassportRenewalRequestSubmitAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		reference_number = serializer.validated_data["reference_number"]
-		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service", "user", "created_by").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		if not _is_passport_renewal_application(application):
@@ -8534,7 +8999,7 @@ class PassportRenewalQuoteDetailAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		reference_number = serializer.validated_data["reference_number"]
-		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service", "user", "created_by").first()
 		if not application or not _is_passport_renewal_application(application):
 			return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8628,7 +9093,7 @@ class PassportRenewalQuoteCreateOrderAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		reference_number = serializer.validated_data["reference_number"]
-		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service", "user", "created_by").first()
 		if not application or not _is_passport_renewal_application(application):
 			return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8707,7 +9172,7 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
 		reference_number = serializer.validated_data["reference_number"]
-		application = Application.objects.filter(reference_number=reference_number, user=core_user).select_related("service", "user").first()
+		application = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service", "user", "created_by").first()
 		if not application or not _is_passport_renewal_application(application):
 			return api_error("Case not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		if not application.quoted_fee and application.quote_amount_pence is None:
@@ -8826,7 +9291,7 @@ class PaymentCheckoutAPIView(APIView):
 		if not reference_number:
 			return api_error("reference_number is required.", error_code="VALIDATION_ERROR")
 
-		app = Application.objects.filter(reference_number=reference_number, user=core_user).first()
+		app = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8866,7 +9331,7 @@ class OrderListAPIView(APIView):
 
 	def get(self, request):
 		core_user = get_or_create_core_user(request.user)
-		orders = Order.objects.filter(application__user=core_user).order_by("-created_at")
+		orders = Order.objects.filter(customer_application_related_q(core_user)).order_by("-created_at")
 		return api_success("Orders fetched successfully.", OrderSerializer(orders, many=True).data)
 
 
@@ -8875,7 +9340,7 @@ class OrderDetailAPIView(APIView):
 
 	def get(self, request, order_id):
 		core_user = get_or_create_core_user(request.user)
-		order = Order.objects.filter(id=order_id, application__user=core_user).first()
+		order = Order.objects.filter(customer_application_related_q(core_user), id=order_id).first()
 		if not order:
 			return api_error("Order not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		return api_success("Order fetched successfully.", OrderSerializer(order).data)
