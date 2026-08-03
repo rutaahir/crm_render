@@ -226,6 +226,12 @@ def sync_obsolete_open_tasks(*, tasks: list[Task] | None = None, actor: StaffUse
             new_status="completed",
             actor=actor,
         )
+        try:
+            from core.services.admin_pending_action_reminder_service import resolve_task_action_alerts
+
+            resolve_task_action_alerts(task)
+        except Exception:
+            pass
         synced += 1
     return synced
 
@@ -263,6 +269,12 @@ def complete_pending_tasks(
             new_status="completed",
             actor=actor,
         )
+        try:
+            from core.services.admin_pending_action_reminder_service import resolve_task_action_alerts
+
+            resolve_task_action_alerts(task)
+        except Exception:
+            pass
         completed_count += 1
     return completed_count
 

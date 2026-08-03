@@ -829,7 +829,10 @@ class Application(models.Model):
     magic_link_expires = models.DateTimeField(null=True, blank=True, help_text="When magic link expires")
     payment_confirmed = models.BooleanField(default=False)
     payment_confirmed_at = models.DateTimeField(null=True, blank=True)
-    audit_fee_pence = models.PositiveIntegerField(default=1500)
+    audit_fee_pence = models.PositiveIntegerField(
+        default=0,
+        help_text="Early assessment fee in pence (0 = not offered; customer pays full service fee).",
+    )
     audit_fee_paid = models.BooleanField(default=False)
     audit_fee_paid_at = models.DateTimeField(null=True, blank=True)
     audit_payment_order_id = models.CharField(max_length=255, blank=True)
@@ -986,6 +989,8 @@ class DocumentDeletionRequest(models.Model):
     service_name = models.CharField(max_length=255, blank=True, default="")
     service_type = models.CharField(max_length=64, blank=True, default="", db_index=True)
     requested_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    # Last time staff were emailed (initial request or 2-day reminder).
+    last_staff_notified_at = models.DateTimeField(null=True, blank=True, db_index=True)
     # Stored as bigint id (no DB FK): staff_users.id is bigint while migration state
     # still treats StaffUser PK as AutoField, which breaks MySQL FK creation.
     reviewed_by_staff_id = models.PositiveBigIntegerField(null=True, blank=True, db_index=True)
@@ -2096,6 +2101,8 @@ class EasyFlyBooking(models.Model):
     pnr = models.CharField(max_length=20, db_index=True)
     pax_name = models.CharField(max_length=255)
     airline_code = models.CharField(max_length=10)
+    from_airport = models.CharField(max_length=10, blank=True, default="", help_text="Origin airport IATA code.")
+    to_airport = models.CharField(max_length=10, blank=True, default="", help_text="Destination airport IATA code.")
     dep_date = models.DateField()
     return_date = models.DateField()
     amount_paid = models.PositiveIntegerField(

@@ -9,5 +9,6 @@ celery
 stripe
 Pillow
 passporteye
+pypdf
 gunicorn
 python-dotenv

@@ -53,7 +53,8 @@ class AdminServiceListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    # Services & Categories share one console page — either module grant is enough.
+    required_modules = ["services", "categories"]
 
     def get(self, request):
         queryset = Service.objects.select_related("category").prefetch_related("fee_plans").order_by("service_name")
@@ -187,7 +188,7 @@ class AdminServiceDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    required_modules = ["services", "categories"]
 
     def get(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).select_related("category").prefetch_related("fee_plans").first()

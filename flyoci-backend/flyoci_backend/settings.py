@@ -239,6 +239,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "core.tasks.run_service_reminders_task",
         "schedule": crontab(minute="*/30"),
     },
+    "run-admin-pending-action-reminders": {
+        "task": "core.tasks.run_admin_pending_action_reminders_task",
+        # Daily scan; the service itself enforces a 2-day gap between emails.
+        "schedule": crontab(hour=9, minute=0),
+    },
 }
 
 DOCUMENT_AES256_KEY = os.getenv("DOCUMENT_AES256_KEY", "")

@@ -321,7 +321,7 @@ class DocumentDeletionRequestAdmin(admin.ModelAdmin):
     )
     list_filter = ('status', 'service_type', 'requested_at')
     search_fields = ('reference_number', 'file_number', 'customer_email', 'service_name')
-    readonly_fields = ('requested_at', 'updated_at', 'executed_at', 'reviewed_at')
+    readonly_fields = ('requested_at', 'updated_at', 'executed_at', 'reviewed_at', 'last_staff_notified_at')
 
 
 @admin.register(AuditReport)

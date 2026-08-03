@@ -17,13 +17,9 @@ CLOSED_TASK_STATUSES = {"completed", "cancelled"}
 
 
 def _customer_name(application: Application | None) -> str:
-    if not application:
-        return ""
-    user = getattr(application, "user", None)
-    if not user:
-        return ""
-    full_name = f"{getattr(user, 'first_name', '')} {getattr(user, 'last_name', '')}".strip()
-    return full_name or getattr(user, "email", "") or ""
+    from core.utils.customer_name import resolve_application_customer_name
+
+    return resolve_application_customer_name(application)
 
 
 def _task_display_name(task: Task) -> str:

@@ -76,7 +76,11 @@ def deletion_request_payload(row: DocumentDeletionRequest) -> dict:
     }
 
 
-def notify_staff_document_deletion_requested(row: DocumentDeletionRequest) -> None:
+def notify_staff_document_deletion_requested(
+    row: DocumentDeletionRequest,
+    *,
+    is_reminder: bool = False,
+) -> None:
     """Email + console alert for admin/ops when a customer requests document deletion."""
     reference = (row.reference_number or f"APP-{row.application_id}").strip()
     file_number = (row.file_number or reference).strip()
@@ -84,22 +88,30 @@ def notify_staff_document_deletion_requested(row: DocumentDeletionRequest) -> No
     service = (row.service_name or row.service_type or "Service").strip()
     reason = (row.reason or "").strip() or "No reason provided"
     docs_url = f"{get_frontend_base_url()}/admin/docs"
+    now_ts = timezone.now()
+    alert_title = (
+        "Reminder: document deletion request" if is_reminder else "Document deletion request"
+    )
+    alert_message = (
+        f"{'Still pending — ' if is_reminder else ''}"
+        f"{customer} requested document deletion for {reference} "
+        f"({service}). Review at Documents."
+    )
 
     try:
         _upsert_admin_alert(
             key=f"doc_deletion_request:{row.id}",
             alert_type="follow_up_required",
             severity="medium",
-            title="Document deletion request",
-            message=(
-                f"{customer} requested document deletion for {reference} "
-                f"({service}). Review at Documents."
-            ),
+            title=alert_title,
+            message=alert_message,
             source_reference=reference,
             metadata={
                 "application_id": row.application_id,
                 "deletion_request_id": row.id,
                 "notify_roles": ["admin", "ops_manager"],
+                "action_reminder": True,
+                "last_staff_emailed_at": now_ts.isoformat(),
             },
         )
     except Exception:
@@ -109,10 +121,18 @@ def notify_staff_document_deletion_requested(row: DocumentDeletionRequest) -> No
     recipients = targets.get("emails") or []
     if not recipients:
         logger.warning("No admin/ops emails for document deletion request %s", row.id)
+        row.last_staff_notified_at = now_ts
+        row.save(update_fields=["last_staff_notified_at", "updated_at"])
         return
 
+    intro = (
+        "Reminder: a document deletion request is still waiting for admin approval."
+        if is_reminder
+        else "A customer requested deletion of uploaded documents after service completion."
+    )
+    email_title = "Reminder: document deletion request" if is_reminder else "Document deletion request"
     plain = (
-        "A customer requested deletion of uploaded documents after service completion.\n\n"
+        f"{intro}\n\n"
         f"Request ID: {row.id}\n"
         f"Reference: {reference}\n"
         f"File number: {file_number}\n"
@@ -122,9 +142,9 @@ def notify_staff_document_deletion_requested(row: DocumentDeletionRequest) -> No
         f"Review and approve/reject: {docs_url}"
     )
     html = render_email_html(
-        "Document deletion request",
+        email_title,
         (
-            "<p>A customer requested deletion of uploaded documents after service completion.</p>"
+            f"<p>{escape(intro)}</p>"
             f"<p><strong>Request ID:</strong> {row.id}<br/>"
             f"<strong>Reference:</strong> {escape(reference)}<br/>"
             f"<strong>File number:</strong> {escape(file_number)}<br/>"
@@ -138,18 +158,23 @@ def notify_staff_document_deletion_requested(row: DocumentDeletionRequest) -> No
     )
     try:
         send_tracked_email(
-            subject=f"FlyOCI — Document deletion request ({reference})",
+            subject=f"FlyOCI — {email_title} ({reference})",
             message=plain,
             recipient_list=recipients,
             html_message=html,
             recipient_type="staff",
-            context_label="document_deletion_requested",
+            context_label=(
+                "document_deletion_reminder" if is_reminder else "document_deletion_requested"
+            ),
             application_reference=reference,
-            triggered_by=customer,
+            triggered_by=customer if not is_reminder else "system",
             fail_silently=not settings.DEBUG,
         )
     except Exception:
         logger.exception("Failed to email staff about document deletion request %s", row.id)
+
+    row.last_staff_notified_at = now_ts
+    row.save(update_fields=["last_staff_notified_at", "updated_at"])
 
 
 def get_owned_application(request, reference_number: str) -> Application | None:

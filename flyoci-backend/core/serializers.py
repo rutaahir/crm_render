@@ -17,6 +17,7 @@ from core.models import (
     AuditReport,
     CookieConsent,
     EasyFlyBooking,
+    EasyFlyPassenger,
     EasyFlyPaymentLedger,
     EasyFlyStaffRevenueEntry,
     Document,
@@ -30,6 +31,7 @@ from core.models import (
     User,
 )
 from core.encryption import decrypt_text_aes256
+from core.utils.customer_name import resolve_application_customer_name
 
 
 class RegisterSerializer(serializers.Serializer):
@@ -386,11 +388,60 @@ class EasyFlyStaffRevenueEntrySerializer(serializers.ModelSerializer):
         return ""
 
 
+class EasyFlyPassengerSerializer(serializers.ModelSerializer):
+    passport_uploaded = serializers.SerializerMethodField()
+    passport_url = serializers.SerializerMethodField()
+    passport_file_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = EasyFlyPassenger
+        fields = [
+            "id",
+            "passenger_type",
+            "first_name",
+            "last_name",
+            "dob",
+            "passport_expiry",
+            "passport_file",
+            "passport_uploaded",
+            "passport_url",
+            "passport_file_name",
+        ]
+        read_only_fields = ["id", "passport_uploaded", "passport_url", "passport_file_name"]
+        extra_kwargs = {
+            "passport_file": {"required": False, "allow_null": True},
+            "dob": {"required": False, "allow_null": True},
+            "passport_expiry": {"required": False, "allow_null": True},
+        }
+
+    def _absolute_file_url(self, filename: str) -> str:
+        if not filename:
+            return ""
+        request = self.context.get("request")
+        if request is None:
+            return filename
+        return request.build_absolute_uri(filename)
+
+    def get_passport_uploaded(self, obj) -> bool:
+        return bool(obj.passport_file)
+
+    def get_passport_url(self, obj) -> str:
+        if not obj.passport_file:
+            return ""
+        return self._absolute_file_url(getattr(obj.passport_file, "url", "") or "")
+
+    def get_passport_file_name(self, obj) -> str:
+        if not obj.passport_file:
+            return ""
+        return Path(getattr(obj.passport_file, "name", "") or "").name
+
+
 class EasyFlyBookingSerializer(serializers.ModelSerializer):
     docs = serializers.SerializerMethodField()
     attachments = serializers.SerializerMethodField()
     earnings = serializers.SerializerMethodField()
     payment_ledger = EasyFlyPaymentLedgerSerializer(many=True, read_only=True)
+    passengers = EasyFlyPassengerSerializer(many=True, read_only=True)
 
     class Meta:
         model = EasyFlyBooking
@@ -402,6 +453,8 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "pnr",
             "pax_name",
             "airline_code",
+            "from_airport",
+            "to_airport",
             "dep_date",
             "return_date",
             "amount_paid",
@@ -435,6 +488,7 @@ class EasyFlyBookingSerializer(serializers.ModelSerializer):
             "razorpay_signature",
             "payment_status",
             "payment_ledger",
+            "passengers",
             "earnings",
             "created_at",
             "updated_at",
@@ -613,17 +667,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
         return latest.id if latest else None
 
     def get_customer_name(self, obj):
-        notes = (getattr(obj, "notes", "") or "").strip()
-        if notes:
-            match = re.search(r"Applicant:\s*([^|]+)", notes, flags=re.IGNORECASE)
-            if match:
-                from_notes = match.group(1).strip()
-                if from_notes:
-                    return from_notes
-        first_name = (getattr(obj.user, "first_name", "") or "").strip()
-        last_name = (getattr(obj.user, "last_name", "") or "").strip()
-        full_name = f"{first_name} {last_name}".strip()
-        return full_name or getattr(obj.user, "email", "") or f"Customer {obj.user_id}"
+        return resolve_application_customer_name(obj)
 
     def get_assigned_staff(self, obj):
         """
@@ -740,6 +784,10 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "full_payment_id",
             "full_payment_status",
             "full_payment_paid_at",
+            "payment_confirmed",
+            "payment_confirmed_at",
+            "email_confirmed",
+            "email_confirmed_at",
             "created_at",
             "updated_at",
         ]
@@ -781,6 +829,10 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "full_payment_id",
             "full_payment_status",
             "full_payment_paid_at",
+            "payment_confirmed",
+            "payment_confirmed_at",
+            "email_confirmed",
+            "email_confirmed_at",
             "created_at",
             "updated_at",
         ]
@@ -968,6 +1020,7 @@ class TaskSerializer(serializers.ModelSerializer):
     assigned_staff_name = serializers.CharField(source='assigned_staff.full_name', read_only=True)
     assigned_staff_id = serializers.IntegerField(source='assigned_staff.id', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
+    customer_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Task
@@ -975,6 +1028,7 @@ class TaskSerializer(serializers.ModelSerializer):
             'id',
             'application',
             'application_reference',
+            'customer_name',
             'assigned_to',
             'assigned_staff',
             'assigned_staff_id',
@@ -1000,6 +1054,9 @@ class TaskSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+
+    def get_customer_name(self, obj):
+        return resolve_application_customer_name(getattr(obj, "application", None))
 
 
 class TaskListSerializer(serializers.ModelSerializer):
@@ -1041,10 +1098,7 @@ class TaskListSerializer(serializers.ModelSerializer):
         return resolve_task_effective_status(obj, getattr(obj, "application", None))
 
     def get_customer_name(self, obj):
-        first_name = (getattr(obj.application.user, "first_name", "") or "").strip()
-        last_name = (getattr(obj.application.user, "last_name", "") or "").strip()
-        full_name = f"{first_name} {last_name}".strip()
-        return full_name or getattr(obj.application.user, "email", "") or f"Customer {obj.application.user_id}"
+        return resolve_application_customer_name(getattr(obj, "application", None))
 
 
 class FullPaymentCreateOrderSerializer(serializers.Serializer):

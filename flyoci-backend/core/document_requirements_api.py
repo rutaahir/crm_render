@@ -72,7 +72,7 @@ class AdminServiceDocumentRequirementListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    required_modules = ["services", "categories"]
 
     def get(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).first()
@@ -150,7 +150,7 @@ class AdminServiceDocumentRequirementDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    required_modules = ["services", "categories"]
 
     def patch(self, request, service_id: int, requirement_id: int):
         row = DocumentRequirement.objects.filter(id=requirement_id, service_id=service_id).select_related("service").first()
@@ -222,7 +222,7 @@ class AdminServiceDocumentRequirementReorderAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    required_modules = ["services", "categories"]
 
     def post(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).first()

@@ -1337,7 +1337,17 @@ class EVisaPaymentConfirmAPIView(APIView):
         app.payment_confirmed_at = timezone.now()
         app.current_stage = "paid"
         app.application_status = "under_review"
-        app.save(update_fields=["payment_confirmed", "payment_confirmed_at", "current_stage", "application_status", "updated_at"])
+        app.kanban_stage = "DOCUMENT_UPLOAD_PENDING"
+        app.save(
+            update_fields=[
+                "payment_confirmed",
+                "payment_confirmed_at",
+                "current_stage",
+                "application_status",
+                "kanban_stage",
+                "updated_at",
+            ]
+        )
 
         return api_success(
             "Payment confirmed.",

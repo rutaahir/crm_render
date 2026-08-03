@@ -202,7 +202,7 @@ class AdminServiceQuestionListCreateAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    required_modules = ["services", "categories"]
 
     def get(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).first()
@@ -307,7 +307,7 @@ class AdminServiceQuestionDetailAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    required_modules = ["services", "categories"]
 
     def patch(self, request, service_id: int, question_id: int):
         row = ServiceQuestion.objects.filter(id=question_id, service_id=service_id).select_related("service").first()
@@ -433,7 +433,7 @@ class AdminServiceQuestionReorderAPIView(APIView):
     authentication_classes = [StaffJWTAuthentication]
     permission_classes = [StaffRolePermission]
     allowed_staff_roles = ["admin"]
-    required_module = "services"
+    required_modules = ["services", "categories"]
 
     def post(self, request, service_id: int):
         service = Service.objects.filter(id=service_id).first()

@@ -102,6 +102,7 @@ from core.models import (
 	AuditReport,
 	CookieConsent,
 	EasyFlyBooking,
+	EasyFlyPassenger,
 	EasyFlyPaymentLedger,
 	EasyFlyStaffRevenueEntry,
 	Document,
@@ -340,10 +341,9 @@ def _ops_manager_emails() -> list[str]:
 
 
 def _applicant_name(application: Application) -> str:
-	return (
-		f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip()
-		or (getattr(application.user, "email", "") or "Customer")
-	)
+	from core.utils.customer_name import resolve_application_customer_name
+
+	return resolve_application_customer_name(application) or "Customer"
 
 
 def _send_ops_manager_alert_email(subject: str, message: str) -> None:
@@ -582,20 +582,16 @@ def _send_payment_confirmed_upload_email(application: Application) -> None:
 def _send_submitted_confirmation_email(application: Application) -> None:
 	if _audit_log_contains_action(application, "submitted_to_govt_email_sent"):
 		return
-	_send_application_email(
+	service_name = _application_service_label(application)
+	_send_step_confirmation_email(
 		application,
-		subject="FlyOCI - Application Submitted to Government",
-		message=(
-			f"Reference number: {application.reference_number}\n"
-			"Your application has been submitted to the government authorities."
+		step_title="Application Submitted to Government",
+		step_body=(
+			f"Your {service_name} application has been submitted to the government authorities. "
+			"We will update you when there is progress."
 		),
-		html_message=_render_email_html(
-			title="Application Submitted to Government",
-			body_html=(
-				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-				"<p>Your application has been submitted to the government authorities.</p>"
-			),
-		),
+		cta_label="Track application",
+		cta_path="/dashboard",
 	)
 	_append_audit_log(application, action="submitted_to_govt_email_sent", actor="system")
 	application.save(update_fields=["audit_logs", "updated_at"])
@@ -604,25 +600,15 @@ def _send_submitted_confirmation_email(application: Application) -> None:
 def _send_final_download_email(application: Application) -> None:
 	if _audit_log_contains_action(application, "final_document_email_sent"):
 		return
-	frontend_base = getattr(settings, "FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
-	download_link = f"{frontend_base}/dashboard"
-	_send_application_email(
+	service_name = _application_service_label(application)
+	_send_step_confirmation_email(
 		application,
-		subject="FlyOCI - Final Documents Ready",
-		message=(
-			f"Reference number: {application.reference_number}\n"
-			"Your final documents are ready to download.\n"
-			f"Download link: {download_link}"
+		step_title="Final Documents Ready",
+		step_body=(
+			f"Your final documents for {service_name} are ready to download from your dashboard."
 		),
-		html_message=_render_email_html(
-			title="Final Documents Ready",
-			body_html=(
-				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-				"<p>Your final documents are ready to download.</p>"
-			),
-			cta_label="Download Documents",
-			cta_url=download_link,
-		),
+		cta_label="Download Documents",
+		cta_path="/dashboard",
 	)
 	_append_audit_log(application, action="final_document_email_sent", actor="system")
 	application.save(update_fields=["audit_logs", "updated_at"])
@@ -639,33 +625,40 @@ def _send_correction_requested_email(application: Application, reminder_hours: i
 	findings_text = "\n".join(findings_lines) if findings_lines else "- Please re-upload the requested documents."
 
 	if reminder_hours <= 0:
-		subject = "FlyOCI - Correction Requested"
+		subject_title = "Correction Requested"
 		header_text = "Please re-upload the following missing/rejected documents:"
 	elif reminder_hours < 72:
-		subject = f"FlyOCI - Reminder: Re-upload Pending ({reminder_hours}h)"
+		subject_title = f"Reminder: Re-upload Pending ({reminder_hours}h)"
 		header_text = "Reminder: the following documents are still pending re-upload:"
 	else:
-		subject = "FlyOCI - Final Notice: Re-upload Required"
+		subject_title = "Final Notice: Re-upload Required"
 		header_text = "Final notice: the following documents are still pending re-upload:"
 
+	service_name = _application_service_label(application)
+	customer_name = _application_customer_name(application)
+	detail_rows = _application_email_detail_rows(application)
+	upload_link = _payment_upload_link(application)
 	_send_application_email(
 		application,
-		subject=subject,
+		subject=f"FlyOCI - {subject_title} · {service_name}",
 		message=(
-			f"Reference number: {application.reference_number}\n"
+			f"Hi {customer_name},\n\n"
 			f"{header_text}\n"
-			f"{findings_text}\n"
-			f"Upload link: {_payment_upload_link(application)}"
+			f"{findings_text}\n\n"
+			f"{_application_details_plain(detail_rows)}\n\n"
+			f"Upload link: {upload_link}\n\n"
+			"FlyOCI"
 		),
 		html_message=_render_email_html(
-			title=subject.replace("FlyOCI - ", ""),
+			title=subject_title,
 			body_html=(
-				f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-				f"<p>{header_text}</p>"
-				f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
+				f"<p>Hi {escape(customer_name)},</p>"
+				f"<p>{escape(header_text)}</p>"
+				f"<pre style=\"white-space:pre-wrap;background:#f7fbff;padding:12px;border-radius:10px;border:1px solid #dce7f8;\">{escape(findings_text)}</pre>"
+				f"{_application_details_html(detail_rows)}"
 			),
 			cta_label="Upload Corrected Documents",
-			cta_url=_payment_upload_link(application),
+			cta_url=upload_link,
 		),
 	)
 
@@ -740,6 +733,16 @@ def _ensure_review_task_and_ops_notification(application: Application) -> None:
 		metadata={"marker": marker, "deadline": deadline.isoformat(), "assigned_ops": assignee_label},
 	)
 	application.save(update_fields=["audit_logs", "updated_at"])
+	_send_step_confirmation_email(
+		application,
+		step_title="Documents Received",
+		step_body=(
+			f"We have received your uploaded documents for {_application_service_label(application)}. "
+			"Our team will review them shortly."
+		),
+		cta_label="Track application",
+		cta_path="/dashboard",
+	)
 
 
 def _fallback_operational_staff(roles: list[str] | None = None) -> StaffUser | None:
@@ -1153,17 +1156,33 @@ def _is_oci_service(service) -> bool:
 	return "oci" in service_type
 
 
+def _is_fresh_oci_service(service) -> bool:
+	"""Fresh / New OCI — may fall back to the global Assessment product fee."""
+	service_type = (getattr(service, "service_type", None) or "").strip().lower().replace("-", "_")
+	return service_type in {"new_oci", "first_time_oci"}
+
+
 def _audit_fee_pence(service: Service | None = None) -> int:
 	"""
-	Early / initial assessment fee (OCI only).
+	Early / initial assessment fee in pence.
 
-	For OCI services: prefer the active Assessment (`document_audit`) product,
-	else the selected service's `audit_fee`.
-	For non-OCI services: only the selected service's `audit_fee` (usually 0).
-	Returns 0 when assessment is not offered.
+	Rule: use the selected service's `audit_fee` when defined (>0).
+	If not defined (0), assessment is not offered → customer pays full service fee.
+	For Fresh/New OCI only: if the service fee is 0, fall back to the active
+	`document_audit` Assessment product (legacy global £15).
 	"""
-	amount = Decimal("0")
-	if service is None or _is_oci_service(service):
+	# 1) Per-service assessment fee (admin "Assessment fee" field) — all services.
+	if service is not None:
+		try:
+			svc_amount = getattr(service, "audit_fee", None) or Decimal("0")
+			svc_pence = int((Decimal(svc_amount) * Decimal("100")).quantize(Decimal("1")))
+		except Exception:
+			svc_pence = 0
+		if svc_pence > 0:
+			return svc_pence
+
+	# 2) Fresh OCI only: fall back to global Assessment product when service fee is unset.
+	if service is None or _is_fresh_oci_service(service):
 		row = (
 			Service.objects.filter(service_type="document_audit", is_active=True)
 			.order_by("id")
@@ -1171,22 +1190,13 @@ def _audit_fee_pence(service: Service | None = None) -> int:
 		)
 		if row is not None:
 			amount = row.total_fee or row.base_fee or row.audit_fee or Decimal("0")
+			try:
+				pence = int((Decimal(amount) * Decimal("100")).quantize(Decimal("1")))
+			except Exception:
+				pence = 0
+			if pence > 0:
+				return pence
 
-	try:
-		pence = int((Decimal(amount) * Decimal("100")).quantize(Decimal("1")))
-	except Exception:
-		pence = 0
-	if pence > 0:
-		return pence
-
-	# Per-service assessment fee when no global Assessment product applies.
-	if service is not None:
-		try:
-			svc_amount = getattr(service, "audit_fee", None) or Decimal("0")
-			svc_pence = int((Decimal(svc_amount) * Decimal("100")).quantize(Decimal("1")))
-		except Exception:
-			svc_pence = 0
-		return max(svc_pence, 0)
 	return 0
 
 
@@ -1224,19 +1234,32 @@ def _resolve_document_full_path(file_path: str) -> Path:
 	if not normalized:
 		return Path("")
 
+	# Absolute filesystem path already.
+	absolute = Path(file_path)
+	if absolute.is_absolute() and absolute.exists() and absolute.is_file():
+		return absolute.resolve()
+
 	if normalized.startswith("media/"):
 		normalized = f"uploads/{normalized[len('media/') :]}"
 
-	candidate = (settings.BASE_DIR / normalized).resolve()
-	if candidate.exists():
-		return candidate
-
+	candidates: list[Path] = []
+	# Stored as uploads/encrypted/... relative to BASE_DIR.
+	candidates.append((settings.BASE_DIR / normalized).resolve())
+	# Stored relative to MEDIA_ROOT (uploads/).
 	if normalized.startswith("uploads/"):
-		fallback = (Path(settings.MEDIA_ROOT) / normalized[len("uploads/") :]).resolve()
+		candidates.append((Path(settings.MEDIA_ROOT) / normalized[len("uploads/") :]).resolve())
 	else:
-		fallback = (Path(settings.MEDIA_ROOT) / normalized).resolve()
+		candidates.append((Path(settings.MEDIA_ROOT) / normalized).resolve())
+	# Encrypted docs live under MEDIA_ROOT/encrypted/.
+	if "encrypted/" in normalized:
+		tail = normalized.split("encrypted/", 1)[-1]
+		candidates.append((Path(settings.MEDIA_ROOT) / "encrypted" / tail).resolve())
 
-	return fallback
+	for candidate in candidates:
+		if candidate.exists() and candidate.is_file():
+			return candidate
+
+	return candidates[0]
 
 
 def _decrypt_bytes_aes256(data: bytes) -> bytes:
@@ -1396,8 +1419,8 @@ def _apply_audit_snapshot(application: Application) -> Application:
 	# Never rewrite amounts on already-paid cases.
 	paid_locked = bool(application.payment_confirmed or application.full_payment_status == "paid")
 
-	# Keep unpaid applications aligned with the active assessment product (0 = not offered).
-	# Prefer global document_audit; else the selected service's audit_fee.
+	# Keep unpaid applications aligned with assessment fee (0 = not offered).
+	# Prefer the selected service's audit_fee; Fresh OCI may use document_audit fallback.
 	if not application.audit_fee_paid:
 		application.audit_fee_pence = _audit_fee_pence(application.service)
 
@@ -1585,6 +1608,131 @@ def _render_email_html(title: str, body_html: str, cta_label: str = "", cta_url:
 	return render_email_html(title, body_html, cta_label=cta_label, cta_url=cta_url)
 
 
+def _application_customer_name(application: Application) -> str:
+	from core.utils.customer_name import resolve_application_customer_name
+
+	name = resolve_application_customer_name(application)
+	return name or "there"
+
+
+def _application_service_label(application: Application) -> str:
+	service = getattr(application, "service", None)
+	if service is not None:
+		name = (getattr(service, "service_name", None) or "").strip()
+		if name:
+			return name
+		service_type = (getattr(service, "service_type", None) or "").strip()
+		if service_type:
+			choices = dict(getattr(Service, "SERVICE_TYPE_CHOICES", []) or [])
+			return choices.get(service_type, service_type.replace("_", " ").title())
+	fallback_type = (getattr(application, "service_type", None) or "").strip()
+	if fallback_type:
+		choices = dict(getattr(Service, "SERVICE_TYPE_CHOICES", []) or [])
+		return choices.get(fallback_type, fallback_type.replace("_", " ").title())
+	return "your service"
+
+
+def _application_service_type_label(application: Application) -> str:
+	service = getattr(application, "service", None)
+	service_type = (
+		(getattr(service, "service_type", None) if service is not None else None)
+		or getattr(application, "service_type", None)
+		or ""
+	).strip()
+	if not service_type:
+		return ""
+	choices = dict(getattr(Service, "SERVICE_TYPE_CHOICES", []) or [])
+	return choices.get(service_type, service_type.replace("_", " ").title())
+
+
+def _application_status_label(application: Application) -> str:
+	status_key = (getattr(application, "application_status", None) or "").strip().lower()
+	stage_key = (getattr(application, "current_stage", None) or "").strip().lower()
+	labels = {
+		"draft": "Draft / New lead",
+		"registered": "Registered",
+		"payment_pending": "Payment pending",
+		"paid": "Payment confirmed",
+		"audit_pending": "Assessment in progress",
+		"under_review": "Under review",
+		"correction_requested": "Documents required",
+		"reuploaded_pending_review": "Re-upload under review",
+		"submitted": "Submitted",
+		"approved": "Approved",
+		"completed": "Completed",
+		"rejected": "Rejected",
+		"in_preparation": "In preparation",
+		"docs_received": "Documents received",
+	}
+	return labels.get(status_key) or labels.get(stage_key) or (status_key or stage_key or "In progress").replace("_", " ").title()
+
+
+def _application_email_detail_rows(application: Application, *, extra_rows: list[tuple[str, str]] | None = None) -> list[tuple[str, str, bool]]:
+	"""Shared application details for customer emails: service, refs, status, plan."""
+	from core.email_branding import format_email_money
+
+	reference = (application.reference_number or "").strip() or "—"
+	file_number = (application.file_number or application.reference_number or "").strip() or "—"
+	service_name = _application_service_label(application)
+	service_type_label = _application_service_type_label(application)
+	status_label = _application_status_label(application)
+	fee_plan = (getattr(application, "fee_plan_code", None) or "").strip()
+	if fee_plan:
+		fee_plan = fee_plan.replace("_", " ").replace("-", " ").title()
+
+	rows: list[tuple[str, str, bool]] = [
+		("Service", service_name, True),
+		("Reference", reference, True),
+		("File number", file_number, False),
+	]
+	if service_type_label and service_type_label.lower() != service_name.lower():
+		rows.append(("Service type", service_type_label, False))
+	if fee_plan:
+		rows.append(("Fee plan", fee_plan, False))
+	rows.append(("Status", status_label, False))
+
+	amount_due_pence = int(getattr(application, "amount_due_pence", 0) or 0)
+	if amount_due_pence > 0 and not (getattr(application, "payment_confirmed", False) or getattr(application, "full_payment_status", "") == "paid"):
+		rows.append(
+			(
+				"Amount due",
+				format_email_money(to_major_units(amount_due_pence, _audit_currency()), currency=_audit_currency()),
+				True,
+			)
+		)
+
+	for label, value in (extra_rows or []):
+		if label and value:
+			rows.append((str(label), str(value), False))
+	return rows
+
+
+def _application_details_plain(rows: list[tuple[str, str, bool]]) -> str:
+	return "\n".join(f"{label}: {value}" for label, value, _emphasize in rows)
+
+
+def _application_details_html(rows: list[tuple[str, str, bool]]) -> str:
+	row_html = []
+	for index, (label, value, emphasize) in enumerate(rows):
+		border = "" if index == 0 else "border-top:1px solid #e8f0f8;"
+		value_style = (
+			"font-size:15px;font-weight:700;color:#041020;"
+			if emphasize
+			else "font-size:15px;font-weight:600;color:#041020;"
+		)
+		row_html.append(
+			f"<tr>"
+			f'<td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;width:42%;{border}">{escape(label)}</td>'
+			f'<td style="padding:12px 16px;{value_style}{border}">{escape(str(value))}</td>'
+			f"</tr>"
+		)
+	return (
+		'<table cellpadding="0" cellspacing="0" style="width:100%;margin:20px 0;border:1px solid #dce7f8;border-radius:12px;overflow:hidden;">'
+		f'{"".join(row_html)}'
+		"</table>"
+	)
+
+
 def _send_application_email(application: Application, subject: str, message: str, html_message: str = "") -> None:
 	recipient = (getattr(application.user, "email", "") or "").strip()
 	if not recipient:
@@ -1603,6 +1751,62 @@ def _send_application_email(application: Application, subject: str, message: str
 		logger.warning("Failed to send application email for %s: %s", application.reference_number, exc)
 		# Do not fail API flows on SMTP issues.
 		return
+
+
+def _send_step_confirmation_email(
+	application: Application,
+	*,
+	step_title: str,
+	step_body: str,
+	cta_label: str = "",
+	cta_path: str = "/dashboard",
+	extra_rows: list[tuple[str, str]] | None = None,
+) -> None:
+	"""Customer confirmation after a completed application step — always includes service details."""
+	from core.email_branding import get_frontend_base_url
+
+	customer_name = _application_customer_name(application)
+	service_name = _application_service_label(application)
+	reference = (application.reference_number or "").strip() or "—"
+	detail_rows = _application_email_detail_rows(application, extra_rows=extra_rows)
+	frontend_base = get_frontend_base_url()
+	cta_url = f"{frontend_base}{cta_path}" if cta_path.startswith("/") else cta_path
+	plain = (
+		f"Hi {customer_name},\n\n"
+		f"{step_body}\n\n"
+		f"{_application_details_plain(detail_rows)}\n\n"
+		f"Continue: {cta_url}\n\n"
+		"FlyOCI"
+	)
+	_send_application_email(
+		application,
+		subject=f"FlyOCI - {step_title} · {service_name} · {reference}",
+		message=plain,
+		html_message=_render_email_html(
+			title=step_title,
+			body_html=(
+				f"<p>Hi {escape(customer_name)},</p>"
+				f"<p>{escape(step_body)}</p>"
+				f"{_application_details_html(detail_rows)}"
+			),
+			cta_label=cta_label or "Open dashboard",
+			cta_url=cta_url,
+		),
+	)
+
+
+def _send_application_created_email(application: Application) -> None:
+	service_name = _application_service_label(application)
+	_send_step_confirmation_email(
+		application,
+		step_title="Application Created",
+		step_body=(
+			f"Your {service_name} application has been created successfully. "
+			"You can continue from your dashboard to complete payment and upload documents."
+		),
+		cta_label="Continue application",
+		cta_path="/dashboard",
+	)
 
 
 def _notify_staff_docs_reuploaded(application: Application) -> None:
@@ -2074,24 +2278,56 @@ def _build_admin_message_feed(app: Application) -> tuple[list[dict], list[dict]]
 	audit_logs = app.audit_logs if isinstance(getattr(app, "audit_logs", []), list) else []
 	admin_messages: list[dict] = []
 	reupload_requests: list[dict] = []
+	seen: set[tuple[str, str, str]] = set()
 
-	for log in audit_logs:
+	def _push_message(*, created_at: str, subject: str, message: str, sender: str, message_id: str = "") -> None:
+		text = (message or "").strip()
+		if not text:
+			return
+		key = (sender, text, (created_at or "")[:19])
+		if key in seen:
+			return
+		seen.add(key)
+		admin_messages.append(
+			{
+				"created_at": created_at,
+				"subject": subject,
+				"message": text,
+				"sender": sender,
+				"message_id": message_id,
+			}
+		)
+
+	for index, log in enumerate(audit_logs):
 		if not isinstance(log, dict):
 			continue
 		action = str(log.get("action") or "").strip().lower()
 		metadata = log.get("metadata") if isinstance(log.get("metadata"), dict) else {}
 		created_at = str(log.get("timestamp") or "").strip()
 
-		if action == "admin_customer_message":
+		if action == "application_message":
+			message_text = str(metadata.get("message_body") or metadata.get("description") or "").strip()
+			sender_raw = str(metadata.get("sender") or "").strip().lower()
+			sender = "customer" if sender_raw == "customer" else "team"
+			_push_message(
+				created_at=created_at,
+				subject=str(
+					metadata.get("subject")
+					or ("Customer message" if sender == "customer" else "FlyOCI team message")
+				).strip(),
+				message=message_text,
+				sender=sender,
+				message_id=str(metadata.get("message_id") or f"log-{index}").strip(),
+			)
+
+		elif action == "admin_customer_message":
 			message_text = str(metadata.get("description") or metadata.get("message") or "").strip()
-			if not message_text:
-				continue
-			admin_messages.append(
-				{
-					"created_at": created_at,
-					"subject": str(metadata.get("subject") or "FlyOCI update").strip(),
-					"message": message_text,
-				}
+			_push_message(
+				created_at=created_at,
+				subject=str(metadata.get("subject") or "FlyOCI update").strip() or "FlyOCI update",
+				message=message_text,
+				sender="team",
+				message_id=str(metadata.get("message_id") or f"admin-{index}").strip(),
 			)
 
 		if action == "correction_requested_by_admin":
@@ -2105,6 +2341,7 @@ def _build_admin_message_feed(app: Application) -> tuple[list[dict], list[dict]]
 				}
 			)
 
+	admin_messages.sort(key=lambda item: item.get("created_at") or "")
 	return admin_messages, reupload_requests
 
 
@@ -2709,18 +2946,9 @@ class ApplicantEmailRequestOTPAPIView(APIView):
 				fail_silently=False,
 			)
 		except Exception:
-			if settings.DEBUG:
-				return api_success(
-					"OTP generated (DEV mode: email unavailable).",
-					{
-						"email": email,
-						"otp_expires_in_minutes": SIGNUP_OTP_EXPIRY_MINUTES,
-						"otp": otp,
-						"already_owned": False,
-					},
-				)
+			# Never surface the OTP in the API response — it must go to the applicant email only.
 			return api_error(
-				"Failed to send verification email.",
+				"Failed to send verification email. Please try again or contact support.",
 				error_code="SMTP_ERROR",
 				http_status=status.HTTP_500_INTERNAL_SERVER_ERROR,
 			)
@@ -3835,6 +4063,55 @@ class AdminStaffResetPasswordAPIView(APIView):
 			ip_address=_get_client_ip(request),
 		)
 		return api_success("Staff password reset successfully.")
+
+
+class StaffChangePasswordAPIView(APIView):
+	"""Allow any logged-in staff user to change their own password."""
+
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+
+	def post(self, request):
+		staff_user = request.user
+		current_password = request.data.get("current_password") or ""
+		new_password = (request.data.get("new_password") or "").strip()
+
+		if not current_password or not new_password:
+			return api_error(
+				"current_password and new_password are required.",
+				error_code="VALIDATION_ERROR",
+			)
+
+		if not staff_user.check_password(current_password):
+			return api_error(
+				"Current password is incorrect.",
+				error_code="INVALID_PASSWORD",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		if current_password == new_password:
+			return api_error(
+				"New password must be different from the current password.",
+				error_code="VALIDATION_ERROR",
+			)
+
+		try:
+			validate_password(new_password)
+		except DjangoValidationError as err:
+			return api_error({"new_password": err.messages}, error_code="VALIDATION_ERROR")
+
+		staff_user.set_password(new_password)
+		staff_user.reset_token = ""
+		staff_user.reset_token_expires = None
+		staff_user.save(update_fields=["password", "reset_token", "reset_token_expires"])
+		_clear_staff_lock(staff_user.username)
+		_log_staff_audit_action(
+			staff_user=staff_user,
+			action="changed_own_password",
+			target=f"username:{staff_user.username}",
+			ip_address=_get_client_ip(request),
+		)
+		return api_success("Password changed successfully.")
 
 
 class StaffForgotPasswordRequestAPIView(APIView):
@@ -5053,7 +5330,67 @@ class EasyFlyBookingDetailAPIView(APIView):
 	}
 
 	def get_object(self, booking_id: int) -> EasyFlyBooking | None:
-		return EasyFlyBooking.objects.prefetch_related("payment_ledger").filter(id=booking_id).first()
+		return (
+			EasyFlyBooking.objects.prefetch_related("payment_ledger", "passengers")
+			.filter(id=booking_id)
+			.first()
+		)
+
+	@staticmethod
+	def _parse_passengers_payload(raw) -> list | None:
+		import json
+
+		if raw is None:
+			return None
+		if isinstance(raw, str):
+			raw = raw.strip()
+			if not raw:
+				return []
+			try:
+				raw = json.loads(raw)
+			except json.JSONDecodeError:
+				return None
+		if isinstance(raw, list):
+			return raw
+		return None
+
+	@staticmethod
+	def _sync_passengers(booking: EasyFlyBooking, passengers_data: list) -> None:
+		keep_ids: list[int] = []
+		for row in passengers_data:
+			if not isinstance(row, dict):
+				continue
+			passenger_id = row.get("id")
+			payload = {
+				"passenger_type": row.get("passenger_type") or row.get("type") or "adult",
+				"first_name": (row.get("first_name") or row.get("firstName") or "").strip(),
+				"last_name": (row.get("last_name") or row.get("lastName") or "").strip(),
+				"dob": row.get("dob") or None,
+				"passport_expiry": row.get("passport_expiry") or row.get("passportExpiry") or None,
+			}
+			if payload["dob"] == "":
+				payload["dob"] = None
+			if payload["passport_expiry"] == "":
+				payload["passport_expiry"] = None
+			if payload["passenger_type"] not in {"adult", "youth", "child", "infant"}:
+				payload["passenger_type"] = "adult"
+
+			passenger = None
+			if passenger_id not in (None, "", "null"):
+				try:
+					passenger = booking.passengers.filter(id=int(passenger_id)).first()
+				except (TypeError, ValueError):
+					passenger = None
+
+			if passenger:
+				for key, value in payload.items():
+					setattr(passenger, key, value)
+				passenger.save()
+			else:
+				passenger = EasyFlyPassenger.objects.create(booking=booking, **payload)
+			keep_ids.append(passenger.id)
+
+		booking.passengers.exclude(id__in=keep_ids).delete()
 
 	def get(self, request, booking_id: int):
 		booking = self.get_object(booking_id)
@@ -5074,6 +5411,29 @@ class EasyFlyBookingDetailAPIView(APIView):
 		if not serializer.is_valid():
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 		serializer.save()
+
+		passengers_raw = request.data.get("passengers")
+		passengers_data = self._parse_passengers_payload(passengers_raw)
+		if passengers_data is not None:
+			self._sync_passengers(booking, passengers_data)
+
+		passenger_id_raw = request.data.get("passenger_id")
+		passenger_passport = request.FILES.get("passenger_passport_file") or (
+			request.FILES.get("passport_file") if passenger_id_raw not in (None, "") else None
+		)
+		if passenger_id_raw not in (None, "") and passenger_passport:
+			try:
+				passenger = booking.passengers.filter(id=int(passenger_id_raw)).first()
+			except (TypeError, ValueError):
+				passenger = None
+			if passenger:
+				passenger.passport_file = passenger_passport
+				passenger.save(update_fields=["passport_file"])
+				# Keep booking-level passport flag in sync for list docs badges.
+				booking.docs_passport = True
+				booking.passport_file = passenger_passport
+				booking.save(update_fields=["docs_passport", "passport_file", "updated_at"])
+
 		if request.FILES:
 			attachment_name_tokens = dict(getattr(booking, "attachment_name_tokens", {}) or {})
 			for file_field, token_field in self.ATTACHMENT_NAME_FIELDS.items():
@@ -5082,7 +5442,9 @@ class EasyFlyBookingDetailAPIView(APIView):
 					attachment_name_tokens[token_field] = encrypt_text_aes256((getattr(uploaded_file, "name", "") or "").strip())
 			booking.attachment_name_tokens = attachment_name_tokens
 			booking.save(update_fields=["attachment_name_tokens", "updated_at"])
-			booking.refresh_from_db()
+
+		booking.refresh_from_db()
+		booking = self.get_object(booking_id) or booking
 		return api_success("EasyFly booking updated successfully.", EasyFlyBookingSerializer(booking, context={"request": request}).data)
 
 	def put(self, request, booking_id: int):
@@ -5187,6 +5549,34 @@ class EasyFlyAIVerifyAPIView(APIView):
 			"risk_score": risk,
 			"checks": checks,
 		})
+
+
+class EasyFlyExtractTicketAPIView(APIView):
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+	def post(self, request):
+		uploaded = request.FILES.get("file") or request.FILES.get("ticket_file")
+		if not uploaded:
+			return api_error("No ticket file uploaded.", error_code="VALIDATION_ERROR")
+
+		file_bytes = b"".join(chunk for chunk in uploaded.chunks())
+		try:
+			from core.easyfly.ticket_extraction import extract_ticket_from_bytes
+
+			parsed = extract_ticket_from_bytes(file_bytes, getattr(uploaded, "name", "") or "")
+		except ValueError as exc:
+			return api_error(str(exc), error_code="EXTRACTION_FAILED")
+		except Exception:
+			logger.exception("EasyFly ticket extraction failed")
+			return api_error(
+				"Could not extract ticket details. Please fill fields manually.",
+				error_code="EXTRACTION_FAILED",
+			)
+
+		return api_success("Ticket details extracted.", parsed)
 
 
 class EasyFlyPaymentLedgerListAPIView(APIView):
@@ -5835,6 +6225,27 @@ class ApplicationListCreateAPIView(APIView):
 		return None
 
 	@classmethod
+	def _is_passport_renewal_service(cls, service_type: str) -> bool:
+		"""True only for real passport-renewal quote flows — not birth_reg / oci_link_passport / etc."""
+		normalized = (service_type or "").strip().lower().replace("-", "_")
+		return normalized in {
+			"passport_renewal",
+			"passport_services",
+			"uk_passport_renewal",
+		}
+
+	@classmethod
+	def _application_is_fully_paid(cls, app: Application) -> bool:
+		application_status = (getattr(app, "application_status", "") or "").strip().lower()
+		full_payment_status = (getattr(app, "full_payment_status", "") or "").strip().lower()
+		return bool(
+			getattr(app, "payment_confirmed", False)
+			or full_payment_status == "paid"
+			or full_payment_status in {"captured", "success", "completed", "settled"}
+			or application_status == "paid"
+		)
+
+	@classmethod
 	def to_kanban_stage(cls, backend_stage: str, app: Application | None = None) -> str:
 		normalized = (backend_stage or "").strip().lower()
 
@@ -5858,7 +6269,20 @@ class ApplicationListCreateAPIView(APIView):
 				.exists()
 			)
 			is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
-			is_passport_case = "passport" in service_type
+			is_passport_case = cls._is_passport_renewal_service(service_type)
+			is_paid = cls._application_is_fully_paid(app)
+
+			# Paid apps must never resolve as Payment Pending (all services).
+			if is_paid:
+				if normalized in {"closed", "decision_received"}:
+					return "DELIVERED"
+				if normalized == "submitted":
+					return "SUBMITTED"
+				if normalized in {"ready_for_submission"}:
+					return "READY_FOR_SUBMISSION"
+				if has_documents:
+					return "FORM_FILLING"
+				return "DOCUMENT_UPLOAD_PENDING"
 
 			if normalized == "correction_requested" or application_status in {"correction_requested", "reuploaded_pending_review"}:
 				return "DOCUMENTS_REQUIRED"
@@ -5885,6 +6309,15 @@ class ApplicationListCreateAPIView(APIView):
 					return "PAYMENT_PENDING"
 
 			if is_evisa_case:
+				if payment_confirmed or full_payment_status == "paid" or application_status == "paid":
+					if normalized in {"closed", "decision_received"}:
+						return "DELIVERED"
+					if normalized == "submitted":
+						return "SUBMITTED"
+					if normalized in {"in_preparation", "docs_received"} or has_documents:
+						return "FORM_FILLING" if has_documents else "DOCUMENT_UPLOAD_PENDING"
+					return "DOCUMENT_UPLOAD_PENDING"
+
 				if normalized in {"closed", "decision_received"}:
 					return "DELIVERED"
 
@@ -5901,7 +6334,7 @@ class ApplicationListCreateAPIView(APIView):
 					return "FORM_FILLING"
 
 				if normalized == "paid":
-					return "REVIEW_PENDING" if has_documents else "DOCUMENT_UPLOAD_PENDING"
+					return "FORM_FILLING" if has_documents else "DOCUMENT_UPLOAD_PENDING"
 
 				if normalized == "correction_requested":
 					return "DOCUMENT_UPLOAD_PENDING"
@@ -5993,7 +6426,7 @@ class ApplicationListCreateAPIView(APIView):
 			or ""
 		).strip().lower()
 		is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
-		is_passport_case = "passport" in service_type
+		is_passport_case = cls._is_passport_renewal_service(service_type)
 		has_uploaded_documents = (
 			Document.objects.filter(application=app)
 			.exclude(file_path__isnull=True)
@@ -6001,12 +6434,21 @@ class ApplicationListCreateAPIView(APIView):
 			.exists()
 		)
 		persisted = cls.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
+		is_paid = cls._application_is_fully_paid(app)
 
-		# Passport rule: never leave NEW_LEAD until at least one real document is uploaded.
+		# Paid applications: never keep Payment Pending (all services including passport/apostille).
+		if is_paid:
+			if persisted in {"READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED", "REVIEW_PENDING", "FORM_FILLING"}:
+				return persisted
+			if persisted == "DOCUMENT_UPLOAD_PENDING" and not has_uploaded_documents:
+				return "DOCUMENT_UPLOAD_PENDING"
+			return "FORM_FILLING" if has_uploaded_documents else "DOCUMENT_UPLOAD_PENDING"
+
+		# Passport renewal rule: unpaid cases go to payment pending even before documents.
 		if is_passport_case and not has_uploaded_documents:
-			return "NEW_LEAD"
+			return "PAYMENT_PENDING"
 
-		# Passport with docs: derive stage so legacy quote states map to PAYMENT_PENDING
+		# Passport renewal with docs: derive stage so legacy quote states map to PAYMENT_PENDING
 		# even when kanban_stage was persisted as NEW_LEAD / PASSPORT_QUOTE_PENDING.
 		if is_passport_case:
 			return cls.to_kanban_stage(app.current_stage, app)
@@ -6024,12 +6466,10 @@ class ApplicationListCreateAPIView(APIView):
 
 		# Green assessment + unpaid full service must never sit in Assessment Completed.
 		audit_result = (getattr(app, "audit_result", "") or "").strip().lower()
-		full_payment_status = (getattr(app, "full_payment_status", "") or "").strip().lower()
 		payment_confirmed = bool(getattr(app, "payment_confirmed", False))
 		if (
 			audit_result == "green"
-			and not payment_confirmed
-			and full_payment_status not in {"paid"}
+			and not is_paid
 		):
 			return "PAYMENT_PENDING"
 
@@ -6141,21 +6581,7 @@ class ApplicationListCreateAPIView(APIView):
 			metadata={"current_stage": app.current_stage, "application_status": app.application_status},
 		)
 		app.save(update_fields=["audit_logs", "updated_at"])
-		_send_application_email(
-			app,
-			subject="FlyOCI - Application Created",
-			message=(
-				"Your application has been created successfully.\n"
-				f"Application ID: {app.reference_number}"
-			),
-			html_message=_render_email_html(
-				title="Application Created",
-				body_html=(
-					"<p>Your application has been created successfully.</p>"
-					f"<p><strong>Application ID:</strong> {app.reference_number}</p>"
-				),
-			),
-		)
+		_send_application_created_email(app)
 		return api_success(
 			"Application created successfully.",
 			ApplicationSerializer(app).data,
@@ -6242,21 +6668,7 @@ class ApplicationCreateAPIView(APIView):
 			},
 		)
 		app.save(update_fields=["audit_logs", "updated_at"])
-		_send_application_email(
-			app,
-			subject="FlyOCI - Application Created",
-			message=(
-				"Your application has been created successfully.\n"
-				f"Application ID: {app.reference_number}"
-			),
-			html_message=_render_email_html(
-				title="Application Created",
-				body_html=(
-					"<p>Your application has been created successfully.</p>"
-					f"<p><strong>Application ID:</strong> {app.reference_number}</p>"
-				),
-			),
-		)
+		_send_application_created_email(app)
 		return api_success(
 			"Application created successfully.",
 			{
@@ -6461,13 +6873,23 @@ class ApplicationDetailByIdAPIView(APIView):
 			# Approved assessment awaiting service payment → Payment Pending (not Assessment Completed).
 			audit_result = (getattr(app, "audit_result", "") or "").strip().lower()
 			full_payment_status = (getattr(app, "full_payment_status", "") or "").strip().lower()
+			is_paid = ApplicationListCreateAPIView._application_is_fully_paid(app)
 			if (
 				requested_stage == "ASSESSMENT_COMPLETED"
 				and audit_result == "green"
-				and not bool(getattr(app, "payment_confirmed", False))
-				and full_payment_status != "paid"
+				and not is_paid
 			):
 				requested_stage = "PAYMENT_PENDING"
+
+			# Paid apps must never be forced back into Payment Pending (all services).
+			if requested_stage == "PAYMENT_PENDING" and is_paid:
+				has_docs = (
+					Document.objects.filter(application=app)
+					.exclude(file_path__isnull=True)
+					.exclude(file_path="")
+					.exists()
+				)
+				requested_stage = "FORM_FILLING" if has_docs else "DOCUMENT_UPLOAD_PENDING"
 
 			app.kanban_stage = requested_stage
 			updated_fields.append("kanban_stage")
@@ -6498,7 +6920,9 @@ class ApplicationDetailByIdAPIView(APIView):
 			requested_stage = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 
 		if "notes" in request.data:
-			app.notes = str(request.data.get("notes", "")).strip()
+			from core.utils.customer_name import merge_notes_preserving_applicant
+
+			app.notes = merge_notes_preserving_applicant(app.notes, request.data.get("notes", ""))
 			updated_fields.append("notes")
 
 		priority_flag = str(request.data.get("priority", "")).strip().lower()
@@ -6763,7 +7187,9 @@ class AdminApplicationNotesAPIView(APIView):
 			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED", http_status=status.HTTP_400_BAD_REQUEST)
 
 		notes = str(request.data.get("notes", "")).strip()
-		application.notes = notes
+		from core.utils.customer_name import merge_notes_preserving_applicant
+
+		application.notes = merge_notes_preserving_applicant(application.notes, notes)
 		application.save(update_fields=["notes", "updated_at"])
 
 		_log_staff_audit_action(
@@ -7001,6 +7427,22 @@ class AdminApplicationMessageAPIView(APIView):
 				"description": description,
 			},
 		)
+		# Also store in the shared thread so Messages tab + customer dashboard stay in sync.
+		message_id = str(uuid4())
+		_append_audit_log(
+			application,
+			action="application_message",
+			actor=f"staff:{request.user.username if isinstance(request.user, StaffUser) else 'unknown'}",
+			metadata={
+				"message_id": message_id,
+				"thread_id": f"application-{application.id}",
+				"sender": "team",
+				"message_body": description,
+				"subject": subject,
+				"is_read": False,
+				"read_by_staff_ids": [],
+			},
+		)
 		application.save(update_fields=["audit_logs", "updated_at"])
 
 		_log_staff_audit_action(
@@ -7081,28 +7523,55 @@ class ApplicationMessagesListAPIView(APIView):
 
 		audit_logs = application.audit_logs if isinstance(getattr(application, "audit_logs", []), list) else []
 		messages: list[dict] = []
-		for log in audit_logs:
+		seen_bodies: set[tuple[str, str, str]] = set()
+		for index, log in enumerate(audit_logs):
 			if not isinstance(log, dict):
 				continue
-			if str(log.get("action") or "").strip().lower() != "application_message":
-				continue
+			action = str(log.get("action") or "").strip().lower()
 			metadata = log.get("metadata") if isinstance(log.get("metadata"), dict) else {}
-			message_id = str(metadata.get("message_id") or "").strip()
-			if not message_id:
+			created_at = str(log.get("timestamp") or timezone.now().isoformat())
+
+			if action == "application_message":
+				message_body = str(metadata.get("message_body") or metadata.get("description") or "").strip()
+				if not message_body:
+					continue
+				sender_raw = str(metadata.get("sender") or "").strip().lower()
+				sender = "customer" if sender_raw == "customer" else "team"
+				message_id = str(metadata.get("message_id") or f"application-message-{index}").strip()
+			elif action == "admin_customer_message":
+				message_body = str(metadata.get("description") or metadata.get("message") or "").strip()
+				if not message_body:
+					continue
+				sender = "team"
+				message_id = str(metadata.get("message_id") or f"admin-customer-message-{index}").strip()
+			else:
 				continue
+
+			dedupe_key = (sender, message_body, created_at[:19])
+			if dedupe_key in seen_bodies:
+				continue
+			seen_bodies.add(dedupe_key)
+
 			messages.append(
 				{
 					"id": message_id,
-					"sender": str(metadata.get("sender") or "team").strip() or "team",
-					"message_body": str(metadata.get("message_body") or "").strip(),
+					"sender": sender,
+					"message_body": message_body,
+					"subject": str(
+						metadata.get("subject")
+						or ("Customer message" if sender == "customer" else "FlyOCI team message")
+					).strip(),
 					"type": "text",
-					"created_at": str(log.get("timestamp") or timezone.now().isoformat()),
-					"is_read": bool(metadata.get("is_read", False)),
+					"created_at": created_at,
+					"is_read": bool(metadata.get("is_read", False)) if sender == "customer" else True,
 				}
 			)
 
 		messages.sort(key=lambda item: item.get("created_at") or "")
-		unread_count = sum(1 for item in messages if not bool(item.get("is_read")))
+		unread_count = sum(
+			1 for item in messages
+			if item.get("sender") == "customer" and not bool(item.get("is_read"))
+		)
 
 		payload = {
 			"threads": [
@@ -7620,7 +8089,9 @@ class AuditPaymentCreateOrderAPIView(APIView):
 
 		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
 		if customer_notes and customer_notes != (application.notes or ""):
-			application.notes = customer_notes
+			from core.utils.customer_name import merge_notes_preserving_applicant
+
+			application.notes = merge_notes_preserving_applicant(application.notes, customer_notes)
 			_append_audit_log(
 				application,
 				action="application_message",
@@ -7761,6 +8232,17 @@ class AuditPaymentVerifyAPIView(APIView):
 		audit_report.audit_fee = to_major_units(application.audit_fee_pence, _audit_currency())
 		audit_report.save(update_fields=["audit_status", "audit_date", "audit_fee", "updated_at"])
 
+		_send_step_confirmation_email(
+			application,
+			step_title="Assessment Payment Confirmed",
+			step_body=(
+				f"Your assessment fee payment for {_application_service_label(application)} is confirmed. "
+				"Upload your documents next so our team can review them."
+			),
+			cta_label="Upload documents",
+			cta_path="/dashboard",
+		)
+
 		payload = DocumentAuditSerializer(audit_report).data
 		payload["checklist_items"] = _build_audit_checklist(application, audit_report)
 		return api_success("Audit payment verified successfully.", payload)
@@ -7788,7 +8270,9 @@ class AuditSkipAPIView(APIView):
 		application = _apply_audit_snapshot(application)
 		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
 		if customer_notes and customer_notes != (application.notes or ""):
-			application.notes = customer_notes
+			from core.utils.customer_name import merge_notes_preserving_applicant
+
+			application.notes = merge_notes_preserving_applicant(application.notes, customer_notes)
 			_append_audit_log(
 				application,
 				action="application_message",
@@ -7825,6 +8309,17 @@ class AuditSkipAPIView(APIView):
 			]
 		)
 		application = _apply_audit_snapshot(application)
+
+		_send_step_confirmation_email(
+			application,
+			step_title="Assessment Skipped",
+			step_body=(
+				f"You chose to skip the document assessment for {_application_service_label(application)}. "
+				"Please complete your service payment, then upload your documents."
+			),
+			cta_label="Continue to payment",
+			cta_path="/dashboard",
+		)
 
 		return api_success("Audit skipped. Full payment can be made directly.", ApplicationSerializer(application).data)
 
@@ -8090,37 +8585,54 @@ class AuditResultAdminAPIView(APIView):
 			)
 
 		if not (application.payment_confirmed or application.full_payment_status == "paid"):
+			from core.email_branding import format_email_money, get_frontend_base_url
+
+			customer_name = _application_customer_name(application)
+			service_name = _application_service_label(application)
+			dashboard_url = f"{get_frontend_base_url()}/dashboard"
+			detail_rows = _application_email_detail_rows(application)
+
 			if application.audit_result == "green":
-				customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
-				amount_due_major = to_major_units(application.amount_due_pence or 0, _audit_currency())
-				dashboard_url = f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/dashboard"
+				currency = _audit_currency()
+				amount_due_label = format_email_money(
+					to_major_units(application.amount_due_pence or 0, currency),
+					currency=currency,
+				)
+				credit_label = format_email_money(
+					to_major_units(application.audit_credit_pence or 0, currency),
+					currency=currency,
+				)
+				detail_rows = _application_email_detail_rows(
+					application,
+					extra_rows=[
+						("Amount due", amount_due_label),
+						("Assessment credit", credit_label),
+					],
+				)
 				_send_application_email(
 					application,
-					subject="FlyOCI - Your Documents Are Approved",
+					subject=f"FlyOCI - Documents Approved · {service_name}",
 					message=(
 						f"Hi {customer_name},\n\n"
-						f"Reference number: {application.reference_number}\n"
-						"Your documents have been verified.\n"
-						f"Please log in and complete your payment of GBP {amount_due_major} to proceed.\n"
-						f"Pay now: {dashboard_url}\n"
-						f"Assessment credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}"
+						f"Your documents for {service_name} have been verified.\n"
+						f"Please complete your payment of {amount_due_label} to proceed.\n\n"
+						f"{_application_details_plain(detail_rows)}\n\n"
+						f"Pay now: {dashboard_url}\n\n"
+						"FlyOCI"
 					),
 					html_message=_render_email_html(
 						title="Your Documents Are Approved",
 						body_html=(
-							f"<p>Hi {customer_name},</p>"
-							f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-							"<p>Your documents have been verified.</p>"
-							f"<p>Please complete your payment of <strong>GBP {amount_due_major}</strong> to proceed.</p>"
-							f"<p>Assessment credit applied: GBP {to_major_units(application.audit_credit_pence or 0, _audit_currency())}</p>"
+							f"<p>Hi {escape(customer_name)},</p>"
+							f"<p>Your documents for <strong>{escape(service_name)}</strong> have been verified.</p>"
+							f"<p>Please complete your payment of <strong>{escape(amount_due_label)}</strong> to proceed.</p>"
+							f"{_application_details_html(detail_rows)}"
 						),
 						cta_label="Pay Now",
 						cta_url=dashboard_url,
 					),
 				)
 			elif application.audit_result == "amber":
-				customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
-				dashboard_url = f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:3000').rstrip('/')}/dashboard"
 				findings_lines = []
 				for finding in audit_report.findings.select_related("document").all().order_by("-created_at"):
 					document_label = "Document"
@@ -8133,49 +8645,49 @@ class AuditResultAdminAPIView(APIView):
 				findings_text = "\n".join(findings_lines) if findings_lines else "- Please review and re-upload the required documents."
 				_send_application_email(
 					application,
-					subject="FlyOCI - Documents Need Correction",
+					subject=f"FlyOCI - Documents Need Correction · {service_name}",
 					message=(
 						f"Hi {customer_name},\n\n"
-						f"Reference number: {application.reference_number}\n"
-						"Please re-upload the following documents:\n"
+						f"Please re-upload the following documents for your {service_name} application:\n"
 						f"{findings_text}\n\n"
-						"Log in to your dashboard to re-upload.\n"
+						f"{_application_details_plain(detail_rows)}\n\n"
 						f"Dashboard: {dashboard_url}\n"
-						"Deadline: please upload within 72 hours."
+						"Deadline: please upload within 72 hours.\n\n"
+						"FlyOCI"
 					),
 					html_message=_render_email_html(
 						title="Documents Need Correction",
 						body_html=(
-							f"<p>Hi {customer_name},</p>"
-							f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-							"<p>Please re-upload the following documents:</p>"
-							f"<pre style=\"white-space:pre-wrap\">{findings_text}</pre>"
-							"<p>Deadline: please upload within 72 hours.</p>"
+							f"<p>Hi {escape(customer_name)},</p>"
+							f"<p>Please re-upload the following documents for your <strong>{escape(service_name)}</strong> application:</p>"
+							f"<pre style=\"white-space:pre-wrap;background:#f7fbff;padding:12px;border-radius:10px;border:1px solid #dce7f8;\">{escape(findings_text)}</pre>"
+							f"{_application_details_html(detail_rows)}"
+							"<p style=\"font-size:13px;color:#627d98;\">Deadline: please upload within 72 hours.</p>"
 						),
 						cta_label="Log In to Re-upload",
 						cta_url=dashboard_url,
 					),
 				)
 			elif application.audit_result == "red":
-				customer_name = (f"{getattr(application.user, 'first_name', '')} {getattr(application.user, 'last_name', '')}".strip() or "Customer")
 				reason = auditor_notes or "Please contact support for details."
 				_send_application_email(
 					application,
-					subject="FlyOCI - Application Update",
+					subject=f"FlyOCI - Application Update · {service_name}",
 					message=(
 						f"Hi {customer_name},\n\n"
-						f"Reference number: {application.reference_number}\n"
-						"Your application cannot proceed.\n"
-						f"Reason: {reason}\n"
-						"Please contact support@flyoci.com"
+						f"Your {service_name} application cannot proceed.\n"
+						f"Reason: {reason}\n\n"
+						f"{_application_details_plain(detail_rows)}\n\n"
+						"Please contact support@flyoci.com\n\n"
+						"FlyOCI"
 					),
 					html_message=_render_email_html(
 						title="Application Update",
 						body_html=(
-							f"<p>Hi {customer_name},</p>"
-							f"<p>Reference number: <strong>{application.reference_number}</strong></p>"
-							"<p>Your application cannot proceed.</p>"
-							f"<p>Reason: {reason}</p>"
+							f"<p>Hi {escape(customer_name)},</p>"
+							f"<p>Your <strong>{escape(service_name)}</strong> application cannot proceed.</p>"
+							f"<p>Reason: {escape(reason)}</p>"
+							f"{_application_details_html(detail_rows)}"
 							"<p>Please contact <a href=\"mailto:support@flyoci.com\">support@flyoci.com</a>.</p>"
 						),
 					),
@@ -8413,7 +8925,7 @@ class TaskListAPIView(APIView):
 
 		tasks = (
 			Task.objects
-			.select_related('application', 'assigned_staff')
+			.select_related('application', 'application__user', 'assigned_staff')
 			.annotate(priority_rank=PRIORITY_RANK)
 			.order_by('-priority_rank', 'deadline')
 		)
@@ -8435,7 +8947,7 @@ class TaskDetailAPIView(APIView):
 	allowed_staff_roles = ['admin', 'ops_manager', 'case_processor', 'reviewer']
 
 	def get(self, request, task_id):
-		task = Task.objects.filter(id=task_id).select_related('application', 'assigned_staff').first()
+		task = Task.objects.filter(id=task_id).select_related('application', 'application__user', 'assigned_staff').first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8443,7 +8955,7 @@ class TaskDetailAPIView(APIView):
 		return api_success("Task retrieved successfully.", serializer.data)
 
 	def patch(self, request, task_id):
-		task = Task.objects.filter(id=task_id).select_related("application", "assigned_staff").first()
+		task = Task.objects.filter(id=task_id).select_related("application", "application__user", "assigned_staff").first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8469,6 +8981,14 @@ class TaskDetailAPIView(APIView):
 				new_status=str(request.data["status"]),
 				actor=actor,
 			)
+			new_status = str(request.data["status"]).strip().lower()
+			if new_status in {"completed", "cancelled"}:
+				try:
+					from core.services.admin_pending_action_reminder_service import resolve_task_action_alerts
+
+					resolve_task_action_alerts(task)
+				except Exception:
+					pass
 
 		serializer = TaskSerializer(task)
 		return api_success("Task updated successfully.", serializer.data)
@@ -8488,7 +9008,7 @@ class TaskAssignStaffAPIView(APIView):
 		if not task_id or not staff_id:
 			return api_error("task_id and staff_id are required.", error_code="VALIDATION_ERROR")
 
-		task = Task.objects.filter(id=task_id).select_related("application").first()
+		task = Task.objects.filter(id=task_id).select_related("application", "application__user").first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8565,7 +9085,7 @@ class AdminTaskAssignDirectAPIView(APIView):
 		if not task_id or not staff_id:
 			return api_error("task_id and staff_id are required.", error_code="VALIDATION_ERROR")
 
-		task = Task.objects.filter(id=task_id).select_related("application").first()
+		task = Task.objects.filter(id=task_id).select_related("application", "application__user").first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
@@ -8634,12 +9154,18 @@ class FullPaymentVerifyAPIView(APIView):
 			)
 		if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
 			return api_error("Rejected applications cannot proceed to payment.", error_code="CASE_REJECTED", http_status=status.HTTP_400_BAD_REQUEST)
+		has_documents = (
+			Document.objects.filter(application=application)
+			.exclude(file_path__isnull=True)
+			.exclude(file_path="")
+			.exists()
+		)
 		application.full_payment_id = payment_data["payment_id"]
 		application.full_payment_order_id = stripe_session_id
 		application.full_payment_status = "paid"
 		application.payment_confirmed = True
 		application.payment_confirmed_at = timezone.now()
-		application.current_stage = "in_preparation"
+		application.current_stage = "in_preparation" if has_documents else "paid"
 		application.application_status = "paid"
 		application.kanban_stage = None
 		application.amount_due_pence = 0
@@ -8684,12 +9210,19 @@ def _application_ready_for_full_payment(application: Application) -> tuple[bool,
 
 
 def _mark_application_full_payment_paid(application: Application, *, payment_id: str, stripe_session_id: str, actor: str) -> Application:
+	has_documents = (
+		Document.objects.filter(application=application)
+		.exclude(file_path__isnull=True)
+		.exclude(file_path="")
+		.exists()
+	)
 	application.full_payment_id = payment_id
 	application.full_payment_order_id = stripe_session_id
 	application.full_payment_status = "paid"
 	application.payment_confirmed = True
 	application.payment_confirmed_at = timezone.now()
-	application.current_stage = "in_preparation"
+	# Payment first: stay on paid until documents arrive, then move to preparation.
+	application.current_stage = "in_preparation" if has_documents else "paid"
 	application.application_status = "paid"
 	application.kanban_stage = None
 	application.amount_due_pence = 0
@@ -9203,6 +9736,7 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 		application.quote_status = "PAID"
 		application.current_stage = "in_preparation"
 		application.application_status = "paid"
+		application.kanban_stage = "FORM_FILLING"
 		application.amount_due_pence = 0
 		ActivityLog.objects.create(
 			user=core_user,
@@ -9215,6 +9749,7 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 		application.save(
 			update_fields=[
 				"full_payment_id",
+				"full_payment_order_id",
 				"full_payment_status",
 				"full_payment_paid_at",
 				"payment_confirmed",
@@ -9222,6 +9757,7 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 				"quote_status",
 				"current_stage",
 				"application_status",
+				"kanban_stage",
 				"amount_due_pence",
 				"updated_at",
 			]

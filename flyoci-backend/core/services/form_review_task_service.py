@@ -70,6 +70,9 @@ def notify_form_review_pending(
     submitted_by: StaffUser | None = None,
 ) -> dict:
     """In-console alert + email to admin and ops manager."""
+    from core.models import AdminAlert
+    from core.services.task_notification_recipients import apply_targets_to_alert_metadata
+
     reference = application.reference_number or f"APP-{application.id}"
     file_number = (application.file_number or reference).strip()
     customer = getattr(application.user, "email", "") or "Customer"
@@ -99,6 +102,68 @@ def notify_form_review_pending(
         list(notify_targets.get("emails") or []),
         "tasks",
     )
+
+    now_ts = timezone.now()
+    alert_key = f"form-review-pending:task:{task.id}"
+    alert_title = f"Form review required — {file_number}"
+    metadata = apply_targets_to_alert_metadata(
+        {
+            "application_id": application.id,
+            "task_id": task.id,
+            "file_number": file_number,
+            "reference": reference,
+            "customer": customer,
+            "submitted_by": submitted_by_label or None,
+            "deadline_label": deadline_label or None,
+            "action_reminder": True,
+            "last_staff_emailed_at": now_ts.isoformat(),
+        },
+        notify_targets,
+    )
+    alert, created = AdminAlert.objects.get_or_create(
+        key=alert_key,
+        defaults={
+            "alert_type": FORM_REVIEW_ALERT_TYPE,
+            "severity": "medium",
+            "status": "open",
+            "title": alert_title,
+            "message": intro,
+            "source_reference": reference,
+            "metadata": metadata,
+            "occurrences": 1,
+            "first_seen_at": now_ts,
+            "last_seen_at": now_ts,
+        },
+    )
+    if not created:
+        alert.alert_type = FORM_REVIEW_ALERT_TYPE
+        alert.title = alert_title
+        alert.message = intro
+        alert.source_reference = reference
+        alert.metadata = metadata
+        alert.last_seen_at = now_ts
+        alert.occurrences = (alert.occurrences or 0) + 1
+        if alert.status in {"resolved", "dismissed"}:
+            alert.status = "open"
+            alert.acknowledged_at = None
+            alert.resolved_at = None
+            alert.resolved_by = None
+        alert.save(
+            update_fields=[
+                "alert_type",
+                "title",
+                "message",
+                "source_reference",
+                "metadata",
+                "last_seen_at",
+                "occurrences",
+                "status",
+                "acknowledged_at",
+                "resolved_at",
+                "resolved_by",
+                "updated_at",
+            ]
+        )
 
     emailed = 0
     if recipients:
@@ -142,7 +207,12 @@ def notify_form_review_pending(
         except Exception as exc:
             logger.warning("Form review pending notification email failed for %s: %s", reference, exc)
 
-    return {"task_id": task.id, "emailed": emailed, "reference": reference}
+    return {
+        "task_id": task.id,
+        "alert_key": alert_key,
+        "emailed": emailed,
+        "reference": reference,
+    }
 
 
 def ensure_form_review_task(

@@ -122,15 +122,15 @@ def verify_stripe_checkout_session(
         raise ValueError("Stripe session id is required.")
 
     session = None
-    for attempt in range(3):
+    for attempt in range(6):
         try:
             session = stripe.checkout.Session.retrieve(session_id, expand=["payment_intent"])
         except stripe.error.StripeError as exc:
             raise ValueError(str(exc.user_message or exc)) from exc
         if session.payment_status == "paid":
             break
-        if attempt < 2:
-            time.sleep(1)
+        if attempt < 5:
+            time.sleep(1.5)
 
     if not session or session.payment_status != "paid":
         raise ValueError("Payment is not completed.")

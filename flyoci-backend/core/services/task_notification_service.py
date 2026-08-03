@@ -114,10 +114,9 @@ def _upsert_task_alert(*, alert_type: str, key: str, title: str, message: str, s
 def _task_context(task: Task) -> dict[str, str]:
     application = task.application
     reference = getattr(application, "reference_number", "") or f"APP-{getattr(application, 'id', '')}"
-    user = getattr(application, "user", None)
-    customer_name = ""
-    if user:
-        customer_name = f"{getattr(user, 'first_name', '')} {getattr(user, 'last_name', '')}".strip() or getattr(user, "email", "") or ""
+    from core.utils.customer_name import resolve_application_customer_name
+
+    customer_name = resolve_application_customer_name(application)
     task_type_key = str(task.task_type or "").strip().lower()
     task_label = TASK_TYPE_LABELS.get(
         task_type_key,

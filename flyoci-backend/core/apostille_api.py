@@ -1042,16 +1042,18 @@ class AdminApostilleDetailAPIView(APIView):
             if normalized_flagged and "application_status" not in request.data:
                 app.application_status = "rejected"
         if quoted_fee_updated and app.quoted_fee is not None and app.quoted_fee > 0:
-            app.application_status = "payment_pending"
-            app.kanban_stage = "PAYMENT_PENDING"
+            if not app.payment_confirmed and (app.full_payment_status or "").strip().lower() != "paid":
+                app.application_status = "payment_pending"
+                app.kanban_stage = "PAYMENT_PENDING"
             app.quote_amount_pence = to_minor_units(app.quoted_fee, app.quote_currency or "GBP")
             app.correction_requested_at = None
         elif app.quoted_fee is not None and (app.application_status or "").strip().lower() in {
             "under_review",
             "approved",
         }:
-            app.application_status = "payment_pending"
-            app.kanban_stage = "PAYMENT_PENDING"
+            if not app.payment_confirmed and (app.full_payment_status or "").strip().lower() != "paid":
+                app.application_status = "payment_pending"
+                app.kanban_stage = "PAYMENT_PENDING"
             app.quote_amount_pence = to_minor_units(app.quoted_fee, app.quote_currency or "GBP")
         app.current_stage = _apostille_status_to_stage(app.application_status)
         if prev_status != app.application_status:

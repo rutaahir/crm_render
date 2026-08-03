@@ -93,6 +93,8 @@ def notify_submission_ready(
 			"customer": customer,
 			"approved_by": approved_by_label or None,
 			"deadline_label": deadline_label or None,
+			"action_reminder": True,
+			"last_staff_emailed_at": now_ts.isoformat(),
 		},
 		notify_targets,
 	)
