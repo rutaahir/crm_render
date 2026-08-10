@@ -117,6 +117,7 @@ from core.models import (
 	StaffInternalMessage,
 	SupportTicket,
 	Task,
+	TaskReassignRequest,
 	Testimonial,
 	User,
 	TeamPerformance,
@@ -129,6 +130,15 @@ from core.stripe_helper import (
 	verify_stripe_checkout_session,
 )
 from core.auth import FlexibleApplicationJWTAuthentication, IdleTimeoutJWTAuthentication, StaffJWTAuthentication, StaffRolePermission
+from core.staff_case_access import (
+	STAFF_CASE_MANAGER_ROLES,
+	assigned_application_ids_for_staff,
+	filter_applications_for_staff,
+	normalize_staff_role,
+	staff_can_access_application,
+	staff_can_access_task,
+	staff_is_case_manager,
+)
 from core.services.alert_service import get_critical_alerts_count, get_open_alerts_count
 from core.services.lead_service import notify_lead_converted
 from core.services.passport_quote_service import (
@@ -191,6 +201,9 @@ OPS_MANAGER_DEFAULT_ALERT_TYPES = {
 	"follow_up_required",
 	"lead_converted",
 	"staff_idle",
+	"staff_leave_express",
+	"task_reassign_pending",
+	"staff_help_needed",
 	"task_activity",
 }
 
@@ -680,7 +693,13 @@ def _ensure_review_task_and_ops_notification(application: Application) -> None:
 	# Keep review ownership with the current case owner whenever possible.
 	assignee = _resolve_case_ops_owner(application, include_fallback=False)
 	if not assignee:
-		assignee = task_assignment_service.get_least_loaded_staff(roles=["case_processor", "reviewer", "ops_manager"])
+		from core.services.task_routing_service import resolve_assignee_for_application
+
+		assignee = resolve_assignee_for_application(
+			application,
+			task_type="document_review",
+			roles=["case_processor", "reviewer", "ops_manager"],
+		)
 	if not assignee:
 		assignee = _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
 	if not assignee:
@@ -927,8 +946,14 @@ def _ensure_correction_escalation_task(application: Application, marker: str) ->
 
 
 def _application_is_express(application: Application) -> bool:
+	"""True for Express / Urgent fee plans — process as priority in the pipeline."""
 	code = str(getattr(application, "fee_plan_code", "") or "").strip().lower()
-	return code == "express" or code.startswith("express")
+	return (
+		code == "express"
+		or code.startswith("express")
+		or code == "urgent"
+		or code.startswith("urgent")
+	)
 
 
 def _notify_express_case_paid(application: Application) -> None:
@@ -965,10 +990,16 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 	if not is_paid:
 		return
 
-	# Keep continuity with existing case owner when present; otherwise least-loaded staff.
+	# Keep continuity with existing case owner when present; otherwise routing / least-loaded.
+	from core.services.task_routing_service import resolve_assignee_for_application
+
 	assignee = (
 		_resolve_case_ops_owner(application, include_fallback=False)
-		or task_assignment_service.get_least_loaded_staff(roles=["case_processor", "reviewer", "ops_manager"])
+		or resolve_assignee_for_application(
+			application,
+			task_type="form_filling",
+			roles=["case_processor", "reviewer", "ops_manager"],
+		)
 		or _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
 	)
 	if not assignee:
@@ -1162,19 +1193,22 @@ def _is_fresh_oci_service(service) -> bool:
 	return service_type in {"new_oci", "first_time_oci"}
 
 
-def _audit_fee_pence(service: Service | None = None) -> int:
+def _audit_fee_pence(service: Service | None = None, country_slug: str | None = None) -> int:
 	"""
 	Early / initial assessment fee in pence.
 
 	Rule: use the selected service's `audit_fee` when defined (>0).
+	CountryServiceOffering.audit_fee overrides when set for the pricing country.
 	If not defined (0), assessment is not offered → customer pays full service fee.
 	For Fresh/New OCI only: if the service fee is 0, fall back to the active
 	`document_audit` Assessment product (legacy global £15).
 	"""
-	# 1) Per-service assessment fee (admin "Assessment fee" field) — all services.
+	from core.country_pricing import resolve_audit_fee_major
+
+	# 1) Country override or per-service assessment fee.
 	if service is not None:
 		try:
-			svc_amount = getattr(service, "audit_fee", None) or Decimal("0")
+			svc_amount, _source = resolve_audit_fee_major(service, country_slug)
 			svc_pence = int((Decimal(svc_amount) * Decimal("100")).quantize(Decimal("1")))
 		except Exception:
 			svc_pence = 0
@@ -1198,6 +1232,10 @@ def _audit_fee_pence(service: Service | None = None) -> int:
 				return pence
 
 	return 0
+
+
+def _application_pricing_country(application: Application) -> str:
+	return (getattr(application, "pricing_country_slug", None) or "").strip()
 
 
 def _audit_credit_validity_days() -> int:
@@ -1260,6 +1298,85 @@ def _resolve_document_full_path(file_path: str) -> Path:
 			return candidate
 
 	return candidates[0]
+
+
+def _apply_audit_snapshot(application: Application) -> Application:
+	from core.country_pricing import get_active_country_offering, resolve_service_fee_major
+	from core.fee_category_api import resolve_fee_plan
+
+	# Never rewrite amounts on already-paid cases.
+	paid_locked = bool(application.payment_confirmed or application.full_payment_status == "paid")
+	pricing_country = _application_pricing_country(application)
+
+	# Keep unpaid applications aligned with assessment fee (0 = not offered).
+	# Prefer country override / selected service audit_fee; Fresh OCI may use document_audit fallback.
+	if not application.audit_fee_paid:
+		application.audit_fee_pence = _audit_fee_pence(application.service, pricing_country)
+
+	# While unpaid, resolve service total from origin option → country override → fee plan → Service.
+	if not paid_locked and application.service_id:
+		from core.evisa import (
+			ORIGIN_OPTION_PLAN_PREFIX,
+			parse_origin_option_id_from_plan_code,
+			resolve_origin_visa_option,
+		)
+
+		option_id = parse_origin_option_id_from_plan_code(application.fee_plan_code or "")
+		option = resolve_origin_visa_option(option_id)
+		if option is not None:
+			locked_pence = to_minor_units(option.fee, _audit_currency())
+			application.service_total_pence = locked_pence
+			if not application.fee_plan_code:
+				application.fee_plan_code = f"{ORIGIN_OPTION_PLAN_PREFIX}{option.id}"
+			application.fee_plan_fee_pence = locked_pence
+		else:
+			offering = get_active_country_offering(application.service, pricing_country)
+			if offering is not None:
+				locked_major, _source = resolve_service_fee_major(application.service, pricing_country)
+				locked_pence = to_minor_units(locked_major, _audit_currency())
+				application.service_total_pence = locked_pence
+				if not application.fee_plan_code:
+					application.fee_plan_code = "standard"
+				application.fee_plan_fee_pence = locked_pence
+			else:
+				plan = resolve_fee_plan(application.service, application.fee_plan_code or None)
+				if plan is not None:
+					locked_pence = to_minor_units(plan.fee, _audit_currency())
+					application.service_total_pence = locked_pence
+					application.fee_plan_code = plan.plan_code
+					application.fee_plan_fee_pence = locked_pence
+				else:
+					application.service_total_pence = to_minor_units(application.service.total_fee, _audit_currency())
+					if not application.fee_plan_code:
+						application.fee_plan_code = "standard"
+					application.fee_plan_fee_pence = application.service_total_pence
+
+	audit_credit_is_valid = False
+	if application.audit_fee_paid:
+		validity_days = _audit_credit_validity_days()
+		if validity_days == 0:
+			audit_credit_is_valid = True
+		elif application.audit_fee_paid_at:
+			audit_credit_is_valid = application.audit_fee_paid_at >= (timezone.now() - timedelta(days=validity_days))
+	if application.audit_skipped:
+		application.audit_credit_pence = 0
+	elif audit_credit_is_valid:
+		application.audit_credit_pence = min(application.audit_fee_pence, application.service_total_pence)
+	else:
+		application.audit_credit_pence = 0
+	application.amount_due_pence = max(application.service_total_pence - application.audit_credit_pence, 0)
+	application.save(
+		update_fields=[
+			"audit_fee_pence",
+			"service_total_pence",
+			"audit_credit_pence",
+			"amount_due_pence",
+			"fee_plan_code",
+			"fee_plan_fee_pence",
+			"updated_at",
+		]
+	)
+	return application
 
 
 def _decrypt_bytes_aes256(data: bytes) -> bytes:
@@ -1411,74 +1528,6 @@ def _build_audit_checklist(application: Application, audit_report: AuditReport) 
 		)
 
 	return DocumentChecklistItemSerializer(checklist_items, many=True).data
-
-
-def _apply_audit_snapshot(application: Application) -> Application:
-	from core.fee_category_api import resolve_fee_plan
-
-	# Never rewrite amounts on already-paid cases.
-	paid_locked = bool(application.payment_confirmed or application.full_payment_status == "paid")
-
-	# Keep unpaid applications aligned with assessment fee (0 = not offered).
-	# Prefer the selected service's audit_fee; Fresh OCI may use document_audit fallback.
-	if not application.audit_fee_paid:
-		application.audit_fee_pence = _audit_fee_pence(application.service)
-
-	# While unpaid, resolve service total from the selected fee plan (standard / express / …).
-	if not paid_locked and application.service_id:
-		from core.evisa import (
-			ORIGIN_OPTION_PLAN_PREFIX,
-			parse_origin_option_id_from_plan_code,
-			resolve_origin_visa_option,
-		)
-
-		option_id = parse_origin_option_id_from_plan_code(application.fee_plan_code or "")
-		option = resolve_origin_visa_option(option_id)
-		if option is not None:
-			locked_pence = to_minor_units(option.fee, _audit_currency())
-			application.service_total_pence = locked_pence
-			if not application.fee_plan_code:
-				application.fee_plan_code = f"{ORIGIN_OPTION_PLAN_PREFIX}{option.id}"
-			application.fee_plan_fee_pence = locked_pence
-		else:
-			plan = resolve_fee_plan(application.service, application.fee_plan_code or None)
-			if plan is not None:
-				locked_pence = to_minor_units(plan.fee, _audit_currency())
-				application.service_total_pence = locked_pence
-				application.fee_plan_code = plan.plan_code
-				application.fee_plan_fee_pence = locked_pence
-			else:
-				application.service_total_pence = to_minor_units(application.service.total_fee, _audit_currency())
-				if not application.fee_plan_code:
-					application.fee_plan_code = "standard"
-				application.fee_plan_fee_pence = application.service_total_pence
-
-	audit_credit_is_valid = False
-	if application.audit_fee_paid:
-		validity_days = _audit_credit_validity_days()
-		if validity_days == 0:
-			audit_credit_is_valid = True
-		elif application.audit_fee_paid_at:
-			audit_credit_is_valid = application.audit_fee_paid_at >= (timezone.now() - timedelta(days=validity_days))
-	if application.audit_skipped:
-		application.audit_credit_pence = 0
-	elif audit_credit_is_valid:
-		application.audit_credit_pence = min(application.audit_fee_pence, application.service_total_pence)
-	else:
-		application.audit_credit_pence = 0
-	application.amount_due_pence = max(application.service_total_pence - application.audit_credit_pence, 0)
-	application.save(
-		update_fields=[
-			"audit_fee_pence",
-			"service_total_pence",
-			"audit_credit_pence",
-			"amount_due_pence",
-			"fee_plan_code",
-			"fee_plan_fee_pence",
-			"updated_at",
-		]
-	)
-	return application
 
 
 def _get_audit_report(application: Application) -> AuditReport:
@@ -3250,6 +3299,20 @@ def _can_staff_view_admin_alert(staff_user: StaffUser, alert: AdminAlert) -> boo
 	return False
 
 
+def _deny_if_staff_lacks_application_access(user, application):
+	"""Return a 404 response when isolated staff try to access another staffer's case."""
+	if isinstance(user, StaffUser) and not staff_can_access_application(user, application):
+		return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+	return None
+
+
+def _deny_if_staff_lacks_task_access(user, task):
+	"""Return a 404 response when non-managers try to access another staffer's task."""
+	if isinstance(user, StaffUser) and not staff_can_access_task(user, task):
+		return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+	return None
+
+
 def _log_staff_audit_action(staff_user: StaffUser | None, action: str, target: str = "", ip_address: str | None = None) -> None:
 	StaffAuditLog.objects.create(
 		staff_user=staff_user,
@@ -4433,10 +4496,12 @@ class AdminDashboardOverviewAPIView(APIView):
 			for log in recent_access_logs
 		]
 
-		staff_rows = StaffUser.objects.filter(is_active=True).exclude(access_scope="easyfly_only")
-		if not is_admin_viewer:
-			staff_rows = staff_rows.exclude(role="admin")
-		staff_rows = staff_rows.order_by("full_name")
+		staff_rows = (
+			StaffUser.objects.filter(is_active=True)
+			.exclude(access_scope="easyfly_only")
+			.exclude(role="admin")
+			.order_by("full_name")
+		)
 
 		period_key, window_start, window_days, period_label = resolve_team_period(
 			request.query_params.get("team_period")
@@ -4506,6 +4571,7 @@ class AdminDashboardOverviewAPIView(APIView):
 				"acknowledged": AdminAlert.objects.filter(status="acknowledged").count(),
 				"critical": get_critical_alerts_count(),
 			},
+			"pending_reassign_count": TaskReassignRequest.objects.filter(status="pending").count(),
 		}
 
 		staff_dashboard_roles = {"case_processor", "reviewer", "support_agent"}
@@ -4577,7 +4643,17 @@ class AdminAlertListAPIView(APIView):
 		)
 		staff_role = getattr(request.user, "role", "") if isinstance(request.user, StaffUser) else ""
 
-		for alert in visible_alerts[:12]:
+		# Show pending staff reassign approvals first in the top bell for admin.
+		visible_alerts_for_bell = sorted(
+			visible_alerts,
+			key=lambda a: (
+				0 if (getattr(a, "alert_type", "") or "") in {"task_reassign_pending", "staff_help_needed"} else 1,
+				0 if (getattr(a, "status", "") or "") == "open" else 1,
+				-(a.last_seen_at.timestamp() if getattr(a, "last_seen_at", None) else 0),
+			),
+		)
+
+		for alert in visible_alerts_for_bell[:12]:
 			if alert.alert_type == "system":
 				continue
 			mod_key = alert_notification_module(alert.alert_type)
@@ -6132,6 +6208,25 @@ class ServiceDetailAPIView(APIView):
 		return api_success("Service fetched successfully.", ServiceSerializer(service).data)
 
 
+class ServicePriceAPIView(APIView):
+	"""Resolve catalog checkout price for a service, optionally by hub country slug."""
+
+	permission_classes = [permissions.AllowAny]
+	authentication_classes = []
+
+	def get(self, request, service_id):
+		from core.country_pricing import build_service_price_payload
+
+		service = Service.objects.filter(id=service_id, is_active=True).first()
+		if not service:
+			return api_error("Service not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		country = (request.query_params.get("country") or "").strip()
+		return api_success(
+			"Service price resolved.",
+			build_service_price_payload(service, country),
+		)
+
+
 class ApplicationListCreateAPIView(APIView):
 	authentication_classes = [FlexibleApplicationJWTAuthentication]
 	permission_classes = [permissions.IsAuthenticated]
@@ -6281,6 +6376,8 @@ class ApplicationListCreateAPIView(APIView):
 				if normalized in {"ready_for_submission"}:
 					return "READY_FOR_SUBMISSION"
 				if has_documents:
+					if app is not None and cls._has_open_tasks(app, ("document_review", "audit")):
+						return "REVIEW_PENDING"
 					return "FORM_FILLING"
 				return "DOCUMENT_UPLOAD_PENDING"
 
@@ -6315,6 +6412,12 @@ class ApplicationListCreateAPIView(APIView):
 					if normalized == "submitted":
 						return "SUBMITTED"
 					if normalized in {"in_preparation", "docs_received"} or has_documents:
+						if (
+							has_documents
+							and app is not None
+							and cls._has_open_tasks(app, ("document_review", "audit"))
+						):
+							return "REVIEW_PENDING"
 						return "FORM_FILLING" if has_documents else "DOCUMENT_UPLOAD_PENDING"
 					return "DOCUMENT_UPLOAD_PENDING"
 
@@ -6419,6 +6522,14 @@ class ApplicationListCreateAPIView(APIView):
 		return resolved
 
 	@classmethod
+	def _has_open_tasks(cls, app: Application, task_types: list[str] | tuple[str, ...]) -> bool:
+		return Task.objects.filter(
+			application=app,
+			task_type__in=list(task_types),
+			status__in=["new", "in_progress", "blocked"],
+		).exists()
+
+	@classmethod
 	def resolve_kanban_stage_for_app(cls, app: Application) -> str:
 		service_type = (
 			getattr(getattr(app, "service", None), "service_type", "")
@@ -6438,6 +6549,10 @@ class ApplicationListCreateAPIView(APIView):
 
 		# Paid applications: never keep Payment Pending (all services including passport/apostille).
 		if is_paid:
+			# Open document review must show as Review Pending — not Form Filling —
+			# so Pipeline matches Workload task reality.
+			if cls._has_open_tasks(app, ("document_review", "audit")):
+				return "REVIEW_PENDING"
 			if persisted in {"READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED", "REVIEW_PENDING", "FORM_FILLING"}:
 				return persisted
 			if persisted == "DOCUMENT_UPLOAD_PENDING" and not has_uploaded_documents:
@@ -6528,18 +6643,40 @@ class ApplicationListCreateAPIView(APIView):
 			"tasks",
 			queryset=Task.objects.select_related("assigned_staff").order_by("-updated_at", "-id"),
 		)
+		# Express / Urgent fee plans float to the top of the staff pipeline.
+		express_rank = Case(
+			When(
+				Q(fee_plan_code__iexact="express")
+				| Q(fee_plan_code__istartswith="express")
+				| Q(fee_plan_code__iexact="urgent")
+				| Q(fee_plan_code__istartswith="urgent"),
+				then=1,
+			),
+			default=0,
+			output_field=IntegerField(),
+		)
+		pending_misc_charge_count = Count(
+			"misc_charges",
+			filter=Q(misc_charges__status="sent"),
+			distinct=True,
+		)
 		if self._is_staff_request(request):
 			queryset = (
 				Application.objects.select_related("service", "user")
 				.prefetch_related(task_prefetch)
-				.order_by("-created_at")
+				.annotate(express_rank=express_rank, pending_misc_charge_count=pending_misc_charge_count)
+				.order_by("-express_rank", "created_at")
 			)
+			# Case staff only see applications they are (or were) assigned on via tasks.
+			# Admin / ops keep the full pipeline board.
+			queryset = filter_applications_for_staff(queryset, request.user)
 		else:
 			core_user = get_or_create_core_user(request.user)
 			queryset = (
 				Application.objects.filter(customer_application_q(core_user))
 				.select_related("service", "user", "created_by")
 				.prefetch_related(task_prefetch)
+				.annotate(pending_misc_charge_count=pending_misc_charge_count)
 				.order_by("-created_at")
 			)
 		serialized = ApplicationSerializer(queryset, many=True).data
@@ -6616,6 +6753,12 @@ class ApplicationCreateAPIView(APIView):
 		applicant_email = str(request.data.get("applicant_email") or "").strip()
 		applicant_mobile = str(request.data.get("applicant_mobile") or "").strip()
 		applicant_from = str(request.data.get("applying_from") or "").strip()
+		pricing_country_slug = str(
+			request.data.get("pricing_country_slug")
+			or request.data.get("pricing_country")
+			or request.data.get("country")
+			or ""
+		).strip().lower()
 		verification_token = str(
 			request.data.get("applicant_email_verification_token")
 			or request.data.get("email_verification_token")
@@ -6652,7 +6795,8 @@ class ApplicationCreateAPIView(APIView):
 			magic_link_token=uuid4().hex,
 			current_stage="registered",
 			application_status="draft",
-			audit_fee_pence=_audit_fee_pence(service),
+			pricing_country_slug=pricing_country_slug,
+			audit_fee_pence=_audit_fee_pence(service, pricing_country_slug),
 			notes=applicant_notes,
 		)
 		_apply_audit_snapshot(app)
@@ -6688,7 +6832,10 @@ class ApplicationDetailAPIView(APIView):
 
 	def get_object(self, request, reference_number):
 		if isinstance(getattr(request, "user", None), StaffUser):
-			return Application.objects.filter(reference_number=reference_number).select_related("service", "user").first()
+			app = Application.objects.filter(reference_number=reference_number).select_related("service", "user").first()
+			if app is None or not staff_can_access_application(request.user, app):
+				return None
+			return app
 		core_user = get_or_create_core_user(request.user)
 		return Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service", "user", "created_by").first()
 
@@ -6743,6 +6890,9 @@ class ApplicationDetailAPIView(APIView):
 		app = Application.objects.filter(reference_number=reference_number).first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, app)
+		if denied:
+			return denied
 		if _is_case_locked_for_staff_edits(app):
 			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 
@@ -6763,6 +6913,57 @@ class ApplicationDetailAPIView(APIView):
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 		app.delete()
 		return api_success("Application deleted successfully.")
+
+
+class ApplicationPricingCountryAPIView(APIView):
+	"""Customer sets pricing country so CountryServiceOffering can adjust checkout amounts."""
+
+	authentication_classes = [FlexibleApplicationJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request, reference_number):
+		core_user = get_or_create_core_user(request.user)
+		app = (
+			Application.objects.filter(customer_application_q(core_user), reference_number=reference_number)
+			.select_related("service")
+			.first()
+		)
+		if not app:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		if bool(app.payment_confirmed or app.full_payment_status == "paid"):
+			return api_error(
+				"Payment already completed — pricing country cannot be changed.",
+				error_code="VALIDATION_ERROR",
+			)
+
+		slug = str(
+			request.data.get("pricing_country_slug")
+			or request.data.get("country")
+			or request.data.get("country_slug")
+			or ""
+		).strip().lower()
+
+		app.pricing_country_slug = slug
+		app.save(update_fields=["pricing_country_slug", "updated_at"])
+		app = _apply_audit_snapshot(app)
+
+		from core.country_pricing import get_active_country_offering
+
+		offering = get_active_country_offering(app.service, slug) if slug else None
+		return api_success(
+			"Pricing country updated.",
+			{
+				"reference_number": app.reference_number,
+				"pricing_country_slug": app.pricing_country_slug,
+				"service_total_pence": app.service_total_pence,
+				"audit_fee_pence": app.audit_fee_pence,
+				"audit_credit_pence": app.audit_credit_pence,
+				"amount_due_pence": app.amount_due_pence,
+				"price_source": "country_override" if offering is not None else "base",
+			},
+		)
 
 
 class ApplicationStatusAPIView(APIView):
@@ -6790,7 +6991,10 @@ class ApplicationDetailByIdAPIView(APIView):
 
 	def _get_object(self, request, application_id: int):
 		if isinstance(getattr(request, "user", None), StaffUser):
-			return Application.objects.filter(id=application_id).select_related("service", "user").first()
+			app = Application.objects.filter(id=application_id).select_related("service", "user").first()
+			if app is None or not staff_can_access_application(request.user, app):
+				return None
+			return app
 		core_user = get_or_create_core_user(request.user)
 		return Application.objects.filter(customer_application_q(core_user), id=application_id).select_related("service", "user", "created_by").first()
 
@@ -6831,6 +7035,9 @@ class ApplicationDetailByIdAPIView(APIView):
 		app = Application.objects.filter(id=application_id).first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, app)
+		if denied:
+			return denied
 		if _is_case_locked_for_staff_edits(app):
 			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 
@@ -7139,6 +7346,9 @@ class AdminApplicationReopenAPIView(APIView):
 		app = Application.objects.filter(id=application_id).select_related("service", "user").first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, app)
+		if denied:
+			return denied
 
 		app.audit_result = "pending"
 		app.current_stage = "docs_received"
@@ -7175,6 +7385,9 @@ class AdminApplicationNotesAPIView(APIView):
 		application = Application.objects.filter(id=application_id).select_related("service", "user").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 		if _is_case_locked_for_staff_edits(application):
 			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 		if application.audit_result != "green":
@@ -7231,12 +7444,14 @@ def _staff_internal_messages_queryset_for_user(staff_user):
 		.select_related("application", "application__user", "sender", "recipient")
 		.order_by("-created_at")
 	)
-	if staff_user.role in {"admin", "ops_manager"}:
+	if staff_is_case_manager(staff_user):
 		return queryset
+	# Line staff: only messages they sent/received, or team notes on cases they are assigned to.
+	assigned_ids = assigned_application_ids_for_staff(staff_user)
 	return queryset.filter(
 		Q(recipient_id=staff_user.id)
-		| Q(recipient__isnull=True)
 		| Q(sender_id=staff_user.id)
+		| (Q(recipient__isnull=True) & Q(application_id__in=assigned_ids))
 	)
 
 
@@ -7249,6 +7464,9 @@ class AdminApplicationInternalMessagesAPIView(APIView):
 		application = Application.objects.filter(id=application_id).first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 
 		messages = _staff_internal_messages_queryset_for_user(request.user).filter(application_id=application_id)[:100]
 		return api_success(
@@ -7263,6 +7481,9 @@ class AdminApplicationInternalMessagesAPIView(APIView):
 		application = Application.objects.filter(id=application_id).first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 
 		message_text = str(request.data.get("message_text", "")).strip()
 		if not message_text:
@@ -7323,6 +7544,9 @@ class AdminDocumentStatusAPIView(APIView):
 		document = Document.objects.select_related("application").filter(id=document_id).first()
 		if not document:
 			return api_error("Document not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, document.application)
+		if denied:
+			return denied
 		if _is_case_locked_for_staff_edits(document.application):
 			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 
@@ -7370,6 +7594,9 @@ class AdminApplicationReminderAPIView(APIView):
 		application = Application.objects.filter(id=application_id).select_related("service", "user").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 
 		reminder_type = str(request.data.get("type", "")).strip().lower()
 		if reminder_type == "payment":
@@ -7402,6 +7629,9 @@ class AdminApplicationMessageAPIView(APIView):
 		application = Application.objects.filter(id=application_id).select_related("service", "user").first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 
 		subject = str(request.data.get("subject", "")).strip() or f"FlyOCI update for {application.reference_number}"
 		description = str(request.data.get("description", "")).strip()
@@ -7469,6 +7699,9 @@ class ApplicationMessageSendAPIView(APIView):
 		application = Application.objects.filter(id=application_id).first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 
 		message_body = str(request.data.get("message_body", "")).strip()
 		if not message_body:
@@ -7520,6 +7753,9 @@ class ApplicationMessagesListAPIView(APIView):
 		application = Application.objects.filter(id=application_id).first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 
 		audit_logs = application.audit_logs if isinstance(getattr(application, "audit_logs", []), list) else []
 		messages: list[dict] = []
@@ -7611,6 +7847,9 @@ class ApplicationMessageMarkReadAPIView(APIView):
 		application = Application.objects.filter(id=application_id).first()
 		if not application:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
 
 		audit_logs = application.audit_logs if isinstance(getattr(application, "audit_logs", []), list) else []
 		updated = False
@@ -7657,7 +7896,10 @@ class ApplicationDocumentsAPIView(APIView):
 
 	def get_application(self, request, reference_number):
 		if isinstance(request.user, StaffUser):
-			return Application.objects.filter(reference_number=reference_number).first()
+			app = Application.objects.filter(reference_number=reference_number).first()
+			if app is None or not staff_can_access_application(request.user, app):
+				return None
+			return app
 
 		core_user = get_or_create_core_user(request.user)
 		return Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).first()
@@ -7812,6 +8054,9 @@ class DocumentFileAccessAPIView(APIView):
 			allowed_staff_roles = {"admin", "ops_manager", "case_processor", "reviewer", "support_agent"}
 			if request.user.role not in allowed_staff_roles:
 				return api_error("Your role does not have download permission.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+			denied = _deny_if_staff_lacks_application_access(request.user, document.application)
+			if denied:
+				return denied
 			download = request.query_params.get("download", "0") == "1"
 			if download and request.user.role == "admin":
 				if not has_sensitive_action_confirmation(staff_user=request.user, action_type="SENSITIVE_ACTION"):
@@ -8916,7 +9161,7 @@ class TaskListAPIView(APIView):
 	"""List tasks with optional filters by staff member or status"""
 	authentication_classes = [StaffJWTAuthentication]
 	permission_classes = [permissions.IsAuthenticated, StaffRolePermission]
-	allowed_staff_roles = ['admin', 'ops_manager', 'case_processor', 'reviewer']
+	allowed_staff_roles = ['admin', 'ops_manager', 'case_processor', 'reviewer', 'support_agent']
 
 	def get(self, request):
 		assigned_staff_id = request.query_params.get('assigned_staff_id')
@@ -8925,12 +9170,16 @@ class TaskListAPIView(APIView):
 
 		tasks = (
 			Task.objects
-			.select_related('application', 'application__user', 'assigned_staff')
+			.select_related('application', 'application__user', 'application__service', 'assigned_staff')
 			.annotate(priority_rank=PRIORITY_RANK)
 			.order_by('-priority_rank', 'deadline')
 		)
 
-		if assigned_staff_id:
+		# Non managers may only list their own assigned tasks.
+		actor = request.user if isinstance(request.user, StaffUser) else None
+		if actor and normalize_staff_role(actor) not in STAFF_CASE_MANAGER_ROLES:
+			tasks = tasks.filter(assigned_staff_id=actor.id)
+		elif assigned_staff_id:
 			tasks = tasks.filter(assigned_staff_id=assigned_staff_id)
 		if status_filter:
 			tasks = tasks.filter(status=status_filter)
@@ -8950,6 +9199,9 @@ class TaskDetailAPIView(APIView):
 		task = Task.objects.filter(id=task_id).select_related('application', 'application__user', 'assigned_staff').first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_task_access(request.user, task)
+		if denied:
+			return denied
 
 		serializer = TaskSerializer(task)
 		return api_success("Task retrieved successfully.", serializer.data)
@@ -8958,6 +9210,9 @@ class TaskDetailAPIView(APIView):
 		task = Task.objects.filter(id=task_id).select_related("application", "application__user", "assigned_staff").first()
 		if not task:
 			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_task_access(request.user, task)
+		if denied:
+			return denied
 
 		previous_status = task.status
 
@@ -8970,23 +9225,67 @@ class TaskDetailAPIView(APIView):
 		if "status" in request.data and str(request.data["status"]).strip().lower() == "completed" and not task.completed_at:
 			task.completed_at = timezone.now()
 
+		# Populate unused turnaround field when completing.
+		if str(getattr(task, "status", "") or "").strip().lower() == "completed":
+			end_ts = task.completed_at or timezone.now()
+			if task.created_at and end_ts >= task.created_at:
+				task.time_taken_minutes = int((end_ts - task.created_at).total_seconds() // 60)
+
 		task.updated_at = timezone.now()
 		task.save()
 
 		if "status" in request.data:
 			actor = request.user if isinstance(request.user, StaffUser) else None
-			notify_admins_task_status_change(
-				task,
-				previous_status=previous_status,
-				new_status=str(request.data["status"]),
-				actor=actor,
-			)
 			new_status = str(request.data["status"]).strip().lower()
+			prev_status = str(previous_status or "").strip().lower()
+			need_help = str(request.data.get("need_help") or "").strip().lower() in {"1", "true", "yes"}
+			help_message = str(request.data.get("help_message") or "").strip()
+
+			# Need-help must notify even if the task is already Waiting (re-send / already blocked).
+			if need_help and new_status == "blocked":
+				from core.services.task_notification_service import notify_staff_help_needed
+
+				if help_message:
+					task.completion_notes = help_message
+					task.save(update_fields=["completion_notes", "updated_at"])
+				notify_staff_help_needed(
+					task,
+					actor=actor,
+					help_message=help_message or task.completion_notes or "",
+				)
+			elif "status" in request.data:
+				notify_admins_task_status_change(
+					task,
+					previous_status=previous_status,
+					new_status=str(request.data["status"]),
+					actor=actor,
+				)
+
 			if new_status in {"completed", "cancelled"}:
 				try:
 					from core.services.admin_pending_action_reminder_service import resolve_task_action_alerts
 
 					resolve_task_action_alerts(task)
+				except Exception:
+					pass
+			# After document review completes on a paid case, create form-filling work
+			# so Pipeline FORM FILLING has a matching Workload task.
+			if (
+				new_status == "completed"
+				and prev_status != "completed"
+				and str(getattr(task, "task_type", "") or "").strip().lower() == "document_review"
+				and task.application_id
+			):
+				try:
+					_ensure_payment_confirmed_processing_task(task.application)
+					app = task.application
+					if ApplicationListCreateAPIView._application_is_fully_paid(app):
+						still_has_open_review = ApplicationListCreateAPIView._has_open_tasks(
+							app, ("document_review", "audit")
+						)
+						if not still_has_open_review:
+							app.kanban_stage = "FORM_FILLING"
+							app.save(update_fields=["kanban_stage", "updated_at"])
 				except Exception:
 					pass
 
@@ -9022,15 +9321,119 @@ class TaskAssignStaffAPIView(APIView):
 				http_status=status.HTTP_400_BAD_REQUEST,
 			)
 
+		assigned_by = request.user if isinstance(request.user, StaffUser) else None
+
 		task.assigned_staff = staff
 		task.updated_at = timezone.now()
 		task.save(update_fields=["assigned_staff", "updated_at"])
 
-		assigned_by = request.user if isinstance(request.user, StaffUser) else None
 		notify_staff_task_assigned(task, assigned_by=assigned_by, assignment_source="manual")
 
 		serializer = TaskSerializer(task)
 		return api_success("Task assigned successfully.", serializer.data)
+
+
+class StaffTaskPeerReassignAPIView(APIView):
+	"""Allow a staff member to reassign a task currently assigned to themselves."""
+
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated, StaffRolePermission]
+	allowed_staff_roles = ["admin", "ops_manager", "case_processor", "reviewer", "support_agent"]
+	required_modules = ["kanban"]
+
+	def post(self, request, task_id: int):
+		actor = request.user if isinstance(request.user, StaffUser) else None
+		if not actor:
+			return api_error("Staff authentication required.", error_code="UNAUTHORIZED", http_status=status.HTTP_401_UNAUTHORIZED)
+
+		staff_id = request.data.get("staff_id")
+		if not staff_id:
+			return api_error("staff_id is required.", error_code="VALIDATION_ERROR")
+
+		task = Task.objects.filter(id=task_id).select_related("application", "application__user", "assigned_staff").first()
+		if not task:
+			return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		if not task.assigned_staff_id or int(task.assigned_staff_id) != int(actor.id):
+			return api_error(
+				"You can only reassign tasks currently assigned to you.",
+				error_code="FORBIDDEN",
+				http_status=status.HTTP_403_FORBIDDEN,
+			)
+
+		try:
+			target_id = int(staff_id)
+		except (TypeError, ValueError):
+			return api_error("staff_id must be an integer.", error_code="VALIDATION_ERROR")
+
+		if target_id == int(actor.id):
+			return api_error("Choose a different staff member.", error_code="VALIDATION_ERROR")
+
+		target = StaffUser.objects.filter(id=target_id, is_active=True).first()
+		if not target:
+			return api_error("Staff member not found or is inactive.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if getattr(target, "access_scope", "all") == "easyfly_only":
+			return api_error(
+				"EasyFly-only staff cannot be assigned FlyOCI cases.",
+				error_code="INVALID_ASSIGNEE",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		# Prefer available (non full-day/sick) staff; still allow half-day.
+		available_ids = set(task_assignment_service.get_available_staff().values_list("id", flat=True))
+		if target.id not in available_ids:
+			return api_error(
+				"That staff member is unavailable (on leave) today.",
+				error_code="STAFF_UNAVAILABLE",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		# Peer reassign is only for staff who are on leave today.
+		from core.services.workload_reassign_approval import (
+			_reassign_request_payload,
+			create_pending_reassign_request,
+			get_workload_settings,
+			staff_on_leave_today,
+		)
+
+		actor_is_admin = (getattr(actor, "role", "") or "").strip().lower() == "admin"
+		leave_today = staff_on_leave_today(actor)
+		if not actor_is_admin and leave_today is None:
+			return api_error(
+				"Reassign is only available when you are marked on leave today.",
+				error_code="NOT_ON_LEAVE",
+				http_status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		# When admin enables the toggle, on-leave peer reassigns need approval.
+		settings_row = get_workload_settings()
+		if settings_row.require_admin_approval_on_leave_reassign and not actor_is_admin and leave_today is not None:
+			note = str(request.data.get("note") or "").strip()
+			req = create_pending_reassign_request(task=task, actor=actor, target=target, note=note)
+			req = TaskReassignRequest.objects.select_related(
+				"task",
+				"task__application",
+				"from_staff",
+				"to_staff",
+				"requested_by",
+			).get(pk=req.pk)
+			return api_success(
+				"Reassign request submitted. Waiting for admin approval.",
+				{
+					"pending_approval": True,
+					"request": _reassign_request_payload(req),
+				},
+				http_status=status.HTTP_202_ACCEPTED,
+			)
+
+		task.assigned_staff = target
+		task.updated_at = timezone.now()
+		task.save(update_fields=["assigned_staff", "updated_at"])
+
+		notify_staff_task_assigned(task, assigned_by=actor, assignment_source="peer_reassign", staff=target)
+
+		serializer = TaskSerializer(task)
+		return api_success("Task reassigned successfully.", serializer.data)
 
 
 class TaskAutoAssignAPIView(APIView):
@@ -9822,19 +10225,27 @@ class PaymentCheckoutAPIView(APIView):
 
 	@transaction.atomic
 	def post(self, request):
+		from core.country_pricing import resolve_service_fee_major
+
 		core_user = get_or_create_core_user(request.user)
 		reference_number = request.data.get("reference_number")
 		if not reference_number:
 			return api_error("reference_number is required.", error_code="VALIDATION_ERROR")
 
-		app = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).first()
+		app = Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service").first()
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
-		service_fee = Decimal(str(request.data.get("service_fee", "0")))
-		government_fee = Decimal(str(request.data.get("government_fee", "0")))
-		audit_credit = Decimal(str(request.data.get("audit_credit", "0")))
-		discount_amount = Decimal(str(request.data.get("discount_amount", "0")))
+		# Never trust client-supplied service_fee — resolve server-side (country override → catalog).
+		pricing_country = _application_pricing_country(app)
+		service_fee, _source = resolve_service_fee_major(app.service, pricing_country)
+		government_fee = Decimal(str(getattr(app.service, "government_fee", None) or "0")) if app.service else Decimal("0")
+		# Prefer snapshot credit when assessment already paid; otherwise ignore client credit.
+		if app.audit_fee_paid and app.audit_credit_pence:
+			audit_credit = to_major_units(app.audit_credit_pence, _audit_currency())
+		else:
+			audit_credit = Decimal("0")
+		discount_amount = Decimal("0")
 
 		total_amount = service_fee + government_fee
 		final_amount = total_amount - audit_credit - discount_amount

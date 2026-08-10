@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
+
 from rest_framework import status
 from rest_framework.views import APIView
 
@@ -9,8 +11,57 @@ from core.auth import StaffJWTAuthentication, StaffRolePermission
 from core.models import DocumentRequirement, Service
 from core.views import api_error, api_success
 
+# Known upload extensions admins can configure. Unknown values are rejected.
+ALLOWED_FILE_TYPE_CHOICES = frozenset(
+    {"pdf", "jpg", "jpeg", "png", "webp", "heic", "doc", "docx"}
+)
+
+
+def _normalize_file_types(raw) -> list[str] | None:
+    """Return normalized extension list, or None if invalid."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        values = [part.strip() for part in raw.replace(";", ",").split(",")]
+    elif isinstance(raw, (list, tuple)):
+        values = list(raw)
+    else:
+        return None
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        ext = str(value or "").strip().lower().lstrip(".")
+        if not ext:
+            continue
+        if ext == "jpeg":
+            ext = "jpg"
+        if ext not in ALLOWED_FILE_TYPE_CHOICES:
+            return None
+        if ext not in seen:
+            seen.add(ext)
+            normalized.append(ext)
+    return normalized
+
+
+def _parse_max_file_size_mb(raw) -> tuple[Decimal | None, str | None]:
+    """Return (value, error_message). Blank/null → (None, None)."""
+    if raw in (None, ""):
+        return None, None
+    try:
+        value = Decimal(str(raw).strip())
+    except (InvalidOperation, TypeError, ValueError, AttributeError):
+        return None, "Must be a number (MB)."
+    if value <= 0:
+        return None, "Must be greater than 0."
+    if value > Decimal("500"):
+        return None, "Must be 500 MB or less."
+    return value.quantize(Decimal("0.01")), None
+
 
 def _requirement_payload(row: DocumentRequirement) -> dict:
+    types = row.allowed_file_types if isinstance(row.allowed_file_types, list) else []
+    max_mb = row.max_file_size_mb
     return {
         "id": row.id,
         "service_id": row.service_id,
@@ -22,6 +73,8 @@ def _requirement_payload(row: DocumentRequirement) -> dict:
         "is_mandatory": row.is_mandatory,
         "display_order": row.display_order,
         "is_active": row.is_active,
+        "allowed_file_types": [str(t).lower().lstrip(".") for t in types if t],
+        "max_file_size_mb": float(max_mb) if max_mb is not None else None,
         "show_when_question_code": row.show_when_question_code or "",
         "show_when_value": row.show_when_value or "",
         "created_at": row.created_at,
@@ -126,6 +179,20 @@ class AdminServiceDocumentRequirementListCreateAPIView(APIView):
             )
             display_order = int(max_order or 0) + 1
 
+        allowed_types = _normalize_file_types(data.get("allowed_file_types"))
+        if allowed_types is None:
+            return api_error(
+                {
+                    "allowed_file_types": [
+                        f"Use a list of: {', '.join(sorted(ALLOWED_FILE_TYPE_CHOICES))}."
+                    ]
+                },
+                error_code="VALIDATION_ERROR",
+            )
+        max_size, max_size_error = _parse_max_file_size_mb(data.get("max_file_size_mb"))
+        if max_size_error:
+            return api_error({"max_file_size_mb": [max_size_error]}, error_code="VALIDATION_ERROR")
+
         row = DocumentRequirement.objects.create(
             service=service,
             code=code,
@@ -136,6 +203,8 @@ class AdminServiceDocumentRequirementListCreateAPIView(APIView):
             is_mandatory=bool(data.get("is_mandatory", True)),
             display_order=display_order,
             is_active=bool(data.get("is_active", True)),
+            allowed_file_types=allowed_types,
+            max_file_size_mb=max_size,
             show_when_question_code=str(data.get("show_when_question_code") or "").strip()[:64],
             show_when_value=str(data.get("show_when_value") or "").strip()[:255],
         )
@@ -196,6 +265,27 @@ class AdminServiceDocumentRequirementDetailAPIView(APIView):
         if "show_when_value" in data:
             row.show_when_value = str(data.get("show_when_value") or "").strip()[:255]
             updates.append("show_when_value")
+
+        if "allowed_file_types" in data:
+            allowed_types = _normalize_file_types(data.get("allowed_file_types"))
+            if allowed_types is None:
+                return api_error(
+                    {
+                        "allowed_file_types": [
+                            f"Use a list of: {', '.join(sorted(ALLOWED_FILE_TYPE_CHOICES))}."
+                        ]
+                    },
+                    error_code="VALIDATION_ERROR",
+                )
+            row.allowed_file_types = allowed_types
+            updates.append("allowed_file_types")
+
+        if "max_file_size_mb" in data:
+            max_size, max_size_error = _parse_max_file_size_mb(data.get("max_file_size_mb"))
+            if max_size_error:
+                return api_error({"max_file_size_mb": [max_size_error]}, error_code="VALIDATION_ERROR")
+            row.max_file_size_mb = max_size
+            updates.append("max_file_size_mb")
 
         if "display_order" in data and data.get("display_order") not in (None, ""):
             try:

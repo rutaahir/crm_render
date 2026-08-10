@@ -226,13 +226,17 @@ def ensure_submission_task(
 		deadline_label = timezone.localtime(deadline).strftime("%Y-%m-%d %H:%M")
 		description = (
 			f"{task_marker} Case {application.reference_number}: Submit application to government/portal. "
-			f"Submit within {SUBMISSION_SLA_HOURS}h. Assign from Workload (admin or ops manager). "
-			f"Deadline: {deadline_label}."
+			f"Submit within {SUBMISSION_SLA_HOURS}h. Deadline: {deadline_label}."
 		)
+
+		from core.services.task_routing_service import resolve_routed_staff
+		from core.services.task_notification_service import notify_staff_task_assigned
+
+		assignee = resolve_routed_staff(application, task_type="submission")
 
 		task = Task.objects.create(
 			application=application,
-			assigned_staff=None,
+			assigned_staff=assignee,
 			created_by=application.user,
 			task_type="submission",
 			description=description,
@@ -241,6 +245,8 @@ def ensure_submission_task(
 			deadline=deadline,
 			sla_hours=SUBMISSION_SLA_HOURS,
 		)
+		if assignee:
+			notify_staff_task_assigned(task, assignment_source="routing", staff=assignee)
 
 		audit_logs = application.audit_logs if isinstance(application.audit_logs, list) else []
 		audit_logs.append(

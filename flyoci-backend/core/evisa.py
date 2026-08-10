@@ -25,7 +25,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from core.models import Application, Document, Order, OriginCountryVisaOption, Payment, Service, Task, User
+from core.models import Application, Document, DocumentRequirement, Order, OriginCountryVisaOption, Payment, Service, Task, User
 
 from core.stripe_helper import build_stripe_return_urls, create_stripe_checkout_session, verify_stripe_checkout_session
 
@@ -420,6 +420,7 @@ def duration_for_evisa_service(service: Service | None, fallback: str = "1-Year"
 
 def resolve_evisa_checkout_amount(app: Application, requested_plan_code: str = ""):
     """Return (amount Decimal, plan_code str) for e-Visa Stripe checkout."""
+    from core.country_pricing import get_active_country_offering, resolve_service_fee_major
     from core.fee_category_api import resolve_fee_plan
 
     plan_code = (requested_plan_code or app.fee_plan_code or "").strip()
@@ -431,6 +432,12 @@ def resolve_evisa_checkout_amount(app: Application, requested_plan_code: str = "
     option = resolve_origin_visa_option(option_id)
     if option is not None:
         return option.fee, origin_option_plan_code(option.id)
+
+    pricing_country = (getattr(app, "pricing_country_slug", None) or "").strip()
+    offering = get_active_country_offering(app.service, pricing_country)
+    if offering is not None:
+        amount, _source = resolve_service_fee_major(app.service, pricing_country)
+        return amount, plan_code or "standard"
 
     plan = resolve_fee_plan(app.service, plan_code or None)
     if plan is not None:
@@ -582,10 +589,7 @@ def _resolve_resume_route(app: Application) -> tuple[str, str]:
             return "track", f"/track?case={quote(case_id)}"
         return "resume", f"/dashboard/document-audit?reference={quote(reference)}&resume=1"
 
-    # E-visa multi-step flow
-    if not app.email_confirmed:
-        return "confirm_email", f"/indian-e-visa/confirm-email?case={quote(case_id)}"
-
+    # E-visa multi-step flow (email is confirmed at registration — no separate OTP page)
     if not app.payment_confirmed:
         return "payment", f"/indian-e-visa/payment?case={quote(case_id)}"
 
@@ -812,7 +816,6 @@ class EVisaRegisterAPIView(APIView):
             )
 
         case_number = generate_case_number("EV")
-        otp = generate_otp()
 
         registration_snapshot = {
             "case_number": case_number,
@@ -857,13 +860,15 @@ class EVisaRegisterAPIView(APIView):
             file_number=case_number,
             reference_number=case_number,
             magic_link_token=generate_magic_link_token(),
-            current_stage="registered",
+            current_stage="email_confirmed",
             application_status="draft",
             consent_captured=True,
             consent_timestamp=timezone.now(),
             consent_ip=request.META.get("REMOTE_ADDR"),
-            email_otp=otp,
-            email_otp_expires=timezone.now() + timedelta(minutes=OTP_EXPIRY_MINUTES),
+            email_confirmed=True,
+            email_confirmed_at=timezone.now(),
+            email_otp="",
+            email_otp_expires=None,
             fee_plan_code=fee_plan_code,
             fee_plan_fee_pence=fee_plan_fee_pence,
             service_total_pence=service_total_pence,
@@ -876,32 +881,29 @@ class EVisaRegisterAPIView(APIView):
             ),
         )
 
-        try:
-            send_otp_email(email, case_number, otp, "Email Confirmation")
-        except Exception as exc:
-            if settings.DEBUG:
-                return api_success(
-                    "Registration successful (DEV mode: SMTP unavailable, using OTP from response).",
-                    {
-                        "case_number": case_number,
-                        "masked_email": mask_email(email),
-                        "next_step": "confirm_email",
-                        "confirm_url": f"/indian-e-visa/confirm-email?case={case_number}",
-                        "application_id": application.id,
-                        **otp_timing_data(),
-                    },
-                    http_status=status.HTTP_201_CREATED,
-                )
-            return api_error("Failed to send OTP email. Check SMTP settings.", "SMTP_ERROR", status.HTTP_500_INTERNAL_SERVER_ERROR)
+        auth_user = _ensure_auth_user_for_core_user(customer)
+        refresh = RefreshToken.for_user(auth_user)
 
         return api_success(
             "Registration successful.",
             {
                 "case_number": case_number,
                 "masked_email": mask_email(email),
-                "next_step": "confirm_email",
-                "confirm_url": f"/indian-e-visa/confirm-email?case={case_number}",
+                "next_step": "payment",
+                "payment_url": f"/indian-e-visa/payment?case={case_number}",
+                "confirm_url": f"/indian-e-visa/payment?case={case_number}",
                 "application_id": application.id,
+                "user": {
+                    "id": auth_user.id,
+                    "username": auth_user.username,
+                    "email": auth_user.email,
+                    "first_name": auth_user.first_name,
+                    "last_name": auth_user.last_name,
+                },
+                "tokens": {
+                    "access": str(refresh.access_token),
+                    "refresh": str(refresh),
+                },
                 **otp_timing_data(),
             },
             http_status=status.HTTP_201_CREATED,
@@ -1250,7 +1252,11 @@ class EVisaPaymentConfirmAPIView(APIView):
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if not app.email_confirmed:
-            return api_error("Email confirmation required before payment.", "EMAIL_NOT_CONFIRMED", status.HTTP_400_BAD_REQUEST)
+            app.email_confirmed = True
+            app.email_confirmed_at = timezone.now()
+            if not app.current_stage or app.current_stage == "registered":
+                app.current_stage = "email_confirmed"
+            app.save(update_fields=["email_confirmed", "email_confirmed_at", "current_stage", "updated_at"])
         if app.payment_confirmed:
             return api_success(
                 "Payment already confirmed.",
@@ -1348,6 +1354,8 @@ class EVisaPaymentConfirmAPIView(APIView):
                 "updated_at",
             ]
         )
+        # Do not create form_filling yet — e-Visa still needs document upload + review.
+        # Document upload creates document_review; completing that creates form_filling.
 
         return api_success(
             "Payment confirmed.",
@@ -1377,7 +1385,11 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if not app.email_confirmed:
-            return api_error("Email confirmation required before payment.", "EMAIL_NOT_CONFIRMED", status.HTTP_400_BAD_REQUEST)
+            app.email_confirmed = True
+            app.email_confirmed_at = timezone.now()
+            if not app.current_stage or app.current_stage == "registered":
+                app.current_stage = "email_confirmed"
+            app.save(update_fields=["email_confirmed", "email_confirmed_at", "current_stage", "updated_at"])
         if app.payment_confirmed:
             return api_error("Payment already completed for this case.", "ALREADY_PAID", status.HTTP_400_BAD_REQUEST)
 
@@ -1466,8 +1478,101 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         )
 
 
+def _map_requirement_code_to_document_type(code: str) -> str:
+    """Map catalog requirement codes onto Document.DOCUMENT_TYPES choices."""
+    key = (code or "").strip().lower().replace("-", "_")
+    known = {choice[0] for choice in Document.DOCUMENT_TYPES}
+    if key in known:
+        return key
+
+    aliases = {
+        "passport_bio_page": "passport",
+        "passport_biodata": "passport",
+        "passport_photo_page": "passport",
+        "passport": "passport",
+        "applicant_photograph": "photograph",
+        "applicant_photo": "photograph",
+        "photograph": "photograph",
+        "photo": "photograph",
+        "proof_of_address": "proof_of_address",
+        "old_oci": "old_oci",
+        "birth_certificate": "birth_certificate",
+        "marriage_certificate": "marriage_certificate",
+        "divorce_decree": "divorce_decree",
+        "signature": "signature",
+        "affidavit": "affidavit",
+        "apostille": "apostille",
+    }
+    if key in aliases:
+        return aliases[key]
+    if "passport" in key:
+        return "passport"
+    if "photo" in key:
+        return "photograph"
+    return "other"
+
+
+_EXT_TO_MIME = {
+    "pdf": {"application/pdf"},
+    "jpg": {"image/jpeg"},
+    "jpeg": {"image/jpeg"},
+    "png": {"image/png"},
+    "webp": {"image/webp"},
+    "heic": {"image/heic", "image/heif"},
+    "doc": {"application/msword"},
+    "docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+}
+
+
+def _normalize_requirement_file_types(raw) -> list[str]:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return ["pdf", "jpg", "png"]
+    out: list[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        ext = str(value or "").strip().lower().lstrip(".")
+        if ext == "jpeg":
+            ext = "jpg"
+        if not ext or ext in seen:
+            continue
+        seen.add(ext)
+        out.append(ext)
+    return out or ["pdf", "jpg", "png"]
+
+
+def _validate_uploaded_file_against_requirement(file_obj, req: DocumentRequirement) -> tuple[bool, str | None]:
+    allowed = _normalize_requirement_file_types(getattr(req, "allowed_file_types", None))
+    name = getattr(file_obj, "name", "") or ""
+    dot = name.rfind(".")
+    ext = name[dot + 1 :].lower() if dot >= 0 else ""
+    if ext == "jpeg":
+        ext = "jpg"
+    mime = (getattr(file_obj, "content_type", "") or "").lower()
+    mime_ok = any(mime in _EXT_TO_MIME.get(t, set()) for t in allowed)
+    ext_ok = bool(ext) and (ext in allowed or (ext == "jpeg" and "jpg" in allowed))
+    if not ext_ok and not mime_ok:
+        return False, f"{req.name}: invalid file type. Allowed: {', '.join(t.upper() for t in allowed)}."
+
+    max_mb = getattr(req, "max_file_size_mb", None)
+    if max_mb is not None:
+        try:
+            limit = float(max_mb)
+        except (TypeError, ValueError):
+            limit = 0
+        if limit > 0:
+            max_bytes = int(limit * 1024 * 1024)
+            size = int(getattr(file_obj, "size", 0) or 0)
+            if size > max_bytes:
+                size_mb = size / 1024 / 1024
+                return False, f"{req.name}: file is too large ({size_mb:.2f} MB). Max {limit:g} MB."
+    return True, None
+
+
 class EVisaUploadDocumentsAPIView(APIView):
+    """Accept catalog DocumentRequirement uploads for the application's e-Visa service."""
+
     permission_classes = [permissions.AllowAny]
+    parser_classes = [MultiPartParser, FormParser]
 
     @transaction.atomic
     def post(self, request):
@@ -1479,7 +1584,11 @@ class EVisaUploadDocumentsAPIView(APIView):
         if not _is_valid_email(email):
             return api_error("A valid email is required.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number, case_type="evisa").select_related("user").first()
+        app = (
+            Application.objects.filter(file_number=case_number, case_type="evisa")
+            .select_related("user", "service")
+            .first()
+        )
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if app.user.email != email:
@@ -1487,31 +1596,52 @@ class EVisaUploadDocumentsAPIView(APIView):
         if not app.payment_confirmed:
             return api_error("Payment confirmation required before upload.", "PAYMENT_REQUIRED", status.HTTP_400_BAD_REQUEST)
 
-        passport_file = request.FILES.get("passport_bio_page")
-        photo_file = request.FILES.get("applicant_photograph")
-        if not passport_file or not photo_file:
-            return api_error("passport_bio_page and applicant_photograph are required.", "VALIDATION_ERROR")
-        if passport_file.size > 5 * 1024 * 1024:
-            return api_error("passport_bio_page exceeds 5MB limit.", "VALIDATION_ERROR")
-        if photo_file.size > 2 * 1024 * 1024:
-            return api_error("applicant_photograph exceeds 2MB limit.", "VALIDATION_ERROR")
+        service = app.service
+        if not service:
+            duration = "5-Year" if (getattr(app, "visa_duration", "") or "").find("5") >= 0 else "1-Year"
+            service = get_or_create_evisa_service(duration)
+            app.service = service
+            app.save(update_fields=["service", "updated_at"])
+
+        requirements = list(
+            DocumentRequirement.objects.filter(service=service, is_active=True).order_by(
+                "display_order", "id"
+            )
+        )
+        if not requirements:
+            return api_error(
+                "No document requirements are configured for this e-Visa service. "
+                "Ask an admin to add documents under Services → Documents.",
+                "VALIDATION_ERROR",
+            )
 
         uploaded_documents = []
-        for field_name, doc_type in [("passport_bio_page", "passport"), ("applicant_photograph", "photograph")]:
-            file_obj = request.FILES.get(field_name)
-            rel_path, stored_name = store_encrypted_file(file_obj, app.file_number, field_name)
+        for req in requirements:
+            file_obj = request.FILES.get(req.code)
+            if not file_obj:
+                if req.is_mandatory:
+                    return api_error(f"{req.name} ({req.code}) is required.", "VALIDATION_ERROR")
+                continue
+
+            ok, err = _validate_uploaded_file_against_requirement(file_obj, req)
+            if not ok:
+                return api_error(err or f"{req.name} is invalid.", "VALIDATION_ERROR")
+
+            doc_type = _map_requirement_code_to_document_type(req.code)
+            rel_path, stored_name = store_encrypted_file(file_obj, app.file_number, req.code)
             document = Document.objects.create(
                 application=app,
                 document_type=doc_type,
-                document_name=file_obj.name,
+                document_name=req.name or file_obj.name,
                 original_filename=file_obj.name,
                 stored_filename=stored_name,
                 file_path=rel_path,
                 is_encrypted=True,
                 encryption_algorithm="AES-256-GCM",
                 file_size=file_obj.size,
-                mime_type=getattr(file_obj, "content_type", "application/octet-stream"),
+                mime_type=getattr(file_obj, "content_type", "application/octet-stream") or "application/octet-stream",
                 verification_status="pending",
+                verification_notes=f"requirement_code:{req.code}",
             )
             uploaded_documents.append(document)
 
@@ -1527,10 +1657,13 @@ class EVisaUploadDocumentsAPIView(APIView):
                 is_encrypted=True,
                 encryption_algorithm="AES-256-GCM",
                 file_size=file_obj.size,
-                mime_type=getattr(file_obj, "content_type", "application/octet-stream"),
+                mime_type=getattr(file_obj, "content_type", "application/octet-stream") or "application/octet-stream",
                 verification_status="pending",
             )
             uploaded_documents.append(document)
+
+        if not uploaded_documents:
+            return api_error("Upload at least one document.", "VALIDATION_ERROR")
 
         app.intended_arrival_date = request.data.get("intended_arrival_date") or None
         app.port_of_entry = request.data.get("port_of_entry", "")
@@ -1573,6 +1706,7 @@ class EVisaUploadDocumentsAPIView(APIView):
                 "case_number": app.file_number,
                 "current_stage": app.current_stage,
                 "next_step": "in_preparation",
+                "uploaded_count": len(uploaded_documents),
             },
             http_status=status.HTTP_201_CREATED,
         )

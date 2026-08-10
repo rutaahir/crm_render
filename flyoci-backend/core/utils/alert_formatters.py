@@ -127,6 +127,15 @@ def _format_task_assignment_verb(
             return "Auto-assigned to you"
         return f"Auto-assigned to {assignee_name}"
 
+    if assignment_source == "peer_reassign":
+        if is_viewer_assignee:
+            if assigner:
+                return f"Reassigned to you by {assigner}"
+            return "Reassigned to you"
+        if assigner:
+            return f"Peer-reassigned to {assignee_name} by {assigner}"
+        return f"Peer-reassigned to {assignee_name}"
+
     if is_viewer_assignee:
         if assigner:
             return f"Assigned to you by {assigner}"
@@ -250,6 +259,9 @@ ALERT_TYPE_LABEL_MAP = {
     "follow_up_required": "Follow Up Required",
     "lead_converted": "Lead Converted",
     "staff_idle": "Staff Idle",
+    "staff_leave_express": "Leave + Express Tickets",
+    "task_reassign_pending": "Reassign Approval",
+    "staff_help_needed": "Staff Needs Help",
     "task_assigned": "Task Assigned",
     "task_activity": "Task Update",
     "form_review_pending": "Form Review",
@@ -649,6 +661,19 @@ def format_notification_message(
 
     if action_type == "staff_idle":
         return _truncate_message(f"Staff idle alert — {actor}")
+
+    if action_type == "staff_leave_express":
+        return _truncate_message(f"Express tickets on leave — {actor}", max_len=140)
+
+    if action_type == "task_reassign_pending":
+        title = _extract_field(alert, ("title",))
+        body = _extract_field(alert, ("message",))
+        return _truncate_message(title or body or f"Staff reassign needs approval — {reference}", max_len=140)
+
+    if action_type == "staff_help_needed":
+        title = _extract_field(alert, ("title",))
+        body = _extract_field(alert, ("message", "help_message"))
+        return _truncate_message(title or body or f"Staff needs help — {reference}", max_len=140)
 
     stored_body = _extract_field(alert, ("message",))
     if stored_body and action_type not in {"", "system"}:

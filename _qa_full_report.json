@@ -1,0 +1,128 @@
+﻿{
+  "disk_before_gb": 0.02,
+  "disk_after_gb": 1.57,
+  "unit_tests": {
+    "command": "python manage.py test core.test_routing_pipeline core.tests --keepdb --noinput",
+    "returncode": 1,
+    "ok": false,
+    "blocked_by_fk_migration": true,
+    "error": "django.db.utils.OperationalError: (3780, \"Referencing column 'assigned_staff_id' and referenced column 'id' in foreign key constraint 'tasks_assigned_staff_id_a7a014aa_fk_staff_users_id' are incompatible.\")",
+    "note": "MySQL test_flyoci still blocked creating/altering tasks.assigned_staff_id FK to staff_users.id during migrate; --keepdb does not bypass."
+  },
+  "live_cases": [
+    {"id": "DISK-FREE", "area": "infra", "result": "PASS", "status": 200, "note": "Freed via .next (~800MB), __pycache__ (~35MB), vscode TEMP installers (~945MB). Before 0.02GB after 1.57GB."},
+    {"id": "FE_HOME", "area": "frontend", "result": "FAIL", "status": 500, "note": "Still 500 after .next delete; Next terminal shows ENOSPC. Restart npm run dev required."},
+    {"id": "FE_favicon.ico", "area": "frontend", "result": "FAIL", "status": 500, "note": "Assets exist (app/favicon.ico, app/icon.png); 500 is ENOSPC/dev-server crash, not missing favicon."},
+    {"id": "FE_icon.png", "area": "frontend", "result": "FAIL", "status": 500, "note": "Same as favicon — asset present, FE broken."},
+    {"id": "FE_checkout", "area": "frontend", "result": "FAIL", "status": 500, "note": "ENOSPC aftermath"},
+    {"id": "FE_admin_login", "area": "frontend", "result": "FAIL", "status": 500, "note": "ENOSPC aftermath"},
+    {"id": "FE_track", "area": "frontend", "result": "FAIL", "status": 500, "note": "ENOSPC aftermath"},
+    {"id": "FE_services", "area": "frontend", "result": "FAIL", "status": 500, "note": "ENOSPC aftermath"},
+    {"id": "STATIC-FAVICON-EXISTS", "area": "frontend", "result": "PASS", "status": 200, "note": "flyoci-frontend/app/favicon.ico and public/favicon.ico present"},
+    {"id": "ORM-USER-CREATE", "area": "setup", "result": "PASS", "status": 200, "note": "Ephemeral user qa.ephemeral.flyoci@example.com created/updated; service id=2 evisa_1year; 4 active staff usernames enumerated"},
+    {"id": "API-LOGIN", "area": "auth", "result": "PASS", "status": 200, "note": "JWT access issued"},
+    {"id": "API-AUTH-ME", "area": "auth", "result": "PASS", "status": 200, "note": "Profile fetched"},
+    {"id": "API-APPS-LIST", "area": "applications", "result": "PASS", "status": 200, "note": "Empty list then create"},
+    {"id": "API-APPS-CREATE", "area": "applications", "result": "PASS", "status": 201, "note": "Created FO-202608-00096 id=101 with service=2 pricing_country=GB; BUG: case_type stored as oci for evisa_1year"},
+    {"id": "API-AUDIT-SKIP-VALIDATION", "area": "audit", "result": "PASS", "status": 400, "note": "Without disclaimer_accepted rejects as expected"},
+    {"id": "API-AUDIT-SKIP-OK", "area": "audit", "result": "PASS", "status": 200, "note": "With disclaimer_accepted=true skip succeeds; stage payment_pending"},
+    {"id": "API-AUDIT-START", "area": "audit", "result": "PASS", "status": 201, "note": "With application_id starts audit id=56; reference_number-only payload correctly 400"},
+    {"id": "API-DOC-UPLOAD-EMPTY", "area": "documents", "result": "FAIL", "status": 201, "note": "Empty multipart file accepted; Document id=126 created with empty file_path/original_filename — PRODUCT BUG"},
+    {"id": "API-AUDIT-UPLOAD-EMPTY", "area": "documents", "result": "PASS", "status": 400, "note": "audit/upload-document correctly requires file"},
+    {"id": "API-DOC-FILE-EMPTY", "area": "documents", "result": "PASS", "status": 404, "note": "GET /documents/126/file/ returns Document file not found (ghost DB row remains)"},
+    {"id": "API-PAY-CREATE-ORDER", "area": "payment", "result": "INFO", "status": 201, "note": "Stripe IS configured; create-order succeeded (cs_test_...). Expect-error-without-stripe N/A in this env. audit_fee=0 so assessment gate skipped."},
+    {"id": "API-PAY-VERIFY-FAKE", "area": "payment", "result": "PASS", "status": 400, "note": "Fake session rejected INVALID_SIGNATURE / No such checkout.session"},
+    {"id": "API-TRACK-OTP-BAD-REF", "area": "track", "result": "PASS", "status": 404, "note": "case_number+email+phone with bad ref -> Case not found"},
+    {"id": "API-ADM-LOGIN-BAD", "area": "admin-auth", "result": "PASS", "status": 401, "note": "Wrong password Invalid credentials; no OTP/dev_otp in response"},
+    {"id": "API-ADM-STAFF-ENUM", "area": "admin-auth", "result": "INFO", "status": 200, "note": "Staff: gargi123/reviewer, juhi/ops_manager, gargi/case_processor, Flyoci_Admin/admin. No Password123/admin123/seed passwords in codebase — no further login attempts."},
+    {"id": "API-ADM-DOCS-UNAUTH", "area": "permissions", "result": "PASS", "status": 401, "note": "Unauth blocked"},
+    {"id": "API-ADM-AUDIT-RESULT-UNAUTH", "area": "permissions", "result": "PASS", "status": 401, "note": "Unauth blocked"},
+    {"id": "API-AUDIT-RESULT-PUBLIC-PATH", "area": "permissions", "result": "PASS", "status": 401, "note": "Public path still requires staff JWT"},
+    {"id": "API-AUDIT-RESULT-CUSTOMER-TOKEN", "area": "permissions", "result": "PASS", "status": 401, "note": "Customer JWT: Invalid staff token"},
+    {"id": "API-EVISA-PAY-UNAUTH", "area": "evisa", "result": "INFO", "status": 400, "note": "AllowAny endpoint; missing case_number validation (not 401) — auth by knowledge of case_number"},
+    {"id": "API-APOSTILLE-TRACK-BAD", "area": "apostille", "result": "PASS", "status": 404, "note": "Bad ref Application not found"},
+    {"id": "UNIT-TESTS-MYSQL", "area": "unit", "result": "FAIL", "status": 1, "note": "Blocked by FK 3780 assigned_staff_id incompatible with staff_users.id on test_flyoci"}
+  ],
+  "bugs": [
+    {
+      "id": "BUG-EMPTY-DOC-UPLOAD",
+      "severity": "critical",
+      "title": "Application document upload accepts empty/missing file and creates ghost Document rows",
+      "evidence": "POST /api/applications/{ref}/documents/ with empty multipart file returned 201; Document id=126 has file_path='' original_filename=''. ApplicationDocumentsAPIView.post uses DocumentSerializer then only quality-checks if uploaded_file is truthy; does not require FILES['file']. Contrast: DocumentAuditUploadAPIView correctly returns 'file is required.'",
+      "area": "documents",
+      "roles": ["customer"]
+    },
+    {
+      "id": "BUG-EVISA-CASE-TYPE-OCI",
+      "severity": "high",
+      "title": "Creating application for evisa_* service stores case_type='oci'",
+      "evidence": "ApplicationCreateAPIView (views.py ~6714): case_type = 'apostille' if 'apostille' in service_type else 'oci'. Live FO-202608-00096: service_type=evisa_1year but case_type=oci. Breaks e-Visa specific filters/flows that key on case_type='evisa'.",
+      "area": "applications/evisa",
+      "roles": ["customer", "staff"]
+    },
+    {
+      "id": "BUG-EVISA-ALLOWANY-AUTO-EMAIL",
+      "severity": "high",
+      "title": "e-Visa payment create-order/confirm are AllowAny and auto-set email_confirmed",
+      "evidence": "core/evisa.py EVisaPaymentCreateOrderAPIView and EVisaPaymentConfirmAPIView: permission_classes=[AllowAny]; both set app.email_confirmed=True when creating/confirming payment without OTP. Anyone knowing case_number can start checkout and mark email confirmed.",
+      "area": "evisa",
+      "roles": ["anonymous", "customer"]
+    },
+    {
+      "id": "BUG-PAYMENT-SUCCESS-WITHOUT-VERIFY",
+      "severity": "high",
+      "title": "DocumentAuditJourney treats payment=success without Stripe sessionId as paid",
+      "evidence": "components/dashboard/DocumentAuditJourney.tsx ~1799-1809: if payment=success and no sessionId, shows 'Payment successful.' toast and router.replace resume — no verifyFullPayment call. Craftable URL can skip server verify UX path.",
+      "area": "checkout/payment",
+      "roles": ["customer"]
+    },
+    {
+      "id": "BUG-ADMIN-OTP-BYPASS",
+      "severity": "high",
+      "title": "Admin login issues JWT on password alone; OTP verify endpoint unused",
+      "evidence": "AdminLoginAPIView returns tokens immediately after password check. AdminLoginVerifyOTPAPIView exists for LOGIN OTP but login never calls create_staff_otp(action_type='LOGIN').",
+      "area": "admin-auth",
+      "roles": ["admin", "staff"]
+    },
+    {
+      "id": "BUG-ADMIN-TOKEN-TTL",
+      "severity": "high",
+      "title": "Admin JWT access token TTL ~10 years (5256000 minutes)",
+      "evidence": "AdminLoginAPIView token_expiry access_minutes=5256000 if role==admin (views.py ~3712). Stolen admin access token remains valid for years.",
+      "area": "admin-auth",
+      "roles": ["admin"]
+    },
+    {
+      "id": "BUG-DEV-OTP-LEAK",
+      "severity": "medium",
+      "title": "Sensitive-action OTP returned in API JSON when DEBUG=True",
+      "evidence": "RequestSensitiveActionOTPAPIView returns data.dev_otp = otp.otp_code if settings.DEBUG. Not on admin login (login skips OTP). Still leaks OTP to API clients in DEBUG for admin/ops_manager sensitive actions.",
+      "area": "admin-auth",
+      "roles": ["admin", "ops_manager"]
+    },
+    {
+      "id": "BUG-AUDIT-RESULT-PUBLIC-ROUTE",
+      "severity": "low",
+      "title": "Staff AuditResultAdminAPIView also mounted at /api/audit/result/",
+      "evidence": "urls.py dual-mount; runtime StaffUser/is_staff check + StaffJWTAuthentication rejected customer token (401). Defense-in-depth smell, not proven bypass.",
+      "area": "permissions",
+      "roles": ["customer", "staff"]
+    },
+    {
+      "id": "BUG-FE-ENOSPC-500",
+      "severity": "high",
+      "title": "Frontend dev server stuck returning 500 after disk full (ENOSPC)",
+      "evidence": "Disk was 0.02GB free; cleared .next; FE still 500; terminal 3.txt flooded with ENOSPC write errors. Favicon/icon assets exist — not missing-asset 500. User must restart npm run dev.",
+      "area": "infra/frontend",
+      "roles": ["all"]
+    }
+  ],
+  "generated_at": "2026-08-07T08:05:00+00:00",
+  "notes": [
+    "No product source modified. QA artifacts: _qa_deep_api.py, _qa_extra_probes.py, _qa_full_report.json",
+    "No hardcoded seed passwords found (Password123/admin123/etc.); staff login not brute-forced. Staff usernames only enumerated via ORM.",
+    "Admin login does not return OTP in DEBUG; OTP verify path unused because password login already issues tokens.",
+    "Stripe test keys present — payment create-order succeeds; fake verify correctly fails.",
+    "Ephemeral QA app FO-202608-00096 / user qa.ephemeral.flyoci@example.com left in DB for inspection."
+  ]
+}

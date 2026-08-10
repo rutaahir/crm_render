@@ -32,6 +32,7 @@ from core.models import (
 )
 from core.encryption import decrypt_text_aes256
 from core.utils.customer_name import resolve_application_customer_name
+from core.utils.task_display import format_task_description_for_display
 
 
 class RegisterSerializer(serializers.Serializer):
@@ -645,6 +646,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
     document_count = serializers.SerializerMethodField()
     latest_audit_id = serializers.SerializerMethodField()
     is_express = serializers.SerializerMethodField()
+    pending_misc_charge_count = serializers.SerializerMethodField()
 
     def get_service_name(self, obj):
         service = getattr(obj, "service", None)
@@ -660,7 +662,12 @@ class ApplicationSerializer(serializers.ModelSerializer):
 
     def get_is_express(self, obj):
         code = str(getattr(obj, "fee_plan_code", "") or "").strip().lower()
-        return code == "express" or code.startswith("express")
+        return (
+            code == "express"
+            or code.startswith("express")
+            or code == "urgent"
+            or code.startswith("urgent")
+        )
 
     def get_latest_audit_id(self, obj):
         latest = obj.audit_reports.order_by("-created_at").only("id").first()
@@ -730,6 +737,15 @@ class ApplicationSerializer(serializers.ModelSerializer):
     def get_document_count(self, obj):
         return obj.documents.count()
 
+    def get_pending_misc_charge_count(self, obj):
+        annotated = getattr(obj, "pending_misc_charge_count", None)
+        if annotated is not None and not callable(annotated):
+            try:
+                return int(annotated)
+            except (TypeError, ValueError):
+                pass
+        return obj.misc_charges.filter(status="sent").count()
+
     class Meta:
         model = Application
         fields = [
@@ -746,6 +762,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "assigned_staff",
             "document_count",
             "latest_audit_id",
+            "pending_misc_charge_count",
             "application_status",
             "application_date",
             "submission_date",
@@ -773,6 +790,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "amount_due_pence",
             "fee_plan_code",
             "fee_plan_fee_pence",
+            "pricing_country_slug",
             "is_express",
             "quoted_fee",
             "quote_amount_pence",
@@ -1058,11 +1076,17 @@ class TaskSerializer(serializers.ModelSerializer):
     def get_customer_name(self, obj):
         return resolve_application_customer_name(getattr(obj, "application", None))
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["description"] = format_task_description_for_display(data.get("description"))
+        return data
+
 
 class TaskListSerializer(serializers.ModelSerializer):
     assigned_staff_name = serializers.CharField(source='assigned_staff.full_name', read_only=True)
     assigned_staff_role = serializers.CharField(source='assigned_staff.role', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
+    service_name = serializers.SerializerMethodField()
     customer_name = serializers.SerializerMethodField()
     effective_status = serializers.SerializerMethodField()
     application_stage = serializers.CharField(source='application.current_stage', read_only=True)
@@ -1074,6 +1098,7 @@ class TaskListSerializer(serializers.ModelSerializer):
             'id',
             'application',
             'application_reference',
+            'service_name',
             'assigned_staff',
             'assigned_staff_name',
             'assigned_staff_role',
@@ -1092,6 +1117,13 @@ class TaskListSerializer(serializers.ModelSerializer):
             'completed_at',
         ]
 
+    def get_service_name(self, obj):
+        application = getattr(obj, "application", None)
+        service = getattr(application, "service", None) if application else None
+        if service is not None:
+            return getattr(service, "service_name", "") or ""
+        return getattr(application, "service_type", "") or "" if application else ""
+
     def get_effective_status(self, obj):
         from core.services.task_completion_service import resolve_task_effective_status
 
@@ -1099,6 +1131,11 @@ class TaskListSerializer(serializers.ModelSerializer):
 
     def get_customer_name(self, obj):
         return resolve_application_customer_name(getattr(obj, "application", None))
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["description"] = format_task_description_for_display(data.get("description"))
+        return data
 
 
 class FullPaymentCreateOrderSerializer(serializers.Serializer):

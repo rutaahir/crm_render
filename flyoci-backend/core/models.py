@@ -455,6 +455,20 @@ class DocumentRequirement(models.Model):
     is_mandatory = models.BooleanField(default=True)
     display_order = models.PositiveIntegerField(default=0, db_index=True)
     is_active = models.BooleanField(default=True)
+    # Upload specs enforced on the frontend (and optionally backend later).
+    # Empty list = default PDF/JPG/PNG. Extensions stored lowercase without dots.
+    allowed_file_types = models.JSONField(
+        default=list,
+        blank=True,
+        help_text='Allowed extensions, e.g. ["pdf","jpg","png"]. Empty = PDF/JPG/PNG default.',
+    )
+    max_file_size_mb = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Max upload size in MB. Blank = no max-size check on the client.",
+    )
     # When set, document is only required if the questionnaire answer matches.
     show_when_question_code = models.CharField(
         max_length=64,
@@ -651,6 +665,13 @@ class CountryServiceOffering(models.Model):
     service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="country_offerings")
     govt_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     service_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    audit_fee = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Country override for assessment fee. Blank = use Service.audit_fee.",
+    )
     processing_time = models.CharField(max_length=64, blank=True, default="")
     validity = models.CharField(max_length=64, blank=True, default="")
     is_popular = models.BooleanField(default=False)
@@ -865,6 +886,14 @@ class Application(models.Model):
     delivery_postcode = models.CharField(max_length=30, blank=True)
     delivery_country = models.CharField(max_length=120, blank=True)
     delivery_special_instructions = models.TextField(blank=True)
+    # Hub country slug used for catalog checkout price overrides (not apostille delivery).
+    pricing_country_slug = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Selected pricing country slug (hub Country.slug). Empty = base Service fees.",
+    )
     final_submission_completed = models.BooleanField(default=False)
     quote_amount_pence = models.PositiveIntegerField(null=True, blank=True)
     quote_notes = models.TextField(blank=True)
@@ -898,6 +927,43 @@ class Application(models.Model):
 
     def __str__(self):
         return f"{self.reference_number} - {self.user.email}"
+
+
+class MiscCharge(models.Model):
+    STATUS_CHOICES = [
+        ("draft", "Draft"),
+        ("sent", "Sent"),
+        ("paid", "Paid"),
+        ("cancelled", "Cancelled"),
+    ]
+
+    application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name="misc_charges")
+    description = models.CharField(max_length=500)
+    amount_pence = models.PositiveIntegerField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="draft", db_index=True)
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="misc_charges_created",
+    )
+    sent_at = models.DateTimeField(null=True, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    stripe_session_id = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "misc_charges"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "-created_at"]),
+            models.Index(fields=["application", "status"]),
+        ]
+
+    def __str__(self):
+        return f"MiscCharge #{self.pk} · {self.application.reference_number} · {self.status}"
 
 
 class Document(models.Model):
@@ -1892,6 +1958,159 @@ class StaffUser(models.Model):
         return self.username
 
 
+class StaffLeave(models.Model):
+    """Staff availability / leave for calendar + auto-assignment."""
+
+    LEAVE_TYPE_CHOICES = [
+        ("full_day", "Full day"),
+        ("half_day", "Half day"),
+        ("sick", "Sick"),
+        ("other", "Other"),
+    ]
+
+    staff = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="leave_entries",
+    )
+    marked_by = models.ForeignKey(
+        StaffUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="leave_entries_marked",
+    )
+    date = models.DateField(db_index=True)
+    leave_type = models.CharField(max_length=20, choices=LEAVE_TYPE_CHOICES, default="full_day")
+    reason = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "staff_leave"
+        verbose_name = "Staff leave"
+        verbose_name_plural = "Staff leave"
+        ordering = ["-date", "staff_id"]
+        constraints = [
+            models.UniqueConstraint(fields=["staff", "date"], name="uniq_staff_leave_staff_date"),
+        ]
+        indexes = [
+            models.Index(fields=["date", "leave_type"]),
+        ]
+
+    def __str__(self):
+        return f"{self.staff_id} {self.date} ({self.leave_type})"
+
+
+class TaskRoutingRule(models.Model):
+    """
+    Admin-defined routing: pin matching cases/tasks to a staff member.
+
+    Null/blank match fields are wildcards. When auto_assign is True, new and
+    bulk auto-assign flows prefer this staff (if available / not on blocking leave).
+    """
+
+    EXPRESS_MODE_CHOICES = [
+        ("any", "Any plan"),
+        ("express_only", "Express / urgent only"),
+        ("standard_only", "Standard only (non-express)"),
+    ]
+
+    TASK_TYPE_CHOICES = [
+        ("", "Any stage"),
+        ("audit", "Assessment"),
+        ("document_review", "Document Review"),
+        ("form_filling", "Form Filling"),
+        ("form_review", "Form Review"),
+        ("submission", "Submission"),
+        ("delivery_follow_up", "Delivery Follow-up"),
+        ("other", "Other"),
+    ]
+
+    CASE_TYPE_CHOICES = [
+        ("", "Any case type"),
+        ("oci", "OCI"),
+        ("evisa", "e-Visa"),
+        ("passport", "Passport"),
+        ("apostille", "Apostille"),
+        ("other", "Other"),
+    ]
+
+    name = models.CharField(max_length=120, blank=True, help_text="Optional label for admins.")
+    staff = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="routing_rules",
+    )
+    service = models.ForeignKey(
+        "Service",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="routing_rules",
+    )
+    category = models.ForeignKey(
+        "Category",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="routing_rules",
+    )
+    express_mode = models.CharField(
+        max_length=20,
+        choices=EXPRESS_MODE_CHOICES,
+        default="any",
+        db_index=True,
+    )
+    task_type = models.CharField(
+        max_length=50,
+        blank=True,
+        default="",
+        help_text="Optional task stage filter (blank = any).",
+    )
+    case_type = models.CharField(
+        max_length=50,
+        blank=True,
+        default="",
+        help_text="Optional application case_type filter (blank = any).",
+    )
+    pricing_country_slug = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        help_text="Optional pricing country slug filter (blank = any).",
+    )
+    auto_assign = models.BooleanField(
+        default=True,
+        help_text="When enabled, matching cases auto-assign to this staff.",
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    priority = models.PositiveIntegerField(
+        default=100,
+        help_text="Higher wins when multiple rules match equally.",
+    )
+    created_by = models.ForeignKey(
+        StaffUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="routing_rules_created",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "task_routing_rules"
+        verbose_name = "Task routing rule"
+        verbose_name_plural = "Task routing rules"
+        ordering = ["-priority", "-id"]
+        indexes = [
+            models.Index(fields=["is_active", "auto_assign", "priority"]),
+        ]
+
+    def __str__(self):
+        label = self.name or f"Rule #{self.id}"
+        return f"{label} → staff {self.staff_id}"
 
 
 class StaffLoginOTP(models.Model):
@@ -2293,6 +2512,9 @@ class AdminAlert(models.Model):
         ("follow_up_required", "Follow Up Required"),
         ("lead_converted", "Lead Converted"),
         ("staff_idle", "Staff Idle"),
+        ("staff_leave_express", "Staff Leave With Express Tickets"),
+        ("task_reassign_pending", "Staff Reassign Pending Approval"),
+        ("staff_help_needed", "Staff Needs Help (Waiting)"),
         ("form_review_pending", "Form Review Pending"),
         ("submission_ready", "Submission Ready"),
         ("system", "System"),
@@ -2481,6 +2703,92 @@ class IpSecuritySettings(models.Model):
 
     def __str__(self):
         return f"IP security (threshold={self.daily_request_threshold}/day)"
+
+
+class WorkloadSettings(models.Model):
+    """
+    Singleton operational toggles for workload / assignment.
+
+    When require_admin_approval_on_leave_reassign is True, staff who are on leave
+    today cannot peer-reassign their tasks directly — admin must approve.
+    Peer reassign is only available when the staff member is on leave today.
+    When False, on-leave peer reassign applies immediately.
+    """
+
+    require_admin_approval_on_leave_reassign = models.BooleanField(
+        default=False,
+        help_text="If enabled, staff on leave need admin approval to reassign tasks to colleagues.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        StaffUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="workload_settings_updates",
+    )
+
+    class Meta:
+        db_table = "workload_settings"
+        verbose_name_plural = "Workload Settings"
+
+    def __str__(self):
+        return (
+            "Workload settings "
+            f"(leave-reassign-approval={'on' if self.require_admin_approval_on_leave_reassign else 'off'})"
+        )
+
+
+class TaskReassignRequest(models.Model):
+    """Pending peer reassignment that requires admin approval (leave policy)."""
+
+    STATUS_CHOICES = [
+        ("pending", "Pending"),
+        ("approved", "Approved"),
+        ("rejected", "Rejected"),
+        ("cancelled", "Cancelled"),
+    ]
+
+    task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="reassign_requests")
+    from_staff = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="reassign_requests_from",
+    )
+    to_staff = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="reassign_requests_to",
+    )
+    requested_by = models.ForeignKey(
+        StaffUser,
+        on_delete=models.CASCADE,
+        related_name="reassign_requests_created",
+    )
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="pending", db_index=True)
+    note = models.TextField(blank=True, default="")
+    review_note = models.TextField(blank=True, default="")
+    reviewed_by = models.ForeignKey(
+        StaffUser,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reassign_requests_reviewed",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "task_reassign_requests"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "created_at"]),
+            models.Index(fields=["task", "status"]),
+        ]
+
+    def __str__(self):
+        return f"ReassignRequest #{self.id} task={self.task_id} ({self.status})"
 
 
 class BlockedIpAddress(models.Model):

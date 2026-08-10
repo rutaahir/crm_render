@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from core.models import AdminAlert, StaffUser, Task
 from core.services.task_notification_recipients import (
+    admin_ops_notification_targets,
     apply_targets_to_alert_metadata,
     filter_emails_by_notification_module,
     resolve_task_related_targets,
@@ -47,11 +48,9 @@ def _format_priority_label(priority: str) -> str:
 
 def _format_task_description_for_email(description: str) -> str:
     """Strip internal markers and return a readable summary for staff emails."""
-    text = (description or "").strip()
-    if not text:
-        return "No additional details."
-    text = re.sub(r"\[(?:review_task|auto_task):[^\]]+\]\s*", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    from core.utils.task_display import format_task_description_for_display
+
+    text = format_task_description_for_display(description)
     return text or "No additional details."
 
 
@@ -61,13 +60,22 @@ def _render_email_html(title: str, body_html: str) -> str:
     return render_email_html(title, body_html, footer_tagline="Admin Console")
 
 
-def _upsert_task_alert(*, alert_type: str, key: str, title: str, message: str, source_reference: str, metadata: dict) -> None:
+def _upsert_task_alert(
+    *,
+    alert_type: str,
+    key: str,
+    title: str,
+    message: str,
+    source_reference: str,
+    metadata: dict,
+    severity: str = "medium",
+) -> None:
     now_ts = timezone.now()
     alert, created = AdminAlert.objects.get_or_create(
         key=key,
         defaults={
             "alert_type": alert_type,
-            "severity": "medium",
+            "severity": severity,
             "status": "open",
             "title": title,
             "message": message,
@@ -82,27 +90,28 @@ def _upsert_task_alert(*, alert_type: str, key: str, title: str, message: str, s
         return
 
     alert.alert_type = alert_type
+    alert.severity = severity or alert.severity
+    alert.status = "open"
     alert.title = title
     alert.message = message
     alert.source_reference = source_reference
     alert.metadata = metadata
     alert.last_seen_at = now_ts
     alert.occurrences = (alert.occurrences or 0) + 1
-    if alert.status == "resolved":
-        alert.status = "open"
-        alert.acknowledged_at = None
-        alert.resolved_at = None
-        alert.resolved_by = None
+    alert.acknowledged_at = None
+    alert.resolved_at = None
+    alert.resolved_by = None
     alert.save(
         update_fields=[
             "alert_type",
+            "severity",
+            "status",
             "title",
             "message",
             "source_reference",
             "metadata",
             "last_seen_at",
             "occurrences",
-            "status",
             "acknowledged_at",
             "resolved_at",
             "resolved_by",
@@ -163,11 +172,19 @@ def _create_staff_task_assigned_alert(
     assignment_line = (
         f"Auto-assigned to: {staff_label}"
         if assignment_source == "auto"
+        else f"Routed to: {staff_label}"
+        if assignment_source == "routing"
+        else f"Peer-reassigned to: {staff_label}"
+        if assignment_source == "peer_reassign"
         else f"Assigned to: {staff_label}"
     )
     title = (
         f"{ctx['task_label']} auto-assigned to {staff_label} — {ctx['file_number']}"
         if assignment_source == "auto"
+        else f"{ctx['task_label']} routed to {staff_label} — {ctx['file_number']}"
+        if assignment_source == "routing"
+        else f"{ctx['task_label']} peer-reassigned to {staff_label} — {ctx['file_number']}"
+        if assignment_source == "peer_reassign"
         else f"{ctx['task_label']} assigned to {staff_label} — {ctx['file_number']}"
     )
     message = (
@@ -192,6 +209,7 @@ def _create_staff_task_assigned_alert(
             "customer_name": ctx["customer_name"],
             "priority": ctx["priority"],
             "assignment_source": assignment_source,
+            "assigned_by_id": assigned_by.id if assigned_by else None,
             "assigned_by_name": assigned_by_label or None,
             "assigned_staff_id": staff.id,
             "assigned_staff_name": staff_label,
@@ -229,6 +247,33 @@ def notify_staff_task_assigned(
         notify_targets=notify_targets,
     )
 
+    # If this is an express case and the assignee is on leave today, alert admin.
+    try:
+        from core.services.staff_leave_express_alert_service import (
+            notify_admin_if_leave_has_express_tickets,
+        )
+        from core.services.task_routing_service import application_is_express
+        from core.models import StaffLeave
+
+        if application_is_express(getattr(task, "application", None)):
+            leave = (
+                StaffLeave.objects.filter(staff=assignee, date=timezone.localdate())
+                .order_by("-id")
+                .first()
+            )
+            if leave:
+                notify_admin_if_leave_has_express_tickets(
+                    staff_user=assignee,
+                    leave=leave,
+                    send_email=True,
+                )
+    except Exception:
+        logger.exception(
+            "Leave+express notify after assign failed task_id=%s staff_id=%s",
+            getattr(task, "id", None),
+            getattr(assignee, "id", None),
+        )
+
     recipients = filter_emails_by_notification_module(
         list(notify_targets.get("emails") or []),
         "tasks",
@@ -245,6 +290,7 @@ def notify_staff_task_assigned(
         "manual": f"A task was assigned to {staff_label}.",
         "admin": f"An admin assigned a task to {staff_label}.",
         "auto": f"A task was auto-assigned to {staff_label}.",
+        "peer_reassign": f"A colleague reassigned a task to {staff_label}.",
     }.get(assignment_source, f"A task was assigned to {staff_label}.")
 
     if assigned_by_label:
@@ -297,6 +343,104 @@ def notify_staff_task_assigned(
         )
     except Exception as exc:
         logger.warning("Failed to email task %s assignment recipients: %s", task.id, exc)
+
+
+def notify_staff_help_needed(
+    task: Task,
+    *,
+    actor: StaffUser | None = None,
+    help_message: str = "",
+) -> None:
+    """Alert admin/ops when staff marks a task Waiting via Need help."""
+    from core.models import StaffInternalMessage
+
+    ctx = _task_context(task)
+    actor_name = _staff_display_name(actor) if actor else "Staff"
+    note = (help_message or "").strip() or (task.completion_notes or "").strip() or "No details provided."
+    title = f"Staff needs help — {ctx['reference']}"
+    message = (
+        f"{actor_name} marked a task as Waiting and asked for help.\n"
+        f"Case: {ctx['reference']}\n"
+        f"Task: {ctx['task_label']}\n"
+        f"Message: {note}"
+    )
+
+    metadata = {
+        "task_id": task.id,
+        "application_id": task.application_id,
+        "application_reference": ctx["file_reference"],
+        "file_reference": ctx["file_reference"],
+        "task_type": ctx["task_type"],
+        "task_label": ctx["task_label"],
+        "customer_name": ctx["customer_name"],
+        "help_message": note,
+        "actor_staff_id": getattr(actor, "id", None),
+        "actor_staff_name": actor_name,
+        "notify_roles": ["admin", "ops_manager"],
+        "status": "blocked",
+    }
+
+    _upsert_task_alert(
+        alert_type="staff_help_needed",
+        key=f"staff-help:{task.id}",
+        title=title,
+        message=message,
+        source_reference=ctx["reference"],
+        metadata=metadata,
+        severity="high",
+    )
+
+    # Internal note(s) to admin only — not "All team".
+    if task.application_id:
+        try:
+            admin_recipients = list(
+                StaffUser.objects.filter(is_active=True, role="admin").order_by("id")[:20]
+            )
+            if not admin_recipients:
+                admin_recipients = list(
+                    StaffUser.objects.filter(is_active=True, role="ops_manager").order_by("id")[:10]
+                )
+            note_text = f"[Need help / Waiting] {note}"
+            if admin_recipients:
+                for admin in admin_recipients:
+                    StaffInternalMessage.objects.create(
+                        application_id=task.application_id,
+                        sender=actor if isinstance(actor, StaffUser) else None,
+                        recipient=admin,
+                        message_text=note_text,
+                    )
+            else:
+                # Fallback only if no admin/ops exists in the system.
+                StaffInternalMessage.objects.create(
+                    application_id=task.application_id,
+                    sender=actor if isinstance(actor, StaffUser) else None,
+                    recipient=None,
+                    message_text=note_text,
+                )
+        except Exception as exc:
+            logger.warning("Failed to create help internal note for task %s: %s", task.id, exc)
+
+    recipients = filter_emails_by_notification_module(
+        list(admin_ops_notification_targets().get("emails") or []),
+        "staff_activity",
+    )
+    if not recipients:
+        return
+    subject = f"FlyOCI — {title}"
+    try:
+        send_tracked_email(
+            subject=subject,
+            message=message,
+            recipient_list=recipients,
+            html_message=_render_email_html(title, f"<p>{message.replace(chr(10), '</p><p>')}</p>"),
+            recipient_type="staff",
+            context_label="staff_help_needed",
+            application_reference=ctx["reference"],
+            triggered_by=actor_name,
+            fail_silently=not settings.DEBUG,
+        )
+    except Exception as exc:
+        logger.warning("Failed to email staff help alert for task %s: %s", task.id, exc)
 
 
 def notify_admins_task_status_change(

@@ -9,9 +9,10 @@ from rest_framework.views import APIView
 
 from core.auth import StaffJWTAuthentication, StaffRolePermission
 from core.fee_category_api import resolve_category, sync_service_total_from_default_plan
-from core.models import Category, FeePlan, Service
+from core.models import Category, Country, CountryServiceOffering, FeePlan, Service
 from core.serializers import ServiceSerializer
 from core.views import api_error, api_success
+from core.country_pricing import _money as _format_money
 
 # service_type values wired into dedicated frontend/backend workflows.
 # Changing these after create breaks routing (hrefs, case flows, public pricing maps).
@@ -329,3 +330,206 @@ class AdminServiceDetailAPIView(APIView):
                     "application_count": application_count,
                 },
             )
+
+
+def _country_pricing_payload(row: CountryServiceOffering) -> dict:
+    return {
+        "id": row.id,
+        "country_id": row.country_id,
+        "country_name": row.country.name if row.country_id else "",
+        "country_slug": row.country.slug if row.country_id else "",
+        "service_id": row.service_id,
+        "service_fee": _format_money(row.service_fee),
+        "audit_fee": _format_money(row.audit_fee) if row.audit_fee is not None else None,
+        "govt_fee": _format_money(row.govt_fee) if row.govt_fee is not None else None,
+        "is_active": row.is_active,
+        "display_order": row.display_order,
+        "processing_time": row.processing_time or "",
+        "validity": row.validity or "",
+    }
+
+
+class AdminServiceCountryPricingListCreateAPIView(APIView):
+    """CRUD list/create for CountryServiceOffering rows tied to a catalog Service."""
+
+    authentication_classes = [StaffJWTAuthentication]
+    permission_classes = [StaffRolePermission]
+    allowed_staff_roles = ["admin"]
+    required_modules = ["services", "categories"]
+
+    def get(self, request, service_id: int):
+        service = Service.objects.filter(id=service_id).first()
+        if not service:
+            return api_error("Service not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+        rows = (
+            CountryServiceOffering.objects.filter(service=service)
+            .select_related("country")
+            .order_by("display_order", "country__name", "id")
+        )
+        countries = list(
+            Country.objects.filter(is_active=True).order_by("display_order", "name").values("id", "name", "slug")
+        )
+        return api_success(
+            "Country pricing loaded.",
+            {
+                "service_id": service.id,
+                "base_fee": _format_money(service.total_fee or service.base_fee),
+                "audit_fee": _format_money(service.audit_fee),
+                "offerings": [_country_pricing_payload(row) for row in rows],
+                "countries": list(countries),
+            },
+        )
+
+    def post(self, request, service_id: int):
+        from django.utils.text import slugify
+
+        service = Service.objects.filter(id=service_id).first()
+        if not service:
+            return api_error("Service not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+        data = request.data if isinstance(request.data, dict) else {}
+        country_id = data.get("country_id")
+        country_slug = str(data.get("country_slug") or "").strip().lower()
+        new_country_name = str(data.get("new_country_name") or data.get("country_name") or "").strip()
+        country = None
+
+        if country_id not in (None, ""):
+            try:
+                country = Country.objects.filter(id=int(country_id)).first()
+            except (TypeError, ValueError):
+                country = None
+        if country is None and country_slug:
+            country = Country.objects.filter(slug=country_slug).first()
+
+        # Create a hub country inline when name is provided and no existing country matched.
+        if country is None and new_country_name:
+            slug = country_slug or slugify(new_country_name)
+            if not slug:
+                return api_error("Could not build a country slug from the name.", error_code="VALIDATION_ERROR")
+            existing = Country.objects.filter(slug=slug).first()
+            if existing:
+                country = existing
+            else:
+                from django.db.models import Max
+
+                max_order = Country.objects.aggregate(m=Max("display_order")).get("m") or 0
+                country = Country.objects.create(
+                    name=new_country_name,
+                    slug=slug,
+                    currency_code=str(data.get("currency_code") or "GBP").strip()[:8] or "GBP",
+                    currency_symbol=str(data.get("currency_symbol") or "£").strip()[:8] or "£",
+                    is_active=True,
+                    display_order=int(max_order) + 10,
+                )
+
+        if country is None:
+            return api_error(
+                "Select an existing country or enter a new country name.",
+                error_code="VALIDATION_ERROR",
+            )
+
+        if CountryServiceOffering.objects.filter(service=service, country=country).exists():
+            return api_error(
+                "An override already exists for this country. Edit the existing row.",
+                error_code="VALIDATION_ERROR",
+            )
+
+        try:
+            service_fee = _to_decimal(data.get("service_fee", "0"), "service_fee")
+        except ValueError as exc:
+            return api_error(str(exc), error_code="VALIDATION_ERROR")
+
+        audit_fee = None
+        if "audit_fee" in data and data.get("audit_fee") not in (None, ""):
+            try:
+                audit_fee = _to_decimal(data.get("audit_fee"), "audit_fee")
+            except ValueError as exc:
+                return api_error(str(exc), error_code="VALIDATION_ERROR")
+
+        row = CountryServiceOffering.objects.create(
+            country=country,
+            service=service,
+            service_fee=service_fee,
+            audit_fee=audit_fee,
+            is_active=bool(data.get("is_active", True)),
+            display_order=int(data.get("display_order") or 0),
+            processing_time=str(data.get("processing_time") or "").strip(),
+            validity=str(data.get("validity") or "").strip(),
+        )
+        return api_success(
+            "Country pricing created.",
+            {"offering": _country_pricing_payload(row)},
+            http_status=status.HTTP_201_CREATED,
+        )
+
+
+class AdminServiceCountryPricingDetailAPIView(APIView):
+    authentication_classes = [StaffJWTAuthentication]
+    permission_classes = [StaffRolePermission]
+    allowed_staff_roles = ["admin"]
+    required_modules = ["services", "categories"]
+
+    def patch(self, request, service_id: int, offering_id: int):
+        row = (
+            CountryServiceOffering.objects.filter(id=offering_id, service_id=service_id)
+            .select_related("country", "service")
+            .first()
+        )
+        if not row:
+            return api_error("Country pricing not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+        data = request.data if isinstance(request.data, dict) else {}
+        updates: list[str] = []
+
+        if "service_fee" in data:
+            try:
+                row.service_fee = _to_decimal(data.get("service_fee"), "service_fee")
+            except ValueError as exc:
+                return api_error(str(exc), error_code="VALIDATION_ERROR")
+            updates.append("service_fee")
+
+        if "audit_fee" in data:
+            raw = data.get("audit_fee")
+            if raw in (None, ""):
+                row.audit_fee = None
+            else:
+                try:
+                    row.audit_fee = _to_decimal(raw, "audit_fee")
+                except ValueError as exc:
+                    return api_error(str(exc), error_code="VALIDATION_ERROR")
+            updates.append("audit_fee")
+
+        if "is_active" in data:
+            row.is_active = bool(data.get("is_active"))
+            updates.append("is_active")
+
+        if "display_order" in data:
+            try:
+                row.display_order = int(data.get("display_order") or 0)
+            except (TypeError, ValueError):
+                return api_error("Invalid display_order.", error_code="VALIDATION_ERROR")
+            updates.append("display_order")
+
+        if "processing_time" in data:
+            row.processing_time = str(data.get("processing_time") or "").strip()
+            updates.append("processing_time")
+
+        if "validity" in data:
+            row.validity = str(data.get("validity") or "").strip()
+            updates.append("validity")
+
+        if not updates:
+            return api_error("No fields to update.", error_code="VALIDATION_ERROR")
+
+        updates.append("updated_at")
+        row.save(update_fields=updates)
+        return api_success("Country pricing updated.", {"offering": _country_pricing_payload(row)})
+
+    def delete(self, request, service_id: int, offering_id: int):
+        row = CountryServiceOffering.objects.filter(id=offering_id, service_id=service_id).first()
+        if not row:
+            return api_error("Country pricing not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+        row.delete()
+        return api_success("Country pricing deleted.", {"deleted": True})
+

@@ -21,6 +21,7 @@ from core.services.document_upload_notification_service import (
 from core.services.lead_service import scan_follow_up_alerts, scan_unconverted_leads
 from core.services.passport_quote_service import expire_passport_quotes
 from core.services.security_service import scan_idle_staff
+from core.services.staff_leave_express_alert_service import scan_staff_on_leave_with_express_tickets
 from core.services.service_reminder_service import run_service_reminders
 from core.services.admin_pending_action_reminder_service import run_admin_pending_action_reminders
 
@@ -50,6 +51,15 @@ def generate_all_snapshots_task() -> dict:
 def run_idle_check_task() -> dict:
     """Scan staff accounts for inactivity and create idle alerts."""
     return _run_task("run_idle_check_task", lambda: {"results": scan_idle_staff()})
+
+
+@shared_task(name="core.run_leave_express_check_task")
+def run_leave_express_check_task() -> dict:
+    """Alert admin when staff on leave still hold open express tickets."""
+    return _run_task(
+        "run_leave_express_check_task",
+        lambda: {"results": scan_staff_on_leave_with_express_tickets()},
+    )
 
 
 @shared_task(name="core.run_followup_check_task")

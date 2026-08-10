@@ -8,15 +8,16 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 import logging
 from core.models import StaffUser, User as CoreUser
-from core.services.security_service import is_staff_auto_logged_out, record_staff_activity
+from core.services.security_service import enforce_staff_idle_logout, record_staff_activity
 
 logger = logging.getLogger(__name__)
+
+STAFF_IDLE_AUTH_MESSAGE = "Session expired due to inactivity."
 
 
 class IdleTimeoutJWTAuthentication(JWTAuthentication):
     """
-    Custom JWT auth that enforces 1-hour idle timeout.
-    If user hasn't made a request for 1 hour, token is considered expired.
+    Custom JWT auth that enforces idle timeout for customer tokens.
     Logs are sanitized to prevent credential/sensitive data exposure.
     """
     
@@ -57,6 +58,34 @@ class IdleTimeoutJWTAuthentication(JWTAuthentication):
         return user, validated_token
 
 
+def _authenticate_staff_user(validated_token):
+    """Resolve + idle-gate a staff JWT. Admin is exempt from idle auto-logout."""
+    if validated_token.get("user_type") != "staff":
+        raise AuthenticationFailed("Invalid staff token.")
+
+    staff_user_id = validated_token.get("staff_user_id")
+    if not staff_user_id:
+        raise AuthenticationFailed("Invalid staff token payload.")
+
+    staff_user = StaffUser.objects.filter(id=staff_user_id, is_active=True).first()
+    if not staff_user:
+        raise AuthenticationFailed("Staff user not found or inactive.")
+    if staff_user.is_locked and staff_user.role != "admin":
+        raise AuthenticationFailed("Staff user account is locked.")
+    if staff_user.is_locked and staff_user.role == "admin":
+        staff_user.is_locked = False
+        staff_user.locked_at = None
+        staff_user.failed_login_attempts = 0
+        staff_user.save(update_fields=["is_locked", "locked_at", "failed_login_attempts"])
+
+    # Staff (not admin): 30 min idle → session logout only (no data wipe).
+    if enforce_staff_idle_logout(staff_user):
+        raise AuthenticationFailed(STAFF_IDLE_AUTH_MESSAGE)
+
+    record_staff_activity(staff_user)
+    return staff_user, validated_token
+
+
 class StaffJWTAuthentication(JWTAuthentication):
     """JWT authentication for staff-only tokens with role claims."""
 
@@ -70,30 +99,7 @@ class StaffJWTAuthentication(JWTAuthentication):
             return None
 
         validated_token = self.get_validated_token(raw_token)
-
-        if validated_token.get("user_type") != "staff":
-            raise AuthenticationFailed("Invalid staff token.")
-
-        staff_user_id = validated_token.get("staff_user_id")
-        if not staff_user_id:
-            raise AuthenticationFailed("Invalid staff token payload.")
-
-        staff_user = StaffUser.objects.filter(id=staff_user_id, is_active=True).first()
-        if not staff_user:
-            raise AuthenticationFailed("Staff user not found or inactive.")
-        if staff_user.is_locked and staff_user.role != "admin":
-            raise AuthenticationFailed("Staff user account is locked.")
-        if staff_user.is_locked and staff_user.role == "admin":
-            staff_user.is_locked = False
-            staff_user.locked_at = None
-            staff_user.failed_login_attempts = 0
-            staff_user.save(update_fields=["is_locked", "locked_at", "failed_login_attempts"])
-        if staff_user.role != "admin" and is_staff_auto_logged_out(staff_user):
-            raise AuthenticationFailed("Session expired due to inactivity.")
-
-        record_staff_activity(staff_user)
-
-        return (staff_user, validated_token)
+        return _authenticate_staff_user(validated_token)
 
 
 class FlexibleApplicationJWTAuthentication(JWTAuthentication):
@@ -110,15 +116,7 @@ class FlexibleApplicationJWTAuthentication(JWTAuthentication):
 
         validated_token = self.get_validated_token(raw_token)
         if validated_token.get("user_type") == "staff":
-            staff_user_id = validated_token.get("staff_user_id")
-            if not staff_user_id:
-                raise AuthenticationFailed("Invalid staff token payload.")
-
-            staff_user = StaffUser.objects.filter(id=staff_user_id, is_active=True).first()
-            if not staff_user:
-                raise AuthenticationFailed("Staff user not found or inactive.")
-
-            return staff_user, validated_token
+            return _authenticate_staff_user(validated_token)
 
         return IdleTimeoutJWTAuthentication().authenticate(request)
 

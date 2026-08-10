@@ -263,13 +263,17 @@ def ensure_form_review_task(
         description = (
             f"{task_marker} Case {application.reference_number}: Form review required "
             f"({service_name}). Senior/admin review before submission approval. "
-            f"Review within {FORM_REVIEW_SLA_HOURS}h. Assign from Workload (admin or ops manager). "
-            f"Deadline: {deadline_label}."
+            f"Review within {FORM_REVIEW_SLA_HOURS}h. Deadline: {deadline_label}."
         )
+
+        from core.services.task_routing_service import resolve_routed_staff
+        from core.services.task_notification_service import notify_staff_task_assigned
+
+        assignee = resolve_routed_staff(application, task_type="form_review")
 
         task = Task.objects.create(
             application=application,
-            assigned_staff=None,
+            assigned_staff=assignee,
             created_by=application.user,
             task_type="form_review",
             description=description,
@@ -278,6 +282,8 @@ def ensure_form_review_task(
             deadline=deadline,
             sla_hours=FORM_REVIEW_SLA_HOURS,
         )
+        if assignee:
+            notify_staff_task_assigned(task, assignment_source="routing", staff=assignee)
 
         audit_logs = application.audit_logs if isinstance(application.audit_logs, list) else []
         audit_logs.append(

@@ -13,6 +13,7 @@ from django.core.mail import send_mail
 
 from core.services.email_delivery_log_service import send_tracked_email
 from django.db import transaction
+from django.db.models import Q
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import permissions, status
@@ -401,6 +402,20 @@ def _lookup_apostille_by_file_and_email(file_number: str, email: str) -> Applica
         .filter(file_number__iexact=fn, user__email__iexact=em)
         .first()
     )
+
+
+def _resolve_admin_apostille_application(lookup: str) -> Application | None:
+    """Resolve apostille case by file_number, FO reference, or numeric application id."""
+    key = (lookup or "").strip()
+    if not key:
+        return None
+    qs = Application.objects.select_related("service", "user")
+    app = qs.filter(Q(file_number__iexact=key) | Q(reference_number__iexact=key)).first()
+    if app is None and key.isdigit():
+        app = qs.filter(id=int(key)).first()
+    if app is None or not is_apostille_application(app):
+        return None
+    return app
 
 
 def _public_track_payload(app: Application) -> dict:
@@ -1006,8 +1021,8 @@ class AdminApostilleDetailAPIView(APIView):
     def get(self, request, file_number):
         if not isinstance(request.user, StaffUser):
             return api_error("Access denied.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
-        app = Application.objects.select_related("service", "user").filter(file_number__iexact=file_number.strip()).first()
-        if not app or not is_apostille_application(app):
+        app = _resolve_admin_apostille_application(file_number)
+        if not app:
             return api_error("Not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
         docs = _admin_document_rows(app)
         return api_success("Detail", _admin_apostille_detail(app, docs))
@@ -1015,8 +1030,8 @@ class AdminApostilleDetailAPIView(APIView):
     def patch(self, request, file_number):
         if not isinstance(request.user, StaffUser):
             return api_error("Access denied.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
-        app = Application.objects.select_related("service", "user").filter(file_number__iexact=file_number.strip()).first()
-        if not app or not is_apostille_application(app):
+        app = _resolve_admin_apostille_application(file_number)
+        if not app:
             return api_error("Not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
         prev_status = app.application_status
         flagged_docs_requested = False

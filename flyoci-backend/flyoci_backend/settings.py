@@ -219,6 +219,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "core.tasks.run_idle_check_task",
         "schedule": crontab(minute="*/10"),
     },
+    "check-leave-express-tickets": {
+        "task": "core.tasks.run_leave_express_check_task",
+        "schedule": crontab(minute="*/15"),
+    },
     "check-followups": {
         "task": "core.tasks.run_followup_check_task",
         "schedule": crontab(minute=0),

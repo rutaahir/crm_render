@@ -112,6 +112,8 @@ def _find_service_by_type(service_type: str) -> Service | None:
 
 
 def _requirement_payload(row: DocumentRequirement) -> dict:
+    types = row.allowed_file_types if isinstance(row.allowed_file_types, list) else []
+    max_mb = row.max_file_size_mb
     return {
         "id": row.id,
         "service_id": row.service_id,
@@ -123,6 +125,8 @@ def _requirement_payload(row: DocumentRequirement) -> dict:
         "is_mandatory": row.is_mandatory,
         "display_order": row.display_order,
         "is_active": row.is_active,
+        "allowed_file_types": [str(t).lower().lstrip(".") for t in types if t],
+        "max_file_size_mb": float(max_mb) if max_mb is not None else None,
         "show_when_question_code": row.show_when_question_code or "",
         "show_when_value": row.show_when_value or "",
         "created_at": row.created_at,

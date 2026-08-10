@@ -14,6 +14,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from core.auth import StaffJWTAuthentication, StaffRolePermission
+from core.country_pricing import resolve_service_fee_major
 from core.models import OriginCountry, OriginCountryVisaOption, Service
 from core.views import api_error, api_success
 
@@ -83,23 +84,40 @@ def _duration_for_service_type(service_type: str) -> str:
 
 
 def _option_cta_href(row: OriginCountry, option: OriginCountryVisaOption) -> str:
+    from core.country_pricing import slugify_loose
+
     params = {
         "origin": (row.slug or "").strip(),
         "option": str(option.id),
         "duration": _duration_for_service_type(option.service.service_type if option.service_id else ""),
+        # So start-order / checkout lock Applying From pricing to this nationality page.
+        "country": slugify_loose((row.name or "").strip() or (row.slug or "").strip()),
     }
     return f"/indian-e-visa?{urlencode({k: v for k, v in params.items() if v})}"
 
 
 def visa_option_payload(row: OriginCountry, option: OriginCountryVisaOption, *, admin: bool = False) -> dict:
     service = option.service if option.service_id else None
+    # Public pages claim "prices for {country}" — resolve from Service country prices
+    # (CountryServiceOffering). Admin still edits/stores the option.fee fallback.
+    fee_value = option.fee
+    fee_source = "option"
+    if not admin and service is not None:
+        # Prefer display name ("Canada") so hub slug "canada" matches; slug is often
+        # "canadian-citizens" which is not a pricing country slug.
+        amount, fee_source = resolve_service_fee_major(
+            service,
+            (row.name or "").strip() or (row.slug or "").strip(),
+        )
+        fee_value = amount
     data = {
         "id": option.id,
         "service_id": option.service_id,
         "service_type": service.service_type if service else "",
         "service_name": service.service_name if service else "",
         "label": option.label,
-        "fee": str(option.fee),
+        "fee": str(fee_value),
+        "fee_source": fee_source,
         "entries": (option.entries or "").strip(),
         "max_stay": (option.max_stay or "").strip(),
         "validity": (option.validity or "").strip(),
@@ -111,6 +129,16 @@ def visa_option_payload(row: OriginCountry, option: OriginCountryVisaOption, *, 
     }
     if admin:
         data["plan_code"] = f"{ORIGIN_OPTION_PLAN_PREFIX}{option.id}"
+        # Keep editable stored fee distinct from live resolved fee for transparency.
+        data["stored_fee"] = str(option.fee)
+        data["resolved_fee"] = str(
+            resolve_service_fee_major(
+                service,
+                (row.name or "").strip() or (row.slug or "").strip(),
+            )[0]
+            if service is not None
+            else option.fee
+        )
     return data
 
 

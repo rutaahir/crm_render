@@ -40,7 +40,12 @@ from core.admin_console_crud import (
     AdminPermissionModuleDetailAPIView,
     AdminRoleDetailAPIView,
 )
-from core.admin_services_api import AdminServiceDetailAPIView, AdminServiceListCreateAPIView
+from core.admin_services_api import (
+    AdminServiceCountryPricingDetailAPIView,
+    AdminServiceCountryPricingListCreateAPIView,
+    AdminServiceDetailAPIView,
+    AdminServiceListCreateAPIView,
+)
 from core.document_requirements_api import (
     AdminServiceDocumentRequirementDetailAPIView,
     AdminServiceDocumentRequirementListCreateAPIView,
@@ -103,6 +108,16 @@ from core.mail_credentials_api import (
     AdminMailCredentialSetDefaultAPIView,
     PublicSupportEmailAPIView,
 )
+from core.misc_charges_api import (
+    AdminApplicationMiscChargeCreateAPIView,
+    AdminMiscChargeCancelAPIView,
+    AdminMiscChargeListAPIView,
+    AdminMiscChargeMarkPaidAPIView,
+    AdminMiscChargeSendAPIView,
+    CustomerApplicationMiscChargeListAPIView,
+    MiscChargePaymentCreateOrderAPIView,
+    MiscChargePaymentVerifyAPIView,
+)
 from core.passport_extraction import extract_passport
 from core.views import (
     AdminAlertListAPIView,
@@ -145,6 +160,7 @@ from core.views import (
     ApplicationDocumentsAPIView,
     ApplicationCreateAPIView,
     ApplicationDetailByIdAPIView,
+    ApplicationPricingCountryAPIView,
     ApplicationResubmitForReviewAPIView,
     ApplicationListCreateAPIView,
     ApplicationMessagesListAPIView,
@@ -198,6 +214,7 @@ from core.views import (
     RegisterAPIView,
     ServiceDetailAPIView,
     ServiceListAPIView,
+    ServicePriceAPIView,
     StaffForgotPasswordConfirmAPIView,
     StaffForgotPasswordRequestAPIView,
     StaffChangePasswordAPIView,
@@ -218,6 +235,23 @@ from core.views import (
     TaskAssignStaffAPIView,
     TaskAutoAssignAPIView,
     AdminTaskAssignDirectAPIView,
+    StaffTaskPeerReassignAPIView,
+)
+
+from core.staff_leave_api import (
+    AdminStaffLeaveCreateAPIView,
+    AdminStaffLeaveListAPIView,
+    StaffSelfLeaveAPIView,
+)
+from core.task_routing_api import (
+    AdminTaskRoutingRuleDetailAPIView,
+    AdminTaskRoutingRuleListCreateAPIView,
+)
+
+from core.services.workload_reassign_approval import (
+    AdminTaskReassignRequestDecisionAPIView,
+    AdminTaskReassignRequestListAPIView,
+    AdminWorkloadSettingsAPIView,
 )
 
 from core.apostille_api import (
@@ -273,8 +307,30 @@ urlpatterns = [
     path("admin/staff/<int:staff_id>/reset-password/", AdminStaffResetPasswordAPIView.as_view(), name="admin-staff-reset-password"),
     path("admin/change-password/", StaffChangePasswordAPIView.as_view(), name="admin-change-password"),
     path("admin/staff/<int:staff_id>/unlock/", AdminStaffUnlockAPIView.as_view(), name="admin-staff-unlock"),
+    path("admin/staff/leave/", AdminStaffLeaveListAPIView.as_view(), name="admin-staff-leave-list"),
+    path("admin/staff/<int:staff_id>/leave/", AdminStaffLeaveCreateAPIView.as_view(), name="admin-staff-leave-create"),
+    path("admin/routing-rules/", AdminTaskRoutingRuleListCreateAPIView.as_view(), name="admin-routing-rules"),
+    path("admin/routing-rules/<int:rule_id>/", AdminTaskRoutingRuleDetailAPIView.as_view(), name="admin-routing-rule-detail"),
+    path("admin/workload-settings/", AdminWorkloadSettingsAPIView.as_view(), name="admin-workload-settings"),
+    path("admin/task-reassign-requests/", AdminTaskReassignRequestListAPIView.as_view(), name="admin-task-reassign-requests"),
+    path(
+        "admin/task-reassign-requests/<int:request_id>/decide/",
+        AdminTaskReassignRequestDecisionAPIView.as_view(),
+        name="admin-task-reassign-request-decide",
+    ),
+    path("staff/leave/", StaffSelfLeaveAPIView.as_view(), name="staff-self-leave"),
     path("admin/services/", AdminServiceListCreateAPIView.as_view(), name="admin-services"),
     path("admin/services/<int:service_id>/", AdminServiceDetailAPIView.as_view(), name="admin-service-detail"),
+    path(
+        "admin/services/<int:service_id>/country-pricing/",
+        AdminServiceCountryPricingListCreateAPIView.as_view(),
+        name="admin-service-country-pricing",
+    ),
+    path(
+        "admin/services/<int:service_id>/country-pricing/<int:offering_id>/",
+        AdminServiceCountryPricingDetailAPIView.as_view(),
+        name="admin-service-country-pricing-detail",
+    ),
     path("admin/categories/", AdminCategoryListCreateAPIView.as_view(), name="admin-categories"),
     path("admin/categories/reorder/", AdminCategoryReorderAPIView.as_view(), name="admin-categories-reorder"),
     path("admin/categories/<int:category_id>/", AdminCategoryDetailAPIView.as_view(), name="admin-category-detail"),
@@ -416,6 +472,7 @@ urlpatterns = [
     path("security/sensitive-action/verify-otp/", VerifySensitiveActionOTPAPIView.as_view(), name="security-sensitive-action-verify-otp"),
     path("services/", ServiceListAPIView.as_view(), name="services-list"),
     path("services/<int:service_id>/", ServiceDetailAPIView.as_view(), name="services-detail"),
+    path("services/<int:service_id>/price/", ServicePriceAPIView.as_view(), name="services-price"),
     path("applications/", ApplicationListCreateAPIView.as_view(), name="applications-list-create"),
     path("applications/create/", ApplicationCreateAPIView.as_view(), name="applications-create"),
     path("applications/<int:application_id>/", ApplicationDetailByIdAPIView.as_view(), name="applications-detail-id"),
@@ -429,6 +486,15 @@ urlpatterns = [
     path("admin/internal-messages/feed/", AdminInternalMessagesFeedAPIView.as_view(), name="admin-internal-messages-feed"),
     path("admin/applications/<int:application_id>/message/", AdminApplicationMessageAPIView.as_view(), name="admin-application-message"),
     path("admin/applications/<int:application_id>/reminder/", AdminApplicationReminderAPIView.as_view(), name="admin-application-reminder"),
+    path(
+        "admin/applications/<int:application_id>/misc-charges/",
+        AdminApplicationMiscChargeCreateAPIView.as_view(),
+        name="admin-application-misc-charges-create",
+    ),
+    path("admin/misc-charges/", AdminMiscChargeListAPIView.as_view(), name="admin-misc-charges-list"),
+    path("admin/misc-charges/<int:charge_id>/send/", AdminMiscChargeSendAPIView.as_view(), name="admin-misc-charges-send"),
+    path("admin/misc-charges/<int:charge_id>/cancel/", AdminMiscChargeCancelAPIView.as_view(), name="admin-misc-charges-cancel"),
+    path("admin/misc-charges/<int:charge_id>/mark-paid/", AdminMiscChargeMarkPaidAPIView.as_view(), name="admin-misc-charges-mark-paid"),
     path("admin/documents/<int:document_id>/status/", AdminDocumentStatusAPIView.as_view(), name="admin-document-status"),
     path("admin/docs/", AdminApplicationDocumentsListAPIView.as_view(), name="admin-docs-list"),
     path("admin/docs/<str:application_id>/", AdminApplicationDocumentsDeleteAPIView.as_view(), name="admin-docs-delete"),
@@ -448,6 +514,11 @@ urlpatterns = [
         name="admin-document-deletion-reject",
     ),
     path("applications/<str:reference_number>/", ApplicationDetailAPIView.as_view(), name="applications-detail"),
+    path(
+        "applications/<str:reference_number>/pricing-country/",
+        ApplicationPricingCountryAPIView.as_view(),
+        name="applications-pricing-country",
+    ),
     path("applications/<str:reference_number>/resubmit-for-review/", ApplicationResubmitForReviewAPIView.as_view(), name="applications-resubmit-for-review"),
     path("applications/<str:reference_number>/status/", ApplicationStatusAPIView.as_view(), name="applications-status"),
     path("applications/<int:application_id>/messages/", ApplicationMessagesListAPIView.as_view(), name="applications-messages-list"),
@@ -482,6 +553,13 @@ urlpatterns = [
     path("audit/status/<int:audit_id>/", DocumentAuditStatusAPIView.as_view(), name="audit-status"),
     path("audit/payment/create-order/", AuditPaymentCreateOrderAPIView.as_view(), name="audit-payment-create-order"),
     path("audit/payment/verify/", AuditPaymentVerifyAPIView.as_view(), name="audit-payment-verify"),
+    path("misc-charges/payment/create-order/", MiscChargePaymentCreateOrderAPIView.as_view(), name="misc-charges-payment-create-order"),
+    path("misc-charges/payment/verify/", MiscChargePaymentVerifyAPIView.as_view(), name="misc-charges-payment-verify"),
+    path(
+        "applications/<str:reference_number>/misc-charges/",
+        CustomerApplicationMiscChargeListAPIView.as_view(),
+        name="applications-misc-charges",
+    ),
     path("audit/skip/", AuditSkipAPIView.as_view(), name="audit-skip"),
     path("admin/audit/result/", AuditResultAdminAPIView.as_view(), name="admin-audit-result"),
     path("audit/result/", AuditResultAdminAPIView.as_view(), name="audit-result"),
@@ -562,6 +640,7 @@ urlpatterns = [
     path("tasks/<int:task_id>/", TaskDetailAPIView.as_view(), name="tasks-detail"),
     path("tasks/assign/", TaskAssignStaffAPIView.as_view(), name="tasks-assign-staff"),
     path("tasks/auto-assign/", TaskAutoAssignAPIView.as_view(), name="tasks-auto-assign"),
+    path("staff/tasks/<int:task_id>/reassign/", StaffTaskPeerReassignAPIView.as_view(), name="staff-tasks-peer-reassign"),
     path("admin/tasks/assign-direct/", AdminTaskAssignDirectAPIView.as_view(), name="admin-tasks-assign-direct"),
     path("admin/search/", AdminSearchAPIView.as_view()),
     path("admin/customers/<int:id>/", AdminCustomerDetailAPIView.as_view()),

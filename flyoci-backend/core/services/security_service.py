@@ -42,13 +42,61 @@ def clear_staff_auto_logout(staff_user: StaffUser) -> None:
 
 
 def mark_staff_auto_logout(staff_user: StaffUser) -> None:
-    """Mark a staff account as auto-logged-out because of inactivity."""
-    cache.set(f"{STAFF_IDLE_CACHE_PREFIX}{staff_user.id}", True, timeout=STAFF_IDLE_MINUTES * 2 * 60)
+    """Mark a staff account as auto-logged-out because of inactivity (session gate only)."""
+    # Keep marker long enough that a later request still hits the idle gate until re-login.
+    cache.set(f"{STAFF_IDLE_CACHE_PREFIX}{staff_user.id}", True, timeout=24 * 60 * 60)
 
 
 def is_staff_auto_logged_out(staff_user: StaffUser) -> bool:
     """Check whether a staff user is currently marked as auto-logged-out."""
     return bool(cache.get(f"{STAFF_IDLE_CACHE_PREFIX}{staff_user.id}"))
+
+
+def is_admin_staff(staff_user: StaffUser) -> bool:
+    """True when the account is the admin role (exempt from idle auto-logout)."""
+    return (getattr(staff_user, "role", "") or "").strip().lower() == "admin"
+
+
+def is_staff_idle_expired(staff_user: StaffUser) -> bool:
+    """
+    Return True when a non-admin staff account has been idle for STAFF_IDLE_MINUTES+.
+
+    Admin is never idle-expired. Missing activity timestamps do not force logout
+    (login / first request will stamp activity). Session-only — never deletes data.
+    """
+    if is_admin_staff(staff_user):
+        return False
+    last_activity = get_staff_last_activity(staff_user)
+    if not last_activity:
+        return False
+    return timezone.now() - last_activity >= timedelta(minutes=STAFF_IDLE_MINUTES)
+
+
+def enforce_staff_idle_logout(staff_user: StaffUser) -> bool:
+    """
+    If non-admin staff is idle past the limit, mark auto-logout and return True.
+
+    Only clears the session gate (cache flag + audit log). Does not deactivate
+    the account or delete any application/case data.
+    """
+    if is_admin_staff(staff_user):
+        return False
+    if is_staff_auto_logged_out(staff_user) or is_staff_idle_expired(staff_user):
+        already_marked = is_staff_auto_logged_out(staff_user)
+        mark_staff_auto_logout(staff_user)
+        if not already_marked:
+            idle_minutes = calculate_idle_minutes(staff_user)
+            StaffAuditLog.objects.create(
+                staff_user=staff_user,
+                action="AUTO_LOGOUT",
+                target=f"idle_minutes:{idle_minutes}",
+            )
+            try:
+                upsert_staff_idle_alert(staff_user, idle_minutes)
+            except Exception:
+                logger.exception("Failed to upsert idle alert for staff %s", staff_user.id)
+        return True
+    return False
 
 
 def _send_admin_lockout_email(staff_user: StaffUser, ip_address: str | None) -> None:
@@ -219,20 +267,25 @@ def calculate_idle_minutes(staff_user: StaffUser) -> int:
 
 
 def scan_idle_staff() -> list[dict[str, object]]:
-    """Scan all monitored staff and upsert alerts for inactive users."""
+    """
+    Scan non-admin staff and mark idle sessions for auto-logout.
+
+    Session-only: sets a cache gate + idle alert. Does not delete cases,
+    documents, tasks, or deactivate the staff account.
+    """
     results: list[dict[str, object]] = []
     for staff_user in list_staff_to_check_for_idle():
         try:
             idle_minutes = calculate_idle_minutes(staff_user)
             if idle_minutes >= STAFF_IDLE_MINUTES:
-                upsert_staff_idle_alert(staff_user, idle_minutes)
-                mark_staff_auto_logout(staff_user)
-                StaffAuditLog.objects.create(
-                    staff_user=staff_user,
-                    action="AUTO_LOGOUT",
-                    target=f"idle_minutes:{idle_minutes}",
-                )
-                results.append({"staff_id": staff_user.id, "idle_minutes": idle_minutes, "status": "logged_out"})
+                if enforce_staff_idle_logout(staff_user):
+                    results.append(
+                        {
+                            "staff_id": staff_user.id,
+                            "idle_minutes": idle_minutes,
+                            "status": "logged_out",
+                        }
+                    )
             else:
                 resolve_staff_idle_alert(staff_user)
                 clear_staff_auto_logout(staff_user)

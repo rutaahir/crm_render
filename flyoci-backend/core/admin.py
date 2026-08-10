@@ -5,7 +5,7 @@ from .models import (
     User, Service, Category, FeePlan, OriginCountry, OriginCountryVisaOption, HomepageModule, HomepageSettings,
     MailCredential,
     Country, City, CountryServiceOffering, CityServiceOffering,
-    Application, Document, DocumentDeletionRequest, DocumentRequirement, ServiceQuestion, ServiceReminder, ServiceReminderSendLog, AuditReport,
+    Application, MiscCharge, Document, DocumentDeletionRequest, DocumentRequirement, ServiceQuestion, ServiceReminder, ServiceReminderSendLog, AuditReport,
     AuditFinding, Order, Payment, SupportTicket, Testimonial, BlogCategory, BlogPost,
     Lead, Task, InternalChat, ActivityLog, Invoice,
     SLAPolicy, ComplianceRecord, TeamPerformance, WorkflowStage,
@@ -124,7 +124,7 @@ class CountryServiceOfferingInline(admin.TabularInline):
     extra = 0
     autocomplete_fields = ('service',)
     fields = (
-        'service', 'govt_fee', 'service_fee', 'processing_time', 'validity',
+        'service', 'govt_fee', 'service_fee', 'audit_fee', 'processing_time', 'validity',
         'is_popular', 'display_order', 'is_active',
     )
 
@@ -229,12 +229,20 @@ class FeePlanAdmin(admin.ModelAdmin):
 
 @admin.register(DocumentRequirement)
 class DocumentRequirementAdmin(admin.ModelAdmin):
-    list_display = ('name', 'code', 'service', 'is_mandatory', 'show_when_question_code', 'display_order', 'is_active')
-    list_filter = ('is_mandatory', 'is_active', 'service__service_type')
-    search_fields = ('name', 'code', 'service__service_name', 'show_when_question_code')
-    ordering = ('service', 'display_order', 'id')
-    readonly_fields = ('created_at', 'updated_at')
-
+    list_display = (
+        "name",
+        "code",
+        "service",
+        "is_mandatory",
+        "max_file_size_mb",
+        "show_when_question_code",
+        "display_order",
+        "is_active",
+    )
+    list_filter = ("is_mandatory", "is_active", "service__service_type")
+    search_fields = ("name", "code", "service__service_name", "show_when_question_code")
+    ordering = ("service", "display_order", "id")
+    readonly_fields = ("created_at", "updated_at")
 
 @admin.register(ServiceQuestion)
 class ServiceQuestionAdmin(admin.ModelAdmin):
@@ -297,6 +305,14 @@ class ApplicationAdmin(admin.ModelAdmin):
 
         if is_passport_case and quote_was_updated:
             send_passport_quote_dashboard_email(obj)
+
+
+@admin.register(MiscCharge)
+class MiscChargeAdmin(admin.ModelAdmin):
+    list_display = ("id", "application", "description", "amount_pence", "status", "sent_at", "paid_at", "created_at")
+    list_filter = ("status", "created_at")
+    search_fields = ("description", "application__reference_number", "application__user__email")
+    readonly_fields = ("created_at", "updated_at", "sent_at", "paid_at", "stripe_session_id")
 
 
 @admin.register(Document)

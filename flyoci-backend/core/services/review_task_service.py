@@ -133,7 +133,6 @@ def ensure_document_review_task(
 
         now_ts = timezone.now()
         deadline = now_ts + timedelta(hours=REVIEW_SLA_HOURS)
-        deadline_label = timezone.localtime(deadline).strftime("%Y-%m-%d %H:%M")
         doc_types = _document_type_labels(application) if uploaded_types else "awaiting customer documents"
         if round_key.startswith("resubmit-") or round_key.startswith("reupload-"):
             action_label = "Re-uploaded documents"
@@ -144,12 +143,23 @@ def ensure_document_review_task(
 
         description = (
             f"{task_marker} Case {application.reference_number}: {action_label} ({doc_types}). "
-            f"Review within {REVIEW_SLA_HOURS}h. Assign from Workload. Deadline: {deadline_label}."
+            f"Please review within {REVIEW_SLA_HOURS} hours."
         )
+
+        from core.services.task_routing_service import resolve_assignee_for_application, resolve_routed_staff
+        from core.services.task_notification_service import notify_staff_task_assigned
+
+        routed = resolve_routed_staff(application, task_type="document_review")
+        assignee = resolve_assignee_for_application(
+            application,
+            task_type="document_review",
+            roles=["case_processor", "reviewer", "ops_manager"],
+        )
+        assignment_source = "routing" if routed else "auto"
 
         task = Task.objects.create(
             application=application,
-            assigned_staff=None,
+            assigned_staff=assignee,
             created_by=application.user,
             task_type="document_review",
             description=description,
@@ -158,6 +168,8 @@ def ensure_document_review_task(
             deadline=deadline,
             sla_hours=REVIEW_SLA_HOURS,
         )
+        if assignee:
+            notify_staff_task_assigned(task, assignment_source=assignment_source, staff=assignee)
 
         audit_logs = application.audit_logs if isinstance(application.audit_logs, list) else []
         audit_logs.append(
