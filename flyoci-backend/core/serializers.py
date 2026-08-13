@@ -661,13 +661,9 @@ class ApplicationSerializer(serializers.ModelSerializer):
         return getattr(obj, "service_type", "") or ""
 
     def get_is_express(self, obj):
-        code = str(getattr(obj, "fee_plan_code", "") or "").strip().lower()
-        return (
-            code == "express"
-            or code.startswith("express")
-            or code == "urgent"
-            or code.startswith("urgent")
-        )
+        from core.evisa import plan_code_is_express
+
+        return plan_code_is_express(getattr(obj, "fee_plan_code", "") or "")
 
     def get_latest_audit_id(self, obj):
         latest = obj.audit_reports.order_by("-created_at").only("id").first()
@@ -1039,6 +1035,8 @@ class TaskSerializer(serializers.ModelSerializer):
     assigned_staff_id = serializers.IntegerField(source='assigned_staff.id', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
     customer_name = serializers.SerializerMethodField()
+    is_express = serializers.SerializerMethodField()
+    fee_plan_code = serializers.CharField(source="application.fee_plan_code", read_only=True)
 
     class Meta:
         model = Task
@@ -1047,6 +1045,8 @@ class TaskSerializer(serializers.ModelSerializer):
             'application',
             'application_reference',
             'customer_name',
+            'fee_plan_code',
+            'is_express',
             'assigned_to',
             'assigned_staff',
             'assigned_staff_id',
@@ -1076,6 +1076,11 @@ class TaskSerializer(serializers.ModelSerializer):
     def get_customer_name(self, obj):
         return resolve_application_customer_name(getattr(obj, "application", None))
 
+    def get_is_express(self, obj):
+        from core.services.task_routing_service import application_is_express
+
+        return application_is_express(getattr(obj, "application", None))
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
         data["description"] = format_task_description_for_display(data.get("description"))
@@ -1091,6 +1096,9 @@ class TaskListSerializer(serializers.ModelSerializer):
     effective_status = serializers.SerializerMethodField()
     application_stage = serializers.CharField(source='application.current_stage', read_only=True)
     application_status = serializers.CharField(source='application.application_status', read_only=True)
+    application_kanban_stage = serializers.CharField(source='application.kanban_stage', read_only=True)
+    is_express = serializers.SerializerMethodField()
+    fee_plan_code = serializers.CharField(source="application.fee_plan_code", read_only=True)
 
     class Meta:
         model = Task
@@ -1109,6 +1117,9 @@ class TaskListSerializer(serializers.ModelSerializer):
             'effective_status',
             'application_stage',
             'application_status',
+            'application_kanban_stage',
+            'fee_plan_code',
+            'is_express',
             'priority',
             'deadline',
             'completion_notes',
@@ -1131,6 +1142,11 @@ class TaskListSerializer(serializers.ModelSerializer):
 
     def get_customer_name(self, obj):
         return resolve_application_customer_name(getattr(obj, "application", None))
+
+    def get_is_express(self, obj):
+        from core.services.task_routing_service import application_is_express
+
+        return application_is_express(getattr(obj, "application", None))
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

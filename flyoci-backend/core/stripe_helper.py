@@ -162,17 +162,35 @@ def verify_stripe_checkout_session(
 
 
 def build_stripe_return_urls(path: str, *, reference_number: str = "", extra_query: dict | None = None) -> tuple[str, str]:
-    """Build success/cancel URLs for Stripe Checkout redirects."""
+    """Build success/cancel URLs for Stripe Checkout redirects.
+
+    Cancel URLs keep the same reference + extra query (e.g. resume=1) so abandoning
+    checkout returns the customer to their case instead of a dead "not found" page.
+    """
     base = getattr(settings, "FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
     session_placeholder = "{CHECKOUT_SESSION_ID}"
-    other_params = ""
-    if reference_number:
-        other_params += f"&reference={quote(reference_number)}"
-    if extra_query:
-        for key, value in extra_query.items():
-            other_params += f"&{quote(str(key))}={quote(str(value))}"
 
-    success_url = f"{base}{path}?stripe_session_id={session_placeholder}{other_params}"
-    cancel_query = f"reference={quote(reference_number)}" if reference_number else ""
+    def _encode_query(*, include_session: bool = False, canceled: bool = False) -> str:
+        parts: list[str] = []
+        if include_session:
+            parts.append(f"stripe_session_id={session_placeholder}")
+        if reference_number:
+            parts.append(f"reference={quote(str(reference_number).strip())}")
+        if canceled:
+            parts.append("canceled=1")
+        if extra_query:
+            for key, value in extra_query.items():
+                key_s = str(key).strip()
+                if not key_s or key_s.lower() in {"canceled", "cancelled", "stripe_session_id", "session_id"}:
+                    continue
+                if canceled and key_s.lower() == "payment_kind":
+                    # Cancel is not a paid return — don't trigger verify handlers.
+                    continue
+                parts.append(f"{quote(key_s)}={quote(str(value))}")
+        return "&".join(parts)
+
+    success_query = _encode_query(include_session=True, canceled=False)
+    cancel_query = _encode_query(include_session=False, canceled=True)
+    success_url = f"{base}{path}?{success_query}" if success_query else f"{base}{path}"
     cancel_url = f"{base}{path}?{cancel_query}" if cancel_query else f"{base}{path}"
     return success_url, cancel_url

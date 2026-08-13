@@ -30,35 +30,44 @@ class StaffCaseAccessHelperTests(SimpleTestCase):
 		self.assertTrue(staff_requires_case_isolation(line_user))
 		self.assertFalse(staff_requires_case_isolation(admin_user))
 
-	def test_task_access_only_own_for_line_staff(self):
+	@patch("core.staff_case_access.staff_is_primary_assignee", return_value=True)
+	def test_task_access_requires_own_assignment_and_case_ownership(self, _mock_primary):
 		alice = StaffUser(role="case_processor", username="alice", password="x", full_name="Alice")
 		alice.id = 10
 		admin = StaffUser(role="admin", username="admin", password="x", full_name="Admin")
 		admin.id = 1
 
-		own_task = SimpleNamespace(assigned_staff_id=10)
-		peer_task = SimpleNamespace(assigned_staff_id=20)
-		unassigned = SimpleNamespace(assigned_staff_id=None)
+		own_task = SimpleNamespace(assigned_staff_id=10, application_id=99)
+		peer_task = SimpleNamespace(assigned_staff_id=20, application_id=99)
+		unassigned = SimpleNamespace(assigned_staff_id=None, application_id=99)
 
 		self.assertTrue(staff_can_access_task(alice, own_task))
 		self.assertFalse(staff_can_access_task(alice, peer_task))
 		self.assertFalse(staff_can_access_task(alice, unassigned))
 		self.assertTrue(staff_can_access_task(admin, peer_task))
-		self.assertTrue(staff_can_access_task(admin, unassigned))
 
-	@patch("core.staff_case_access.staff_has_application_assignment")
-	def test_application_access_uses_assignment_history(self, mock_has_assignment):
+	@patch("core.staff_case_access.staff_is_primary_assignee", return_value=False)
+	def test_leftover_task_hidden_when_someone_else_owns_case(self, _mock_primary):
+		"""Spartan has an old task, but Parita owns the case → Spartan cannot see it."""
+		spartan = StaffUser(role="case_processor", username="spartan1", password="x", full_name="Spartan")
+		spartan.id = 10
+		leftover = SimpleNamespace(assigned_staff_id=10, application_id=75)
+		self.assertFalse(staff_can_access_task(spartan, leftover))
+		self.assertFalse(staff_can_access_application(spartan, SimpleNamespace(id=75)))
+
+	@patch("core.staff_case_access.staff_is_primary_assignee")
+	def test_application_access_uses_primary_owner(self, mock_primary):
 		alice = StaffUser(role="case_processor", username="alice", password="x", full_name="Alice")
 		alice.id = 10
 		admin = StaffUser(role="admin", username="admin", password="x", full_name="Admin")
 		admin.id = 1
 		app = SimpleNamespace(id=99)
 
-		mock_has_assignment.return_value = True
+		mock_primary.return_value = True
 		self.assertTrue(staff_can_access_application(alice, app))
-		mock_has_assignment.assert_called_with(alice, 99)
+		mock_primary.assert_called_with(alice, 99)
 
-		mock_has_assignment.return_value = False
+		mock_primary.return_value = False
 		self.assertFalse(staff_can_access_application(alice, app))
 		self.assertTrue(staff_can_access_application(admin, app))
 
@@ -67,7 +76,7 @@ class StaffDenyHelperTests(SimpleTestCase):
 	def test_deny_helpers_return_404_for_isolated_staff(self):
 		alice = StaffUser(role="case_processor", username="alice", password="x", full_name="Alice")
 		alice.id = 10
-		peer_task = SimpleNamespace(assigned_staff_id=20)
+		peer_task = SimpleNamespace(assigned_staff_id=20, application_id=1)
 		app = SimpleNamespace(id=55)
 
 		denied_task = _deny_if_staff_lacks_task_access(alice, peer_task)

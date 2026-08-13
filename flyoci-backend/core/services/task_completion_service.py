@@ -128,8 +128,43 @@ def is_open_task_obsolete(task: Task, application: Application | None = None) ->
             return True
 
     if task_type == "form_filling":
+        # Form filling is not active work while waiting for customer documents.
+        if kanban == "DOCUMENT_UPLOAD_PENDING" or stage in {"paid", "payment_pending"}:
+            return True
+        try:
+            from core.models import Document
+
+            has_docs = (
+                Document.objects.filter(application_id=app.id)
+                .exclude(file_path__isnull=True)
+                .exclude(file_path="")
+                .exists()
+            )
+            if not has_docs:
+                return True
+        except Exception:
+            pass
         if _kanban_at_or_past(kanban, "REVIEW_PENDING") or stage == "submitted":
             return True
+
+    if task_type == "other":
+        # Await-docs tasks finish once documents land or case moves past upload pending.
+        description = (getattr(task, "description", "") or "").lower()
+        if "[auto_task:payment-await-docs:" in description:
+            try:
+                from core.models import Document
+
+                has_docs = (
+                    Document.objects.filter(application_id=app.id)
+                    .exclude(file_path__isnull=True)
+                    .exclude(file_path="")
+                    .exists()
+                )
+                if has_docs or kanban not in {"", "DOCUMENT_UPLOAD_PENDING", "PAYMENT_PENDING"}:
+                    return True
+            except Exception:
+                if kanban not in {"", "DOCUMENT_UPLOAD_PENDING", "PAYMENT_PENDING"}:
+                    return True
 
     if task_type == "form_review":
         if _kanban_at_or_past(kanban, "READY_FOR_SUBMISSION") or stage == "submitted":

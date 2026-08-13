@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
+from datetime import datetime, timedelta
+from typing import Any
 
 from django.conf import settings
 from django.core.mail import send_mail
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from core.models import AdminAlert, Application, StaffUser, Task
 from core.services.staff_revenue_service import build_application_staff_attribution
@@ -14,6 +18,23 @@ logger = logging.getLogger(__name__)
 
 SLA_BREACH_ALERT_TYPE = "sla_breach"
 CLOSED_TASK_STATUSES = {"completed", "cancelled"}
+
+# Continuous overdue stages for admin. Express / urgent jumps to critical immediately.
+CRITICAL_HOURS = 24
+SUPER_CRITICAL_HOURS = 72
+EXPRESS_SUPER_CRITICAL_HOURS = 12
+CRITICAL_RENOTIFY_HOURS = 24
+SUPER_CRITICAL_RENOTIFY_HOURS = 12
+
+TASK_REQUIRED_ACTION = {
+    "audit": "Complete assessment",
+    "document_review": "Review uploaded documents",
+    "form_filling": "Fill the application form",
+    "form_review": "Complete form review",
+    "submission": "Submit to embassy / VFS",
+    "delivery_follow_up": "Follow up on delivery",
+    "other": "Complete assigned task",
+}
 
 
 def _customer_name(application: Application | None) -> str:
@@ -27,6 +48,78 @@ def _task_display_name(task: Task) -> str:
     if callable(getter):
         return str(getter() or "").strip() or str(task.task_type or "").replace("_", " ").title()
     return str(task.task_type or "task").replace("_", " ").title()
+
+
+def required_action_for_task(task: Task | None) -> str:
+    if not task:
+        return "Review overdue case"
+    code = str(getattr(task, "task_type", "") or "").strip().lower()
+    return TASK_REQUIRED_ACTION.get(code) or f"Complete {_task_display_name(task)}"
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if timezone.is_aware(value) else timezone.make_aware(value)
+    if not value or not isinstance(value, str):
+        return None
+    parsed = parse_datetime(value.strip())
+    if not parsed:
+        return None
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed)
+    return parsed
+
+
+def _application_is_express(application: Application | None) -> bool:
+    if application is None:
+        return False
+    try:
+        from core.evisa import plan_code_is_express
+
+        return plan_code_is_express(getattr(application, "fee_plan_code", "") or "")
+    except Exception:
+        code = str(getattr(application, "fee_plan_code", "") or "").strip().lower()
+        return code.endswith("__express") or code.startswith("express") or code.startswith("urgent")
+
+
+def overdue_stage(*, hours: float, is_express: bool, priority: str) -> str:
+    """Return overdue_stage: overdue | critical | super_critical."""
+    express_like = is_express or str(priority or "").lower() in {"high", "urgent"}
+    if express_like:
+        return "super_critical" if hours >= EXPRESS_SUPER_CRITICAL_HOURS else "critical"
+    if hours >= SUPER_CRITICAL_HOURS:
+        return "super_critical"
+    if hours >= CRITICAL_HOURS:
+        return "critical"
+    return "overdue"
+
+
+def overdue_severity(stage: str) -> str:
+    if stage == "super_critical":
+        return "super_critical"
+    if stage == "critical":
+        return "critical"
+    return "high"
+
+
+def overdue_stage_label(stage: str) -> str:
+    if stage == "super_critical":
+        return "Super Critical"
+    if stage == "critical":
+        return "Critical"
+    return "Overdue"
+
+
+def _should_renotify(*, created: bool, previous_stage: str | None, stage: str, last_emailed_at: Any, now_ts: datetime) -> bool:
+    if created:
+        return True
+    if previous_stage != stage:
+        return True
+    last = _parse_iso_dt(last_emailed_at)
+    if not last:
+        return True
+    hours = SUPER_CRITICAL_RENOTIFY_HOURS if stage == "super_critical" else CRITICAL_RENOTIFY_HOURS
+    return (now_ts - last) >= timedelta(hours=hours)
 
 
 def _task_notification_fields(task: Task | None, reference: str) -> dict:
@@ -101,7 +194,8 @@ def _create_sla_alert(
     source_reference: str,
     metadata: dict,
     severity: str = "high",
-) -> tuple[AdminAlert, bool]:
+    reopen_on_update: bool = False,
+) -> tuple[AdminAlert, bool, str | None]:
     now_ts = timezone.now()
     alert, created = AdminAlert.objects.get_or_create(
         key=key,
@@ -119,7 +213,13 @@ def _create_sla_alert(
         },
     )
     if created:
-        return alert, True
+        return alert, True, None
+
+    previous_stage = None
+    prev_meta = dict(alert.metadata or {}) if isinstance(alert.metadata, dict) else {}
+    previous_stage = prev_meta.get("overdue_stage") or alert.severity
+    if prev_meta.get("last_admin_emailed_at") and "last_admin_emailed_at" not in metadata:
+        metadata = {**metadata, "last_admin_emailed_at": prev_meta.get("last_admin_emailed_at")}
 
     alert.alert_type = SLA_BREACH_ALERT_TYPE
     alert.severity = severity
@@ -129,7 +229,7 @@ def _create_sla_alert(
     alert.metadata = metadata
     alert.last_seen_at = now_ts
     alert.occurrences = (alert.occurrences or 0) + 1
-    if alert.status == "resolved":
+    if alert.status == "resolved" or reopen_on_update:
         alert.status = "open"
         alert.acknowledged_at = None
         alert.resolved_at = None
@@ -151,7 +251,7 @@ def _create_sla_alert(
             "updated_at",
         ]
     )
-    return alert, False
+    return alert, False, previous_stage
 
 
 def _resolve_alert_keys(prefix: str, active_keys: set[str]) -> None:
@@ -163,12 +263,19 @@ def _resolve_alert_keys(prefix: str, active_keys: set[str]) -> None:
     )
 
 
-def _sla_breach_email_recipients(assigned_staff: StaffUser | None) -> list[str]:
-    """Admin + assigned staff only (no broadcast to all ops/team)."""
+def _stamp_emailed(alert: AdminAlert, *, now_ts: datetime) -> None:
+    metadata = dict(alert.metadata or {}) if isinstance(alert.metadata, dict) else {}
+    metadata["last_admin_emailed_at"] = now_ts.isoformat()
+    alert.metadata = metadata
+    alert.save(update_fields=["metadata", "updated_at"])
+
+
+def _sla_breach_email_recipients(assigned_staff: StaffUser | None, *, admin_only: bool = False) -> list[str]:
+    """Admin + ops. Assigned staff is included only on the first breach, not continuous reminders."""
     recipients: list[str] = []
-    if assigned_staff and assigned_staff.is_active and assigned_staff.email:
+    if not admin_only and assigned_staff and assigned_staff.is_active and assigned_staff.email:
         recipients.append(assigned_staff.email.strip())
-    for email in _staff_emails(("admin","ops_manager")):
+    for email in _staff_emails(("admin", "ops_manager")):
         if email and email not in recipients:
             recipients.append(email)
     fallback = (getattr(settings, "DEFAULT_OPS_EMAIL", "") or "").strip()
@@ -182,24 +289,26 @@ def _notify_sla_breach_recipients(
     title: str,
     message: str,
     assigned_staff: StaffUser | None,
+    admin_only: bool = False,
 ) -> None:
-    _send_email(f"FlyOCI - {title}", message, _sla_breach_email_recipients(assigned_staff))
+    _send_email(f"FlyOCI - {title}", message, _sla_breach_email_recipients(assigned_staff, admin_only=admin_only))
 
 
 def process_overdue_task_sla_notifications(*, now_ts=None) -> dict:
     """
-    Notify assigned staff and admins when a task passes its deadline.
-    Marks Task.is_sla_breached and creates per-task AdminAlert records.
+    Notify assigned staff (first breach) and admins (first + continuous) when a task
+    stays past its deadline. Escalates Critical → Super Critical while still overdue.
     """
     now_ts = now_ts or timezone.now()
     overdue_qs = (
         Task.objects.filter(deadline__isnull=False, deadline__lt=now_ts)
         .exclude(status__in=CLOSED_TASK_STATUSES)
-        .select_related("assigned_staff", "application", "application__user")
+        .select_related("assigned_staff", "application", "application__user", "application__service")
     )
 
     active_keys: set[str] = set()
     notified = 0
+    by_staff: dict[int | None, list[Task]] = defaultdict(list)
 
     for task in overdue_qs:
         if not task.is_sla_breached:
@@ -213,17 +322,24 @@ def process_overdue_task_sla_notifications(*, now_ts=None) -> dict:
         deadline_label = timezone.localtime(task.deadline).strftime("%Y-%m-%d %H:%M") if task.deadline else "—"
         overdue_hours = max((now_ts - task.deadline).total_seconds() / 3600, 0) if task.deadline else 0
         staff = task.assigned_staff
+        is_express = _application_is_express(getattr(task, "application", None))
+        stage = overdue_stage(hours=overdue_hours, is_express=is_express, priority=str(task.priority or ""))
+        severity = overdue_severity(stage)
+        required_action = required_action_for_task(task)
         customer_suffix = f" ({customer_name})" if customer_name else ""
+        stage_label = overdue_stage_label(stage)
 
         key = f"sla-breach:task:{task.id}"
         active_keys.add(key)
-        title = f"Task overdue: {task_name}{customer_suffix} — File {reference}"
+        title = f"{stage_label}: {required_action} — File {reference}"
         message = (
-            f"Task deadline has passed ({deadline_label}).\n"
+            f"Required action: {required_action}\n"
+            f"Stage: {stage_label}\n"
             f"Task: {task_name}{customer_suffix}\n"
             f"File: {reference}\n"
-            f"Priority: {task.priority or 'medium'}\n"
-            f"Overdue by: {overdue_hours:.1f} hour(s)\n"
+            f"Deadline passed: {deadline_label} ({overdue_hours:.1f}h overdue)\n"
+            f"Priority: {task.priority or 'medium'}"
+            f"{' · Express' if is_express else ''}\n"
             f"Assigned to: {(staff.full_name or staff.username) if staff else 'Unassigned'}"
         )
         metadata = {
@@ -232,17 +348,19 @@ def process_overdue_task_sla_notifications(*, now_ts=None) -> dict:
             "application_id": task.application_id,
             "task_name": task_name,
             "task_type": task_fields["task_type"],
+            "required_action": required_action,
             "file_reference": reference,
             "application_reference": reference,
             "customer_name": customer_name,
             "priority": str(task.priority or "medium"),
             "deadline": task.deadline.isoformat() if task.deadline else None,
             "overdue_hours": round(overdue_hours, 1),
-            "notify_roles": ["admin"],
+            "overdue_stage": stage,
+            "is_express": is_express,
+            "notify_roles": ["admin", "ops_manager"],
             "breach_kind": "task_deadline",
         }
-        severity = "critical" if str(task.priority or "").lower() in {"high", "urgent"} else "high"
-        _, created = _create_sla_alert(
+        alert, created, previous_stage = _create_sla_alert(
             key=key,
             title=title,
             message=message,
@@ -250,16 +368,134 @@ def process_overdue_task_sla_notifications(*, now_ts=None) -> dict:
             metadata=metadata,
             severity=severity,
         )
-        if created:
+        last_emailed = (alert.metadata or {}).get("last_admin_emailed_at") if isinstance(alert.metadata, dict) else None
+        should_email = _should_renotify(
+            created=created,
+            previous_stage=previous_stage,
+            stage=stage,
+            last_emailed_at=last_emailed,
+            now_ts=now_ts,
+        )
+        if should_email:
+            if not created and alert.status in {"acknowledged", "dismissed", "resolved"}:
+                alert.status = "open"
+                alert.acknowledged_at = None
+                alert.resolved_at = None
+                alert.resolved_by = None
+                alert.save(update_fields=["status", "acknowledged_at", "resolved_at", "resolved_by", "updated_at"])
+            _notify_sla_breach_recipients(
+                title=title,
+                message=message,
+                assigned_staff=staff if created else None,
+                admin_only=not created,
+            )
+            _stamp_emailed(alert, now_ts=now_ts)
             notified += 1
-            _notify_sla_breach_recipients(title=title, message=message, assigned_staff=staff)
 
+        by_staff[staff.id if staff else None].append(task)
+
+    _notify_staff_overdue_digests(by_staff, now_ts=now_ts)
     _resolve_alert_keys("sla-breach:task:", active_keys)
 
     Task.objects.filter(is_sla_breached=True, status__in=CLOSED_TASK_STATUSES).update(is_sla_breached=False)
     Task.objects.filter(is_sla_breached=True, deadline__gte=now_ts).update(is_sla_breached=False)
 
     return {"overdue_tasks": overdue_qs.count(), "new_notifications": notified}
+
+
+def _notify_staff_overdue_digests(by_staff: dict[int | None, list[Task]], *, now_ts: datetime) -> None:
+    """One admin alert + email per staff member who still holds overdue cases."""
+    active_keys: set[str] = set()
+    staff_ids = [sid for sid in by_staff.keys() if sid]
+    staff_map = {
+        row.id: row
+        for row in StaffUser.objects.filter(id__in=staff_ids)
+    } if staff_ids else {}
+
+    for staff_id, tasks in by_staff.items():
+        if not tasks:
+            continue
+        staff = staff_map.get(staff_id) if staff_id else None
+        staff_name = (staff.full_name or staff.username) if staff else "Unassigned"
+        max_hours = 0.0
+        worst_rank = -1
+        lines: list[str] = []
+        actions: list[str] = []
+        for task in tasks[:8]:
+            hours = max((now_ts - task.deadline).total_seconds() / 3600, 0) if task.deadline else 0
+            max_hours = max(max_hours, hours)
+            is_express = _application_is_express(getattr(task, "application", None))
+            stage = overdue_stage(hours=hours, is_express=is_express, priority=str(task.priority or ""))
+            rank = {"overdue": 0, "critical": 1, "super_critical": 2}.get(stage, 0)
+            if rank > worst_rank:
+                worst_rank = rank
+            required_action = required_action_for_task(task)
+            actions.append(required_action)
+            ref = getattr(task.application, "reference_number", "") or f"APP-{task.application_id}"
+            lines.append(
+                f"- {required_action} · {ref} · {hours:.0f}h overdue"
+                f"{' · Express' if is_express else ''}"
+            )
+        worst_stage = {2: "super_critical", 1: "critical"}.get(worst_rank, "overdue")
+
+        unique_actions = list(dict.fromkeys(actions))
+        action_summary = ", ".join(unique_actions[:4])
+        extra = f" (+{len(tasks) - 8} more)" if len(tasks) > 8 else ""
+        stage_label = overdue_stage_label(worst_stage)
+        key = f"sla-breach:staff-overdue:{staff_id or 'unassigned'}"
+        active_keys.add(key)
+        title = f"{stage_label}: {staff_name} has {len(tasks)} overdue case(s) — {action_summary}"
+        message = (
+            f"Required action: {action_summary}\n"
+            f"Staff: {staff_name}\n"
+            f"Overdue cases: {len(tasks)} (longest {max_hours:.1f}h)\n"
+            f"Stage: {stage_label}\n\n"
+            + "\n".join(lines)
+            + extra
+        )
+        metadata = {
+            "notify_staff_id": staff_id,
+            "staff_name": staff_name,
+            "overdue_count": len(tasks),
+            "overdue_hours": round(max_hours, 1),
+            "overdue_stage": worst_stage,
+            "required_action": action_summary,
+            "required_actions": unique_actions,
+            "notify_roles": ["admin", "ops_manager"],
+            "breach_kind": "staff_overdue",
+        }
+        alert, created, previous_stage = _create_sla_alert(
+            key=key,
+            title=title,
+            message=message,
+            source_reference=staff_name,
+            metadata=metadata,
+            severity=overdue_severity(worst_stage),
+        )
+        last_emailed = (alert.metadata or {}).get("last_admin_emailed_at") if isinstance(alert.metadata, dict) else None
+        should_email = _should_renotify(
+            created=created,
+            previous_stage=previous_stage,
+            stage=worst_stage,
+            last_emailed_at=last_emailed,
+            now_ts=now_ts,
+        )
+        if should_email:
+            if not created and alert.status in {"acknowledged", "dismissed", "resolved"}:
+                alert.status = "open"
+                alert.acknowledged_at = None
+                alert.resolved_at = None
+                alert.resolved_by = None
+                alert.save(update_fields=["status", "acknowledged_at", "resolved_at", "resolved_by", "updated_at"])
+            _notify_sla_breach_recipients(
+                title=title,
+                message=message,
+                assigned_staff=None,
+                admin_only=True,
+            )
+            _stamp_emailed(alert, now_ts=now_ts)
+
+    _resolve_alert_keys("sla-breach:staff-overdue:", active_keys)
 
 
 def notify_application_stage_sla_breaches(
@@ -334,7 +570,7 @@ def notify_application_stage_sla_breaches(
             "notify_roles": ["admin"],
             "breach_kind": "stage_aging",
         }
-        _, created = _create_sla_alert(
+        _, created, _ = _create_sla_alert(
             key=key,
             title=title,
             message=message,
@@ -375,7 +611,7 @@ def notify_application_stage_sla_breaches(
             "notify_roles": ["admin"],
             "breach_kind": "stage_aging_unassigned",
         }
-        _, created = _create_sla_alert(
+        _, created, _ = _create_sla_alert(
             key=key,
             title=title,
             message=message,

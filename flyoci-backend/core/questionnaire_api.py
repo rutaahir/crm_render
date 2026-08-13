@@ -100,7 +100,8 @@ def _validate_cascading_fields(
     return None
 
 
-VALID_QUESTION_TYPES = {"single", "yes_no", "text", "country"}
+VALID_QUESTION_TYPES = {"single", "yes_no", "text", "date", "country"}
+OPTIONLESS_QUESTION_TYPES = {"text", "date"}
 
 
 def _find_service_by_type(service_type: str) -> Service | None:
@@ -251,11 +252,13 @@ class AdminServiceQuestionListCreateAPIView(APIView):
 
         question_type = str(data.get("question_type") or "single").strip().lower()
         if question_type not in VALID_QUESTION_TYPES:
-            return api_error({"question_type": ["Must be single, yes_no, text, or country."]}, error_code="VALIDATION_ERROR")
+            return api_error({"question_type": ["Must be single, yes_no, text, date, or country."]}, error_code="VALIDATION_ERROR")
 
         options = _normalize_options(data.get("options"), max_items=120)
         if question_type == "yes_no" and not options:
             options = ["Yes", "No"]
+        if question_type in OPTIONLESS_QUESTION_TYPES:
+            options = []
         if question_type == "country":
             depends_on_code = ""
             options_by_answer = {}
@@ -344,11 +347,14 @@ class AdminServiceQuestionDetailAPIView(APIView):
             question_type = str(data.get("question_type") or "").strip().lower()
             if question_type not in VALID_QUESTION_TYPES:
                 return api_error(
-                    {"question_type": ["Must be single, yes_no, text, or country."]},
+                    {"question_type": ["Must be single, yes_no, text, date, or country."]},
                     error_code="VALIDATION_ERROR",
                 )
             row.question_type = question_type
             updates.append("question_type")
+            if question_type in OPTIONLESS_QUESTION_TYPES:
+                row.options = []
+                updates.append("options")
             if question_type == "country":
                 row.depends_on_code = ""
                 row.options_by_answer = {}

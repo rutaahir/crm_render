@@ -368,6 +368,24 @@ def notify_document_upload_batch(application_id: int, generation: int | None = N
                 exc,
             )
 
+        # Paid cases waiting on upload: close await-docs tasks once documents arrive.
+        try:
+            from core.views import _complete_open_tasks_matching, _ensure_payment_confirmed_processing_task
+
+            _complete_open_tasks_matching(
+                application,
+                reason="Auto-completed: customer uploaded documents.",
+                description_contains="[auto_task:payment-await-docs:",
+            )
+            # If paid and docs present, align kanban / form-filling after review path.
+            is_paid = bool(getattr(application, "payment_confirmed", False)) or (
+                (getattr(application, "full_payment_status", "") or "").strip().lower() == "paid"
+            )
+            if is_paid:
+                _ensure_payment_confirmed_processing_task(application)
+        except Exception as exc:
+            logger.warning("Failed to sync post-upload processing tasks for %s: %s", reference, exc)
+
     notify_targets = (
         resolve_task_related_targets(application.id, prefer_task=review_task)
         if review_task is not None

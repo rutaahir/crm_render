@@ -4,7 +4,7 @@ import json
 import re
 import secrets
 from html import escape
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from email.utils import formataddr, parseaddr
 from pathlib import Path
@@ -33,10 +33,52 @@ from core.stripe_helper import build_stripe_return_urls, create_stripe_checkout_
 ALLOWED_VISA_DURATIONS = {"1-Year", "5-Year"}
 ALLOWED_PURPOSES = {"Tourism", "Business", "Medical", "Conference", "Other"}
 ORIGIN_OPTION_PLAN_PREFIX = "origin_opt_"
+EXPRESS_OVERLAY_SUFFIX = "__express"
 OTP_REGEX = re.compile(r"^\d{6}$")
 OTP_EXPIRY_MINUTES = settings.OTP_EXPIRY_MINUTES
 OTP_RESEND_COOLDOWN_MINUTES = settings.OTP_RESEND_COOLDOWN_MINUTES
 MAX_EMAIL_OTP_RESENDS = settings.MAX_EMAIL_OTP_RESENDS
+
+
+def apply_questionnaire_travel_answers(application, answers) -> None:
+    """Copy optional e-Visa travel answers from the smart questionnaire onto the case."""
+    if not isinstance(answers, dict) or not answers:
+        return
+
+    updates: list[str] = []
+
+    raw_arrival = str(answers.get("intended_arrival_date") or "").strip()
+    if raw_arrival:
+        parsed = None
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+            try:
+                parsed = datetime.strptime(raw_arrival[:10] if fmt == "%Y-%m-%d" else raw_arrival, fmt).date()
+                break
+            except ValueError:
+                continue
+        if parsed:
+            application.intended_arrival_date = parsed
+            updates.append("intended_arrival_date")
+
+    port = str(answers.get("port_of_entry") or "").strip()
+    if port:
+        application.port_of_entry = port[:255]
+        updates.append("port_of_entry")
+
+    address = str(answers.get("address_in_india") or "").strip()
+    if address:
+        application.address_in_india = address
+        updates.append("address_in_india")
+
+    contact = str(answers.get("emergency_contact") or "").strip()
+    if contact:
+        application.emergency_contact = contact[:255]
+        updates.append("emergency_contact")
+
+    if updates:
+        application.save(update_fields=[*updates, "updated_at"])
+
+
 MAGIC_LINK_EXPIRY_MINUTES = 10
 PENDING_TASK_STATUSES = ["new", "in_progress", "blocked"]
 
@@ -148,6 +190,44 @@ def find_application_by_case_id(case_id: str, *, select_related: tuple[str, ...]
     if select_related:
         qs = qs.select_related(*select_related)
     return qs.first()
+
+
+def find_evisa_application(
+    case_id: str,
+    *,
+    email: str | None = None,
+    select_related: tuple[str, ...] = ("user", "service"),
+):
+    """Resolve an e-Visa case by file_number or FO- reference (dashboard or dedicated flow)."""
+    app = find_application_by_case_id(case_id, select_related=select_related)
+    if not app:
+        return None
+    case_type = (app.case_type or "").strip().lower()
+    service_type = (getattr(getattr(app, "service", None), "service_type", "") or "").strip().lower()
+    if case_type != "evisa" and not service_type.startswith("evisa"):
+        return None
+    if email:
+        owner = (getattr(getattr(app, "user", None), "email", "") or "").strip().lower()
+        if owner != email.strip().lower():
+            return None
+    return _ensure_evisa_case_identity(app)
+
+
+def _ensure_evisa_case_identity(app: Application) -> Application:
+    """Backfill file_number / case_type for dashboard-created e-Visa applications."""
+    updates: list[str] = []
+    if not (app.file_number or "").strip() and (app.reference_number or "").strip():
+        app.file_number = app.reference_number.strip()
+        updates.append("file_number")
+    if (app.case_type or "").strip().lower() != "evisa":
+        service_type = (getattr(getattr(app, "service", None), "service_type", "") or "").strip().lower()
+        if service_type.startswith("evisa"):
+            app.case_type = "evisa"
+            updates.append("case_type")
+    if updates:
+        updates.append("updated_at")
+        app.save(update_fields=updates)
+    return app
 
 
 def generate_otp() -> str:
@@ -402,8 +482,35 @@ def origin_option_plan_code(option_id: int) -> str:
     return f"{ORIGIN_OPTION_PLAN_PREFIX}{int(option_id)}"
 
 
-def parse_origin_option_id_from_plan_code(plan_code: str | None) -> int | None:
+def strip_express_overlay(plan_code: str | None) -> str:
     code = (plan_code or "").strip()
+    if code.endswith(EXPRESS_OVERLAY_SUFFIX):
+        return code[: -len(EXPRESS_OVERLAY_SUFFIX)]
+    return code
+
+
+def with_express_overlay(plan_code: str | None) -> str:
+    base = strip_express_overlay(plan_code)
+    if not base:
+        return "express"
+    if base.lower() == "express":
+        return base
+    return f"{base}{EXPRESS_OVERLAY_SUFFIX}"
+
+
+def plan_code_is_express(plan_code: str | None) -> bool:
+    code = (plan_code or "").strip().lower()
+    return (
+        code == "express"
+        or code.startswith("express")
+        or code.endswith(EXPRESS_OVERLAY_SUFFIX)
+        or code == "urgent"
+        or code.startswith("urgent")
+    )
+
+
+def parse_origin_option_id_from_plan_code(plan_code: str | None) -> int | None:
+    code = strip_express_overlay(plan_code)
     if not code.startswith(ORIGIN_OPTION_PLAN_PREFIX):
         return None
     return _parse_origin_option_id(code[len(ORIGIN_OPTION_PLAN_PREFIX) :])
@@ -431,7 +538,10 @@ def resolve_evisa_checkout_amount(app: Application, requested_plan_code: str = "
         )
     option = resolve_origin_visa_option(option_id)
     if option is not None:
-        return option.fee, origin_option_plan_code(option.id)
+        code = origin_option_plan_code(option.id)
+        if plan_code_is_express(plan_code):
+            code = with_express_overlay(code)
+        return option.fee, code
 
     pricing_country = (getattr(app, "pricing_country_slug", None) or "").strip()
     offering = get_active_country_offering(app.service, pricing_country)
@@ -1103,7 +1213,7 @@ class EVisaConfirmEmailVerifyAPIView(APIView):
         if not _is_valid_otp(otp):
             return api_error("A valid 6-digit OTP is required.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number, case_type="evisa").first()
+        app = find_evisa_application(case_number, select_related=("user",))
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
 
@@ -1172,7 +1282,7 @@ class EVisaResendEmailAPIView(APIView):
         if not case_number:
             return api_error("case_number is required.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number, case_type="evisa").first()
+        app = find_evisa_application(case_number, select_related=("user",))
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if app.email_confirmed:
@@ -1248,7 +1358,7 @@ class EVisaPaymentConfirmAPIView(APIView):
         if not case_number:
             return api_error("case_number is required.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number, case_type="evisa").select_related("service").first()
+        app = find_evisa_application(case_number, select_related=("service",))
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if not app.email_confirmed:
@@ -1381,7 +1491,7 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         if not case_number:
             return api_error("case_number is required.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number, case_type="evisa").select_related("service", "user").first()
+        app = find_evisa_application(case_number, select_related=("service", "user"))
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if not app.email_confirmed:
@@ -1407,10 +1517,11 @@ class EVisaPaymentCreateOrderAPIView(APIView):
         currency = settings.AUDIT_CURRENCY
         amount_minor = _to_minor_units(amount, currency)
 
+        case_id = tracking_case_id(app)
         success_url, cancel_url = build_stripe_return_urls(
             "/indian-e-visa/payment",
-            reference_number=app.file_number,
-            extra_query={"payment_kind": "evisa", "case": app.file_number},
+            reference_number=case_id,
+            extra_query={"payment_kind": "evisa", "case": case_id},
         )
 
         try:
@@ -1419,9 +1530,9 @@ class EVisaPaymentCreateOrderAPIView(APIView):
                 currency=currency,
                 product_name="FlyOCI Indian e-Visa",
                 metadata={
-                    "reference_number": app.file_number,
+                    "reference_number": case_id,
                     "purpose": "evisa_payment",
-                    "case_number": app.file_number,
+                    "case_number": case_id,
                     "case_type": "evisa",
                     "fee_plan_code": plan_code,
                 },
@@ -1584,11 +1695,7 @@ class EVisaUploadDocumentsAPIView(APIView):
         if not _is_valid_email(email):
             return api_error("A valid email is required.", "VALIDATION_ERROR")
 
-        app = (
-            Application.objects.filter(file_number=case_number, case_type="evisa")
-            .select_related("user", "service")
-            .first()
-        )
+        app = find_evisa_application(case_number, select_related=("user", "service"))
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if app.user.email != email:
@@ -1665,10 +1772,18 @@ class EVisaUploadDocumentsAPIView(APIView):
         if not uploaded_documents:
             return api_error("Upload at least one document.", "VALIDATION_ERROR")
 
-        app.intended_arrival_date = request.data.get("intended_arrival_date") or None
-        app.port_of_entry = request.data.get("port_of_entry", "")
-        app.address_in_india = request.data.get("address_in_india", "")
-        app.emergency_contact = request.data.get("emergency_contact", "")
+        arrival = str(request.data.get("intended_arrival_date") or "").strip()
+        if arrival:
+            app.intended_arrival_date = arrival
+        port = str(request.data.get("port_of_entry") or "").strip()
+        if port:
+            app.port_of_entry = port[:255]
+        address = str(request.data.get("address_in_india") or "").strip()
+        if address:
+            app.address_in_india = address
+        contact = str(request.data.get("emergency_contact") or "").strip()
+        if contact:
+            app.emergency_contact = contact[:255]
         app.current_stage = "docs_received"
         app.application_status = "under_review"
         app.kanban_stage = None
@@ -1795,7 +1910,7 @@ class EVisaCorrectionResubmitAPIView(APIView):
         if not uploaded_file:
             return api_error("document is required.", "VALIDATION_ERROR")
 
-        app = Application.objects.filter(file_number=case_number, case_type="evisa").select_related("user").first()
+        app = find_evisa_application(case_number, select_related=("user",))
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)
         if app.user.email != email:
@@ -2183,13 +2298,7 @@ class EVisaResumeAPIView(APIView):
             return api_error("case is required.", "VALIDATION_ERROR")
 
         app = (
-            Application.objects.filter(
-                file_number=case_number,
-                case_type="evisa",
-                user__email=request.user.email,
-            )
-            .select_related("user", "service")
-            .first()
+            find_evisa_application(case_number, email=getattr(request.user, "email", None))
         )
         if not app:
             return api_error("Case not found.", "NOT_FOUND", status.HTTP_404_NOT_FOUND)

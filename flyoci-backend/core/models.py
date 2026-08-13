@@ -521,6 +521,7 @@ class ServiceQuestion(models.Model):
         ("single", "Single choice"),
         ("yes_no", "Yes / No"),
         ("text", "Free text"),
+        ("date", "Date picker"),
         ("country", "Country → State"),
     ]
 
@@ -907,7 +908,7 @@ class Application(models.Model):
     intended_arrival_date = models.DateField(null=True, blank=True)
     port_of_entry = models.CharField(max_length=255, blank=True)
     address_in_india = models.TextField(blank=True)
-    emergency_contact = models.CharField(max_length=50, blank=True)
+    emergency_contact = models.CharField(max_length=255, blank=True)
     tracking_otp = models.CharField(max_length=6, blank=True)
     tracking_otp_expires = models.DateTimeField(null=True, blank=True)
     application_date = models.DateTimeField(auto_now_add=True)
@@ -2521,6 +2522,7 @@ class AdminAlert(models.Model):
     ]
 
     SEVERITY_CHOICES = [
+        ("super_critical", "Super Critical"),
         ("critical", "Critical"),
         ("high", "High"),
         ("medium", "Medium"),

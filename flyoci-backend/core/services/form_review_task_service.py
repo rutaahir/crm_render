@@ -266,10 +266,16 @@ def ensure_form_review_task(
             f"Review within {FORM_REVIEW_SLA_HOURS}h. Deadline: {deadline_label}."
         )
 
-        from core.services.task_routing_service import resolve_routed_staff
+        from core.services.task_routing_service import resolve_assignee_for_application, resolve_routed_staff
         from core.services.task_notification_service import notify_staff_task_assigned
 
-        assignee = resolve_routed_staff(application, task_type="form_review")
+        routed = resolve_routed_staff(application, task_type="form_review")
+        assignee = resolve_assignee_for_application(
+            application,
+            task_type="form_review",
+            roles=["case_processor", "reviewer", "ops_manager"],
+        )
+        assignment_source = "routing" if routed and assignee and routed.id == assignee.id else "auto"
 
         task = Task.objects.create(
             application=application,
@@ -283,7 +289,7 @@ def ensure_form_review_task(
             sla_hours=FORM_REVIEW_SLA_HOURS,
         )
         if assignee:
-            notify_staff_task_assigned(task, assignment_source="routing", staff=assignee)
+            notify_staff_task_assigned(task, assignment_source=assignment_source, staff=assignee)
 
         audit_logs = application.audit_logs if isinstance(application.audit_logs, list) else []
         audit_logs.append(

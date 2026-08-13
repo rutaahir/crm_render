@@ -134,10 +134,12 @@ from core.staff_case_access import (
 	STAFF_CASE_MANAGER_ROLES,
 	assigned_application_ids_for_staff,
 	filter_applications_for_staff,
+	filter_tasks_for_staff_case_owner,
 	normalize_staff_role,
 	staff_can_access_application,
 	staff_can_access_task,
 	staff_is_case_manager,
+	staff_requires_case_isolation,
 )
 from core.services.alert_service import get_critical_alerts_count, get_open_alerts_count
 from core.services.lead_service import notify_lead_converted
@@ -441,12 +443,6 @@ def _one_time_alert(
 	return alert
 
 
-def _is_case_locked_for_staff_edits(application: Application) -> bool:
-	status_normalized = (application.application_status or "").strip().lower()
-	stage_normalized = (application.current_stage or "").strip().lower()
-	return status_normalized in {"approved", "completed"} or stage_normalized in {"decision_received", "closed"}
-
-
 def _audit_log_contains_action(app: Application, action_name: str, marker: str = "") -> bool:
 	audit_logs = app.audit_logs if isinstance(getattr(app, "audit_logs", []), list) else []
 	for entry in audit_logs:
@@ -468,8 +464,34 @@ def _current_correction_marker(app: Application) -> str:
 	return "initial"
 
 
+def _build_service_upload_url(app: Application) -> str:
+	"""Deep-link customers to the correct service upload / resume page."""
+	service_type = (
+		getattr(getattr(app, "service", None), "service_type", "")
+		or getattr(app, "service_type", "")
+		or ""
+	).strip().lower().replace("-", "_").replace(" ", "_")
+	ref = (app.reference_number or "").strip()
+	case_key = (app.file_number or app.reference_number or "").strip()
+
+	if service_type.startswith("evisa") or "evisa" in service_type:
+		return f"/indian-e-visa/upload?case={quote(case_key)}"
+
+	# Passport renewal and catalog services resume inside document-audit with service context.
+	params: list[str] = []
+	if ref:
+		params.append(f"reference={quote(ref)}")
+		params.append("resume=1")
+	if service_type:
+		params.append(f"service={quote(service_type)}")
+	query = "&".join(params)
+	return f"/dashboard/document-audit?{query}" if query else "/dashboard/document-audit?start=1"
+
+
 def _payment_upload_link(application: Application) -> str:
-	frontend_base = getattr(settings, "FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
+	from core.email_branding import get_frontend_base_url
+
+	frontend_base = get_frontend_base_url()
 	return f"{frontend_base}{_build_service_upload_url(application)}"
 
 
@@ -513,16 +535,24 @@ def _send_payment_confirmed_upload_email(application: Application) -> None:
 	payment_id = (application.full_payment_id or "").strip() or "—"
 	paid_at = format_email_datetime(getattr(application, "payment_confirmed_at", None) or timezone.now())
 
+	is_express = _application_is_express(application)
+	plan_label = _fee_plan_email_label(application)
 	plain_lines = [
 		f"Hi {customer_name},",
 		"",
-		f"Your payment for {service_name} is confirmed. Thank you.",
+		(
+			f"Your Express payment for {service_name} is confirmed. Thank you."
+			if is_express
+			else f"Your payment for {service_name} is confirmed. Thank you."
+		),
 		"",
 		f"File number: {file_number}",
 		f"Reference: {reference}",
 		f"Service: {service_name}",
-		f"Service fee: {service_total_label}",
 	]
+	if plan_label:
+		plain_lines.append(f"Fee plan: {plan_label}")
+	plain_lines.append(f"Service fee: {service_total_label}")
 	if credit_label:
 		plain_lines.append(f"Assessment credit: -{credit_label}")
 	plain_lines.extend(
@@ -543,8 +573,10 @@ def _send_payment_confirmed_upload_email(application: Application) -> None:
 		("File number", file_number, True),
 		("Reference", reference, False),
 		("Service", service_name, False),
-		("Service fee", service_total_label, False),
 	]
+	if plan_label:
+		detail_rows.append(("Fee plan", plan_label, True))
+	detail_rows.append(("Service fee", service_total_label, False))
 	if credit_label:
 		detail_rows.append(("Assessment credit", f"-{credit_label}", False))
 	detail_rows.extend(
@@ -572,7 +604,7 @@ def _send_payment_confirmed_upload_email(application: Application) -> None:
 
 	body_html = f"""
 		<p>Hi {escape(customer_name)},</p>
-		<p>Your payment for <strong>{escape(service_name)}</strong> is confirmed. Thank you.</p>
+		<p>Your {"Express payment" if is_express else "payment"} for <strong>{escape(service_name)}</strong> is confirmed. Thank you.</p>
 		<table cellpadding="0" cellspacing="0" style="width:100%;margin:20px 0;border:1px solid #dce7f8;border-radius:12px;overflow:hidden;">
 		  {"".join(row_html)}
 		</table>
@@ -581,10 +613,10 @@ def _send_payment_confirmed_upload_email(application: Application) -> None:
 
 	_send_application_email(
 		application,
-		subject=f"FlyOCI — Payment confirmed · {file_number} · {amount_paid_label}",
+		subject=f"FlyOCI — {'Express payment' if is_express else 'Payment'} confirmed · {file_number} · {amount_paid_label}",
 		message=plain,
 		html_message=_render_email_html(
-			title="Payment Confirmed",
+			title="Express Payment Confirmed" if is_express else "Payment Confirmed",
 			body_html=body_html,
 			cta_label="Upload Documents",
 			cta_url=upload_link,
@@ -947,13 +979,25 @@ def _ensure_correction_escalation_task(application: Application, marker: str) ->
 
 def _application_is_express(application: Application) -> bool:
 	"""True for Express / Urgent fee plans — process as priority in the pipeline."""
-	code = str(getattr(application, "fee_plan_code", "") or "").strip().lower()
-	return (
-		code == "express"
-		or code.startswith("express")
-		or code == "urgent"
-		or code.startswith("urgent")
-	)
+	from core.evisa import plan_code_is_express
+
+	return plan_code_is_express(getattr(application, "fee_plan_code", "") or "")
+
+
+def _fee_plan_email_label(application: Application) -> str:
+	"""Human label for emails — Express stays Express even when stored as an overlay code."""
+	from core.evisa import plan_code_is_express, strip_express_overlay
+
+	code = (getattr(application, "fee_plan_code", None) or "").strip()
+	if not code:
+		return ""
+	if plan_code_is_express(code):
+		return "Express"
+	base = strip_express_overlay(code) or code
+	cleaned = base.replace("_", " ").replace("-", " ").strip()
+	if cleaned.lower() in {"standard", "default"}:
+		return "Standard"
+	return cleaned.title()
 
 
 def _notify_express_case_paid(application: Application) -> None:
@@ -983,12 +1027,62 @@ def _notify_express_case_paid(application: Application) -> None:
 	)
 
 
+def _application_has_uploaded_documents(application: Application) -> bool:
+	return (
+		Document.objects.filter(application=application)
+		.exclude(file_path__isnull=True)
+		.exclude(file_path="")
+		.exists()
+	)
+
+
+def _complete_open_tasks_matching(
+	application: Application,
+	*,
+	reason: str,
+	task_types: list[str] | None = None,
+	description_contains: str | None = None,
+) -> int:
+	qs = Task.objects.filter(application=application, status__in=["new", "in_progress", "blocked"])
+	if task_types:
+		qs = qs.filter(task_type__in=task_types)
+	if description_contains:
+		qs = qs.filter(description__icontains=description_contains)
+	now_ts = timezone.now()
+	count = 0
+	for task in qs:
+		notes = (task.completion_notes or "").strip()
+		task.completion_notes = f"{notes}\n{reason}".strip() if notes else reason
+		task.status = "completed"
+		task.completed_at = now_ts
+		task.updated_at = now_ts
+		task.save(update_fields=["completion_notes", "status", "completed_at", "updated_at"])
+		count += 1
+	return count
+
+
 def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 	is_paid = bool(getattr(application, "payment_confirmed", False)) or (
 		(getattr(application, "full_payment_status", "") or "").strip().lower() == "paid"
 	)
 	if not is_paid:
 		return
+
+	# Do not spawn Form Filling work on cases that already moved past that stage.
+	current_stage = (getattr(application, "current_stage", "") or "").strip().lower()
+	application_status = (getattr(application, "application_status", "") or "").strip().lower()
+	kanban = (getattr(application, "kanban_stage", "") or "").strip().upper()
+	if (
+		current_stage in {"submitted", "decision_received", "closed"}
+		or application_status in {"completed", "submitted", "dispatched", "rejected"}
+		or kanban in {"READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED"}
+	):
+		return
+
+	has_documents = _application_has_uploaded_documents(application)
+	has_open_review = ApplicationListCreateAPIView._has_open_tasks(
+		application, ("document_review", "audit")
+	)
 
 	# Keep continuity with existing case owner when present; otherwise routing / least-loaded.
 	from core.services.task_routing_service import resolve_assignee_for_application
@@ -997,7 +1091,7 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 		_resolve_case_ops_owner(application, include_fallback=False)
 		or resolve_assignee_for_application(
 			application,
-			task_type="form_filling",
+			task_type="form_filling" if has_documents and not has_open_review else "other",
 			roles=["case_processor", "reviewer", "ops_manager"],
 		)
 		or _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
@@ -1017,18 +1111,70 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 		else str(getattr(application, "full_payment_id", "") or timezone.now().isoformat())
 	)
 	is_express = _application_is_express(application)
-	# Express: shorter SLA + urgent priority so the board surfaces paid priority cases.
 	sla_hours = 12 if is_express else 24
 	processing_deadline = timezone.now() + timedelta(hours=sla_hours)
+
+	# Paid but no docs yet → Document Upload Pending (not Form Filling).
+	if not has_documents:
+		if kanban not in {"DOCUMENT_UPLOAD_PENDING", "READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED"}:
+			application.kanban_stage = "DOCUMENT_UPLOAD_PENDING"
+			application.save(update_fields=["kanban_stage", "updated_at"])
+		_complete_open_tasks_matching(
+			application,
+			reason="Auto-completed: form filling waits until customer uploads documents.",
+			task_types=["form_filling"],
+		)
+		await_task = _create_auto_case_task(
+			application=application,
+			unique_key=f"payment-await-docs:{application.id}:{payment_marker}",
+			assignee=assignee,
+			deadline=processing_deadline,
+			action_required=(
+				"EXPRESS / URGENT: Customer paid. Wait for document upload, then send reminder if needed."
+				if is_express
+				else "Payment confirmed. Wait for customer document upload before form filling."
+			),
+			task_type="other",
+			priority="urgent" if is_express else "high",
+			sla_hours=sla_hours,
+		)
+		if await_task and await_task.status != "blocked":
+			await_task.status = "blocked"
+			await_task.save(update_fields=["status", "updated_at"])
+		if is_express:
+			_notify_express_case_paid(application)
+		return
+
+	# Docs present but document review still open → stay in Review Pending (no Form Filling yet).
+	if has_open_review:
+		_complete_open_tasks_matching(
+			application,
+			reason="Auto-completed: form filling waits until document review is finished.",
+			task_types=["form_filling"],
+		)
+		if is_express:
+			_notify_express_case_paid(application)
+		return
+
+	# Docs ready and review clear → Form Filling work.
+	_complete_open_tasks_matching(
+		application,
+		reason="Auto-completed: customer documents received; moving to form filling.",
+		description_contains="[auto_task:payment-await-docs:",
+	)
+	if kanban in {"", "DOCUMENT_UPLOAD_PENDING", "PAYMENT_PENDING", "NEW_LEAD"}:
+		application.kanban_stage = "FORM_FILLING"
+		application.save(update_fields=["kanban_stage", "updated_at"])
+
 	_create_auto_case_task(
 		application=application,
 		unique_key=f"payment-processing:{application.id}:{payment_marker}",
 		assignee=assignee,
 		deadline=processing_deadline,
 		action_required=(
-			"EXPRESS / URGENT: Customer paid Express fee. Start processing immediately with priority handling."
+			"EXPRESS / URGENT: Customer paid Express fee. Documents ready — start form filling with priority."
 			if is_express
-			else "Payment is confirmed. Case is ready to process. Start processing workflow now."
+			else "Payment is confirmed and documents are ready. Start form filling now."
 		),
 		task_type="form_filling",
 		priority="urgent" if is_express else "high",
@@ -1307,27 +1453,47 @@ def _apply_audit_snapshot(application: Application) -> Application:
 	# Never rewrite amounts on already-paid cases.
 	paid_locked = bool(application.payment_confirmed or application.full_payment_status == "paid")
 	pricing_country = _application_pricing_country(application)
+	previous_amount_due = int(application.amount_due_pence or 0)
+	previous_plan = (application.fee_plan_code or "").strip()
 
 	# Keep unpaid applications aligned with assessment fee (0 = not offered).
 	# Prefer country override / selected service audit_fee; Fresh OCI may use document_audit fallback.
 	if not application.audit_fee_paid:
 		application.audit_fee_pence = _audit_fee_pence(application.service, pricing_country)
 
-	# While unpaid, resolve service total from origin option → country override → fee plan → Service.
+	# While unpaid, resolve service total from origin option → Express catalog → country override → fee plan.
+	# Express can be a catalog plan OR an overlay (`<base>__express`) when the service has no Express fee.
 	if not paid_locked and application.service_id:
 		from core.evisa import (
 			ORIGIN_OPTION_PLAN_PREFIX,
 			parse_origin_option_id_from_plan_code,
 			resolve_origin_visa_option,
+			plan_code_is_express,
+			strip_express_overlay,
+			with_express_overlay,
 		)
+
+		wanted_express = plan_code_is_express(application.fee_plan_code)
+		express_plan = (
+			application.service.fee_plans.filter(plan_code__iexact="express", is_active=True).first()
+			if wanted_express
+			else None
+		)
+		has_catalog_express = express_plan is not None
 
 		option_id = parse_origin_option_id_from_plan_code(application.fee_plan_code or "")
 		option = resolve_origin_visa_option(option_id)
 		if option is not None:
 			locked_pence = to_minor_units(option.fee, _audit_currency())
 			application.service_total_pence = locked_pence
-			if not application.fee_plan_code:
-				application.fee_plan_code = f"{ORIGIN_OPTION_PLAN_PREFIX}{option.id}"
+			base_code = f"{ORIGIN_OPTION_PLAN_PREFIX}{option.id}"
+			application.fee_plan_code = with_express_overlay(base_code) if wanted_express else base_code
+			application.fee_plan_fee_pence = locked_pence
+		elif wanted_express and express_plan is not None:
+			# Catalog Express has its own fee — do not replace it with country/standard pricing.
+			locked_pence = to_minor_units(express_plan.fee, _audit_currency())
+			application.service_total_pence = locked_pence
+			application.fee_plan_code = express_plan.plan_code
 			application.fee_plan_fee_pence = locked_pence
 		else:
 			offering = get_active_country_offering(application.service, pricing_country)
@@ -1335,20 +1501,28 @@ def _apply_audit_snapshot(application: Application) -> Application:
 				locked_major, _source = resolve_service_fee_major(application.service, pricing_country)
 				locked_pence = to_minor_units(locked_major, _audit_currency())
 				application.service_total_pence = locked_pence
-				if not application.fee_plan_code:
-					application.fee_plan_code = "standard"
+				base_code = strip_express_overlay(application.fee_plan_code or "") or "standard"
+				if base_code.lower() == "express":
+					base_code = "standard"
+				application.fee_plan_code = with_express_overlay(base_code) if wanted_express else base_code
 				application.fee_plan_fee_pence = locked_pence
 			else:
-				plan = resolve_fee_plan(application.service, application.fee_plan_code or None)
+				lookup_code = strip_express_overlay(application.fee_plan_code or "")
+				if lookup_code.lower() == "express" and not has_catalog_express:
+					lookup_code = "standard"
+				plan = resolve_fee_plan(application.service, lookup_code or None)
 				if plan is not None:
 					locked_pence = to_minor_units(plan.fee, _audit_currency())
 					application.service_total_pence = locked_pence
-					application.fee_plan_code = plan.plan_code
+					if wanted_express and not has_catalog_express:
+						application.fee_plan_code = with_express_overlay(plan.plan_code)
+					else:
+						application.fee_plan_code = plan.plan_code
 					application.fee_plan_fee_pence = locked_pence
 				else:
 					application.service_total_pence = to_minor_units(application.service.total_fee, _audit_currency())
-					if not application.fee_plan_code:
-						application.fee_plan_code = "standard"
+					base_code = strip_express_overlay(application.fee_plan_code or "") or "standard"
+					application.fee_plan_code = with_express_overlay(base_code) if wanted_express else base_code
 					application.fee_plan_fee_pence = application.service_total_pence
 
 	audit_credit_is_valid = False
@@ -1365,17 +1539,28 @@ def _apply_audit_snapshot(application: Application) -> Application:
 	else:
 		application.audit_credit_pence = 0
 	application.amount_due_pence = max(application.service_total_pence - application.audit_credit_pence, 0)
-	application.save(
-		update_fields=[
-			"audit_fee_pence",
-			"service_total_pence",
-			"audit_credit_pence",
-			"amount_due_pence",
-			"fee_plan_code",
-			"fee_plan_fee_pence",
-			"updated_at",
-		]
-	)
+	update_fields = [
+		"audit_fee_pence",
+		"service_total_pence",
+		"audit_credit_pence",
+		"amount_due_pence",
+		"fee_plan_code",
+		"fee_plan_fee_pence",
+		"updated_at",
+	]
+	# Drop a pending Stripe session if the amount or plan changed so checkout cannot reuse £88 for Express.
+	if (
+		not paid_locked
+		and (application.full_payment_status or "") == "created"
+		and (
+			int(application.amount_due_pence or 0) != previous_amount_due
+			or (application.fee_plan_code or "").strip() != previous_plan
+		)
+	):
+		application.full_payment_order_id = ""
+		application.full_payment_status = ""
+		update_fields.extend(["full_payment_order_id", "full_payment_status"])
+	application.save(update_fields=update_fields)
 	return application
 
 
@@ -1716,7 +1901,12 @@ def _application_status_label(application: Application) -> str:
 	return labels.get(status_key) or labels.get(stage_key) or (status_key or stage_key or "In progress").replace("_", " ").title()
 
 
-def _application_email_detail_rows(application: Application, *, extra_rows: list[tuple[str, str]] | None = None) -> list[tuple[str, str, bool]]:
+def _application_email_detail_rows(
+	application: Application,
+	*,
+	extra_rows: list[tuple[str, str]] | None = None,
+	include_amount_due: bool = True,
+) -> list[tuple[str, str, bool]]:
 	"""Shared application details for customer emails: service, refs, status, plan."""
 	from core.email_branding import format_email_money
 
@@ -1725,9 +1915,7 @@ def _application_email_detail_rows(application: Application, *, extra_rows: list
 	service_name = _application_service_label(application)
 	service_type_label = _application_service_type_label(application)
 	status_label = _application_status_label(application)
-	fee_plan = (getattr(application, "fee_plan_code", None) or "").strip()
-	if fee_plan:
-		fee_plan = fee_plan.replace("_", " ").replace("-", " ").title()
+	fee_plan = _fee_plan_email_label(application)
 
 	rows: list[tuple[str, str, bool]] = [
 		("Service", service_name, True),
@@ -1740,12 +1928,31 @@ def _application_email_detail_rows(application: Application, *, extra_rows: list
 		rows.append(("Fee plan", fee_plan, False))
 	rows.append(("Status", status_label, False))
 
+	currency = _audit_currency()
+	audit_fee_paid = bool(getattr(application, "audit_fee_paid", False))
+	full_paid = bool(
+		getattr(application, "payment_confirmed", False)
+		or getattr(application, "full_payment_status", "") == "paid"
+	)
+	audit_fee_pence = int(getattr(application, "audit_fee_pence", 0) or 0)
 	amount_due_pence = int(getattr(application, "amount_due_pence", 0) or 0)
-	if amount_due_pence > 0 and not (getattr(application, "payment_confirmed", False) or getattr(application, "full_payment_status", "") == "paid"):
+
+	# After assessment payment, show that fee as Paid (not a bare unpaid "Amount due").
+	if audit_fee_paid and audit_fee_pence > 0:
 		rows.append(
 			(
-				"Amount due",
-				format_email_money(to_major_units(amount_due_pence, _audit_currency()), currency=_audit_currency()),
+				"Assessment fee",
+				f"{format_email_money(to_major_units(audit_fee_pence, currency), currency=currency)} · Paid",
+				True,
+			)
+		)
+
+	if include_amount_due and amount_due_pence > 0 and not full_paid:
+		label = "Remaining balance" if audit_fee_paid else "Amount due"
+		rows.append(
+			(
+				label,
+				format_email_money(to_major_units(amount_due_pence, currency), currency=currency),
 				True,
 			)
 		)
@@ -1810,6 +2017,7 @@ def _send_step_confirmation_email(
 	cta_label: str = "",
 	cta_path: str = "/dashboard",
 	extra_rows: list[tuple[str, str]] | None = None,
+	include_amount_due: bool = True,
 ) -> None:
 	"""Customer confirmation after a completed application step — always includes service details."""
 	from core.email_branding import get_frontend_base_url
@@ -1817,7 +2025,11 @@ def _send_step_confirmation_email(
 	customer_name = _application_customer_name(application)
 	service_name = _application_service_label(application)
 	reference = (application.reference_number or "").strip() or "—"
-	detail_rows = _application_email_detail_rows(application, extra_rows=extra_rows)
+	detail_rows = _application_email_detail_rows(
+		application,
+		extra_rows=extra_rows,
+		include_amount_due=include_amount_due,
+	)
 	frontend_base = get_frontend_base_url()
 	cta_url = f"{frontend_base}{cta_path}" if cta_path.startswith("/") else cta_path
 	plain = (
@@ -1851,10 +2063,10 @@ def _send_application_created_email(application: Application) -> None:
 		step_title="Application Created",
 		step_body=(
 			f"Your {service_name} application has been created successfully. "
-			"You can continue from your dashboard to complete payment and upload documents."
+			"You can continue from the link below to complete payment and upload documents."
 		),
 		cta_label="Continue application",
-		cta_path="/dashboard",
+		cta_path=_build_service_upload_url(application),
 	)
 
 
@@ -1923,7 +2135,7 @@ def _send_payment_reminder_email(application: Application) -> None:
 		or (getattr(application.user, "email", "") or "there")
 	)
 	sent_at = format_email_datetime()
-	pay_url = f"{frontend_base}/dashboard"
+	pay_url = f"{frontend_base}{_build_service_upload_url(application)}"
 
 	plain = (
 		f"Hi {customer_name},\n\n"
@@ -1966,9 +2178,10 @@ def _send_upload_reminder_email(application: Application) -> None:
 	file_number = (application.file_number or application.reference_number or "").strip() or "—"
 	reference = (application.reference_number or "").strip() or "—"
 	sent_at = format_email_datetime()
-	upload_url = f"{frontend_base}/dashboard"
+	upload_url = f"{frontend_base}{_build_service_upload_url(application)}"
+	service_name = _application_service_label(application)
 	plain = (
-		"Payment confirmed. Please upload your required documents to continue.\n\n"
+		f"Payment confirmed for {service_name}. Please upload your required documents to continue.\n\n"
 		f"File number: {file_number}\n"
 		f"Reference: {reference}\n"
 		f"Reminder sent: {sent_at}\n\n"
@@ -1981,7 +2194,7 @@ def _send_upload_reminder_email(application: Application) -> None:
 		html_message=_render_email_html(
 			title="Upload Your Documents",
 			body_html=(
-				"<p>Payment confirmed. Please upload your required documents to continue.</p>"
+				f"<p>Payment confirmed for <strong>{escape(service_name)}</strong>. Please upload your required documents to continue.</p>"
 				f'<table cellpadding="0" cellspacing="0" style="width:100%;margin:20px 0;border:1px solid #dce7f8;border-radius:12px;overflow:hidden;">'
 				f'<tr><td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;width:42%;">File number</td><td style="padding:12px 16px;font-weight:700;color:#041020;">{escape(file_number)}</td></tr>'
 				f'<tr><td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;border-top:1px solid #e8f0f8;">Reference</td><td style="padding:12px 16px;font-weight:600;color:#041020;border-top:1px solid #e8f0f8;">{escape(reference)}</td></tr>'
@@ -2102,13 +2315,6 @@ def _append_audit_log(app: Application, action: str, actor: str, metadata: dict 
 		}
 	)
 	app.audit_logs = current_logs
-
-
-def _build_service_upload_url(app: Application) -> str:
-	service_type = (getattr(getattr(app, "service", None), "service_type", "") or "").strip().lower()
-	if service_type.startswith("evisa"):
-		return f"/indian-e-visa/upload?case={quote(app.file_number or app.reference_number)}"
-	return f"/dashboard/document-audit?reference={quote(app.reference_number)}&resume=1"
 
 
 def _normalize_flagged_documents(app: Application) -> list[dict]:
@@ -3600,30 +3806,49 @@ def _refresh_system_admin_alerts() -> None:
 	_resolve_stale_admin_alerts("correction:ops-critical:", active_correction_reminder_keys)
 
 	# High priority overdue tasks alert
-	high_priority_overdue = Task.objects.filter(
-		priority__in=["high", "urgent"],
-		deadline__isnull=False,
-		deadline__lt=now_ts,
-	).exclude(status="completed")
+	high_priority_overdue = (
+		Task.objects.filter(
+			priority__in=["high", "urgent"],
+			deadline__isnull=False,
+			deadline__lt=now_ts,
+		)
+		.exclude(status__in=["completed", "cancelled"])
+		.select_related("application")
+	)
 
 	high_priority_count = high_priority_overdue.count()
 	if high_priority_count > 0:
+		from core.services.sla_notification_service import required_action_for_task
+
 		examples = list(
-				high_priority_overdue.values(
-					"id", "priority", "task_type", "deadline", "application__reference_number"
-				)[:5]
-			)
+			high_priority_overdue.values(
+				"id", "priority", "task_type", "deadline", "application__reference_number"
+			)[:5]
+		)
+		actions = []
+		for task in high_priority_overdue[:5]:
+			actions.append(required_action_for_task(task))
+		unique_actions = list(dict.fromkeys(actions))
+		action_summary = ", ".join(unique_actions[:4]) if unique_actions else "Clear overdue high-priority work"
 		for ex in examples:
 			if ex.get("deadline"):
 				ex["deadline"] = ex["deadline"].isoformat()
 		_upsert_admin_alert(
 			key="tasks:high-priority-overdue",
 			alert_type="sla_breach",
-			severity="critical" if high_priority_count >= 3 else "high",
-			title="High priority tasks overdue",
-			message=f"{high_priority_count} high/urgent priority task(s) have passed their deadline.",
+			severity="super_critical" if high_priority_count >= 3 else "critical",
+			title=f"High priority overdue — {action_summary}",
+			message=(
+				f"{high_priority_count} high/urgent priority task(s) have passed their deadline. "
+				f"Required action: {action_summary}."
+			),
 			source_reference="tasks:high_priority",
-			metadata={"count": high_priority_count, "task_ids": examples},
+			metadata={
+				"count": high_priority_count,
+				"task_ids": examples,
+				"required_action": action_summary,
+				"required_actions": unique_actions,
+			},
 		)
 	else:
 		_resolve_stale_admin_alerts("tasks:", set())
@@ -4734,7 +4959,7 @@ class AdminAlertListAPIView(APIView):
 				"acknowledged": sum(1 for item in alerts_data if item.get("status") == "acknowledged"),
 				"critical": sum(
 					1 for item in alerts_data
-					if item.get("severity") in {"high", "critical"}
+					if item.get("severity") in {"high", "critical", "super_critical"}
 				),
 				"unread": unread_count,
 			},
@@ -6546,18 +6771,29 @@ class ApplicationListCreateAPIView(APIView):
 		)
 		persisted = cls.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
 		is_paid = cls._application_is_fully_paid(app)
+		current_stage = (app.current_stage or "").strip().lower()
+		application_status = (app.application_status or "").strip().lower()
 
 		# Paid applications: never keep Payment Pending (all services including passport/apostille).
 		if is_paid:
+			# Terminal backend state always wins over a stale persisted FORM_FILLING / REVIEW_PENDING.
+			if current_stage in {"closed", "decision_received"} or application_status in {
+				"completed",
+				"dispatched",
+			}:
+				return "DELIVERED"
+			if current_stage == "submitted" or application_status == "submitted":
+				return "DELIVERED" if persisted == "DELIVERED" else "SUBMITTED"
+			# No documents yet → Document Upload Pending (never Form Filling).
+			if not has_uploaded_documents:
+				return "DOCUMENT_UPLOAD_PENDING"
 			# Open document review must show as Review Pending — not Form Filling —
 			# so Pipeline matches Workload task reality.
 			if cls._has_open_tasks(app, ("document_review", "audit")):
 				return "REVIEW_PENDING"
 			if persisted in {"READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED", "REVIEW_PENDING", "FORM_FILLING"}:
 				return persisted
-			if persisted == "DOCUMENT_UPLOAD_PENDING" and not has_uploaded_documents:
-				return "DOCUMENT_UPLOAD_PENDING"
-			return "FORM_FILLING" if has_uploaded_documents else "DOCUMENT_UPLOAD_PENDING"
+			return "FORM_FILLING"
 
 		# Passport renewal rule: unpaid cases go to payment pending even before documents.
 		if is_passport_case and not has_uploaded_documents:
@@ -6569,9 +6805,6 @@ class ApplicationListCreateAPIView(APIView):
 			return cls.to_kanban_stage(app.current_stage, app)
 
 		if is_evisa_case:
-			current_stage = (app.current_stage or "").strip().lower()
-			application_status = (app.application_status or "").strip().lower()
-
 			# Preserve explicit forward moves in EVisa flow even when status remains reuploaded_pending_review.
 			if persisted in {"READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED"}:
 				return persisted
@@ -6648,6 +6881,7 @@ class ApplicationListCreateAPIView(APIView):
 			When(
 				Q(fee_plan_code__iexact="express")
 				| Q(fee_plan_code__istartswith="express")
+				| Q(fee_plan_code__iendswith="__express")
 				| Q(fee_plan_code__iexact="urgent")
 				| Q(fee_plan_code__istartswith="urgent"),
 				then=1,
@@ -6661,13 +6895,26 @@ class ApplicationListCreateAPIView(APIView):
 			distinct=True,
 		)
 		if self._is_staff_request(request):
+			# Continuously auto-assign any leftover unassigned queue (no button click).
+			# Managers see the full board; line staff only see cases they currently own.
+			try:
+				from core.services.task_assignment_service import (
+					auto_assign_unassigned_tasks,
+					count_unassigned_pending_tasks,
+				)
+
+				if count_unassigned_pending_tasks() > 0:
+					auto_assign_unassigned_tasks()
+			except Exception:
+				logger.exception("Silent auto-assign on applications list failed")
+
 			queryset = (
 				Application.objects.select_related("service", "user")
 				.prefetch_related(task_prefetch)
 				.annotate(express_rank=express_rank, pending_misc_charge_count=pending_misc_charge_count)
 				.order_by("-express_rank", "created_at")
 			)
-			# Case staff only see applications they are (or were) assigned on via tasks.
+			# Case staff only see applications they currently own (Overview assignee).
 			# Admin / ops keep the full pipeline board.
 			queryset = filter_applications_for_staff(queryset, request.user)
 		else:
@@ -6747,7 +6994,17 @@ class ApplicationCreateAPIView(APIView):
 			)
 
 		service_type = (service.service_type or "").strip().lower()
-		case_type = "apostille" if "apostille" in service_type else "oci"
+		if "apostille" in service_type:
+			case_type = "apostille"
+		elif service_type.startswith("evisa"):
+			case_type = "evisa"
+		elif "passport" in service_type:
+			case_type = "passport"
+		else:
+			case_type = "oci"
+
+		reference_number = generate_reference_number()
+		file_number = reference_number if case_type == "evisa" else None
 
 		applicant_name = str(request.data.get("applicant_name") or "").strip()
 		applicant_email = str(request.data.get("applicant_email") or "").strip()
@@ -6791,7 +7048,8 @@ class ApplicationCreateAPIView(APIView):
 			created_by=created_by_user,
 			service=service,
 			case_type=case_type,
-			reference_number=generate_reference_number(),
+			reference_number=reference_number,
+			file_number=file_number,
 			magic_link_token=uuid4().hex,
 			current_stage="registered",
 			application_status="draft",
@@ -6831,13 +7089,14 @@ class ApplicationDetailAPIView(APIView):
 	permission_classes = [permissions.IsAuthenticated]
 
 	def get_object(self, request, reference_number):
+		ref = str(reference_number or "").strip()
 		if isinstance(getattr(request, "user", None), StaffUser):
-			app = Application.objects.filter(reference_number=reference_number).select_related("service", "user").first()
+			app = Application.objects.filter(reference_number__iexact=ref).select_related("service", "user").first()
 			if app is None or not staff_can_access_application(request.user, app):
 				return None
 			return app
 		core_user = get_or_create_core_user(request.user)
-		return Application.objects.filter(customer_application_q(core_user), reference_number=reference_number).select_related("service", "user", "created_by").first()
+		return Application.objects.filter(customer_application_q(core_user), reference_number__iexact=ref).select_related("service", "user", "created_by").first()
 
 	def get(self, request, reference_number):
 		app = self.get_object(request, reference_number)
@@ -6893,15 +7152,64 @@ class ApplicationDetailAPIView(APIView):
 		denied = _deny_if_staff_lacks_application_access(request.user, app)
 		if denied:
 			return denied
-		if _is_case_locked_for_staff_edits(app):
-			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 
 		if "stage" not in request.data:
 			return api_error("stage is required.", error_code="VALIDATION_ERROR")
 
 		requested_stage = ApplicationListCreateAPIView.normalize_kanban_stage(request.data.get("stage", ""))
+		if requested_stage == "AUDIT_PENDING":
+			requested_stage = "ASSESSMENT_PENDING"
+		elif requested_stage == "AUDIT_COMPLETED":
+			requested_stage = "ASSESSMENT_COMPLETED"
+
+		stage_before = (app.current_stage or "").strip().lower()
+		status_before = (app.application_status or "").strip().lower()
+
+		next_backend_stage = ApplicationListCreateAPIView.to_backend_stage(requested_stage)
+		next_application_status = _application_status_from_stage(next_backend_stage)
+		if requested_stage == "READY_FOR_SUBMISSION":
+			next_backend_stage = "in_preparation"
+			next_application_status = "under_review"
+		elif requested_stage == "SUBMITTED":
+			next_backend_stage = "submitted"
+			next_application_status = "submitted"
+		elif requested_stage == "DELIVERED":
+			next_backend_stage = "closed"
+			next_application_status = "completed"
+
 		app.kanban_stage = requested_stage
-		app.save(update_fields=["kanban_stage", "updated_at"])
+		app.current_stage = next_backend_stage
+		app.application_status = next_application_status
+		app.save(update_fields=["kanban_stage", "current_stage", "application_status", "updated_at"])
+
+		try:
+			from core.services.task_completion_service import auto_complete_tasks_for_stage
+
+			auto_complete_tasks_for_stage(
+				app,
+				stage_after=(app.current_stage or "").strip().lower(),
+				status_after=(app.application_status or "").strip().lower(),
+				kanban_stage=requested_stage,
+				actor=request.user if isinstance(request.user, StaffUser) else None,
+			)
+		except Exception:
+			logger.exception("auto_complete_tasks_for_stage failed for %s", reference_number)
+
+		if stage_before != (app.current_stage or "").strip().lower() or status_before != (
+			app.application_status or ""
+		).strip().lower():
+			_append_audit_log(
+				app,
+				action="admin_stage_update",
+				actor=f"staff:{request.user.username}",
+				metadata={
+					"from_stage": stage_before,
+					"to_stage": app.current_stage,
+					"from_status": status_before,
+					"to_status": app.application_status,
+				},
+			)
+			app.save(update_fields=["audit_logs", "updated_at"])
 
 		response_data = ApplicationSerializer(app).data
 		response_data["stage"] = requested_stage
@@ -7038,8 +7346,6 @@ class ApplicationDetailByIdAPIView(APIView):
 		denied = _deny_if_staff_lacks_application_access(request.user, app)
 		if denied:
 			return denied
-		if _is_case_locked_for_staff_edits(app):
-			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 
 		updated_fields = ["updated_at"]
 		stage_before = (app.current_stage or "").strip().lower()
@@ -7050,13 +7356,6 @@ class ApplicationDetailByIdAPIView(APIView):
 			or ""
 		).strip().lower()
 		is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
-		is_terminal_rejected = (app.application_status or "").strip().lower() == "rejected" or (app.current_stage or "").strip().lower() == "closed"
-		if is_terminal_rejected:
-			return api_error(
-				"Rejected/closed applications are terminal and cannot be transitioned.",
-				error_code="INVALID_TRANSITION",
-				http_status=status.HTTP_400_BAD_REQUEST,
-			)
 
 		if "stage" in request.data:
 			requested_stage = ApplicationListCreateAPIView.normalize_kanban_stage(request.data.get("stage", ""))
@@ -7184,28 +7483,6 @@ class ApplicationDetailByIdAPIView(APIView):
 			requested_current_stage = str(request.data.get("current_stage", "")).strip().lower()
 			valid_current_stages = {choice[0] for choice in Application.STAGE_CHOICES}
 			if requested_current_stage and requested_current_stage in valid_current_stages:
-				allowed_transitions = {
-					"registered": {"audit_pending"},
-					"email_confirmed": {"audit_pending"},
-					"audit_pending": {"docs_received", "correction_requested"},
-					"docs_received": {"payment_pending", "audit_pending", "in_preparation"},
-					"payment_pending": {"in_preparation"},
-					"in_preparation": {"submitted", "closed"},
-					"submitted": {"decision_received", "closed"},
-					"decision_received": {"closed"},
-					"correction_requested": {"audit_pending", "closed"},
-					"paid": {"docs_received", "in_preparation", "submitted", "decision_received", "closed"},
-					"closed": set(),
-				}
-				current_stage_normalized = (app.current_stage or "").strip().lower()
-				if requested_current_stage != current_stage_normalized:
-					allowed_next = allowed_transitions.get(current_stage_normalized, set())
-					if requested_current_stage not in allowed_next:
-						return api_error(
-							f"Invalid transition from {current_stage_normalized or 'unknown'} to {requested_current_stage}.",
-							error_code="INVALID_TRANSITION",
-							http_status=status.HTTP_400_BAD_REQUEST,
-						)
 				app.current_stage = requested_current_stage
 				app.application_status = _application_status_from_stage(requested_current_stage)
 				updated_fields.extend(["current_stage", "application_status"])
@@ -7329,6 +7606,24 @@ class ApplicationDetailByIdAPIView(APIView):
 					correction_cause="staff_error",
 				)
 
+		# Keep Workload / My Cases in sync when Pipeline stage moves (incl. Delivered).
+		try:
+			from core.services.task_completion_service import auto_complete_tasks_for_stage
+
+			kanban_after = (
+				ApplicationListCreateAPIView.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
+				or ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
+			)
+			auto_complete_tasks_for_stage(
+				app,
+				stage_after=stage_after,
+				status_after=status_after,
+				kanban_stage=kanban_after,
+				actor=request.user if isinstance(request.user, StaffUser) else None,
+			)
+		except Exception:
+			logger.exception("auto_complete_tasks_for_stage failed for application %s", app.id)
+
 		response_data = ApplicationSerializer(app).data
 		response_data["stage"] = requested_stage if "stage" in request.data else ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 		return api_success("Application stage updated successfully.", response_data)
@@ -7388,8 +7683,6 @@ class AdminApplicationNotesAPIView(APIView):
 		denied = _deny_if_staff_lacks_application_access(request.user, application)
 		if denied:
 			return denied
-		if _is_case_locked_for_staff_edits(application):
-			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 		if application.audit_result != "green":
 			return api_error(
 				"Full service payment is only available after the document check is approved.",
@@ -7547,8 +7840,6 @@ class AdminDocumentStatusAPIView(APIView):
 		denied = _deny_if_staff_lacks_application_access(request.user, document.application)
 		if denied:
 			return denied
-		if _is_case_locked_for_staff_edits(document.application):
-			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 
 		verification_status = str(request.data.get("verification_status", "")).strip().lower()
 		verification_notes = str(request.data.get("verification_notes", "")).strip()
@@ -8146,15 +8437,40 @@ class DocumentAuditStartAPIView(APIView):
 	def post(self, request):
 		core_user = get_or_create_core_user(request.user)
 		application_id = request.data.get("application_id")
-		if not application_id:
-			return api_error("application_id is required.", error_code="VALIDATION_ERROR")
+		reference_number = str(request.data.get("reference_number") or "").strip()
+		if not application_id and not reference_number:
+			return api_error(
+				"application_id or reference_number is required.",
+				error_code="VALIDATION_ERROR",
+			)
 
-		application = Application.objects.select_related("service").filter(id=application_id).first()
+		# Match other customer endpoints: owner OR payer who started a co-applicant case.
+		queryset = Application.objects.select_related("service").filter(customer_application_q(core_user))
+		application = None
+		if application_id:
+			application = queryset.filter(id=application_id).first()
+		if not application and reference_number:
+			application = queryset.filter(reference_number__iexact=reference_number).first()
 
 		if not application:
+			# Distinguish missing vs forbidden so the UI can recover cleanly.
+			exists = False
+			if application_id:
+				exists = Application.objects.filter(id=application_id).exists()
+			elif reference_number:
+				exists = Application.objects.filter(reference_number__iexact=reference_number).exists()
+			if exists:
+				return api_error(
+					"You do not have access to this application.",
+					error_code="FORBIDDEN",
+					http_status=status.HTTP_403_FORBIDDEN,
+				)
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-		if application.user_id != core_user.id:
-			return api_error("You do not have access to this application.", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		answers = request.data.get("questionnaire_answers")
+		if isinstance(answers, dict) and answers:
+			from core.evisa import apply_questionnaire_travel_answers
+			apply_questionnaire_travel_answers(application, answers)
 
 		application = _apply_audit_snapshot(application)
 		audit_report = _get_audit_report(application)
@@ -8485,7 +8801,8 @@ class AuditPaymentVerifyAPIView(APIView):
 				"Upload your documents next so our team can review them."
 			),
 			cta_label="Upload documents",
-			cta_path="/dashboard",
+			cta_path=_build_service_upload_url(application),
+			include_amount_due=True,
 		)
 
 		payload = DocumentAuditSerializer(audit_report).data
@@ -8563,7 +8880,7 @@ class AuditSkipAPIView(APIView):
 				"Please complete your service payment, then upload your documents."
 			),
 			cta_label="Continue to payment",
-			cta_path="/dashboard",
+			cta_path=_build_service_upload_url(application),
 		)
 
 		return api_success("Audit skipped. Full payment can be made directly.", ApplicationSerializer(application).data)
@@ -8606,8 +8923,6 @@ class AuditResultAdminAPIView(APIView):
 			return api_error("Audit not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
 		application = audit_report.application
-		if _is_case_locked_for_staff_edits(application):
-			return api_error("Approved/completed applications are locked for staff edits.", error_code="CASE_LOCKED", http_status=status.HTTP_400_BAD_REQUEST)
 		previous_stage = application.current_stage
 		previous_status = application.application_status
 		normalized_flagged_documents: list[dict] = []
@@ -8850,7 +9165,6 @@ class AuditResultAdminAPIView(APIView):
 				detail_rows = _application_email_detail_rows(
 					application,
 					extra_rows=[
-						("Amount due", amount_due_label),
 						("Assessment credit", credit_label),
 					],
 				)
@@ -8961,27 +9275,48 @@ class FullPaymentCreateOrderAPIView(APIView):
 		requested_plan = str(validated_data.get("fee_plan_code") or "").strip()
 		paid_locked = bool(application.payment_confirmed or application.full_payment_status == "paid")
 		if requested_plan and not paid_locked:
+			from core.evisa import plan_code_is_express, strip_express_overlay, with_express_overlay
 			from core.fee_category_api import resolve_fee_plan
 
-			plan = resolve_fee_plan(application.service, requested_plan)
-			if plan is None:
-				return api_error(
-					{"fee_plan_code": ["Selected fee plan is not available for this service."]},
-					error_code="VALIDATION_ERROR",
-				)
+			requested_norm = requested_plan.lower()
+			exact_plan = None
+			if application.service_id:
+				exact_plan = application.service.fee_plans.filter(plan_code=requested_plan, is_active=True).first()
+				if exact_plan is None and requested_norm == "express":
+					exact_plan = application.service.fee_plans.filter(plan_code__iexact="express", is_active=True).first()
+
+			if exact_plan is not None:
+				next_plan_code = exact_plan.plan_code
+				plan_label = exact_plan.label
+			elif requested_norm == "express":
+				base = strip_express_overlay(application.fee_plan_code or "") or "standard"
+				if base.lower() == "express":
+					base = "standard"
+				next_plan_code = with_express_overlay(base)
+				plan_label = "Express"
+			else:
+				plan = resolve_fee_plan(application.service, requested_plan)
+				if plan is None:
+					return api_error(
+						{"fee_plan_code": ["Selected fee plan is not available for this service."]},
+						error_code="VALIDATION_ERROR",
+					)
+				next_plan_code = plan.plan_code
+				plan_label = plan.label
+
 			# Switching plan invalidates any pending Stripe session so amount stays correct.
-			if (application.fee_plan_code or "").strip() != plan.plan_code or application.full_payment_status == "created":
-				application.fee_plan_code = plan.plan_code
+			if (application.fee_plan_code or "").strip() != next_plan_code or application.full_payment_status == "created":
+				application.fee_plan_code = next_plan_code
 				application.fee_plan_fee_pence = None
 				application.service_total_pence = 0
 				application.full_payment_order_id = ""
 				application.full_payment_status = ""
-				if str(plan.plan_code or "").strip().lower() == "express":
+				if plan_code_is_express(next_plan_code):
 					_append_audit_log(
 						application,
 						action="express_plan_selected",
 						actor=f"customer:{core_user.email or core_user.id}",
-						metadata={"fee_plan_code": plan.plan_code, "fee_plan_label": plan.label},
+						metadata={"fee_plan_code": next_plan_code, "fee_plan_label": plan_label},
 					)
 				application.save(
 					update_fields=[
@@ -9025,19 +9360,22 @@ class FullPaymentCreateOrderAPIView(APIView):
 			}
 		else:
 			success_url, cancel_url = build_stripe_return_urls(
-				"/dashboard/payment",
+				"/dashboard/document-audit",
 				reference_number=validated_data["reference_number"],
-				extra_query={"payment_kind": "full"},
+				extra_query={"payment_kind": "full", "resume": "1"},
 			)
 			try:
+				is_express = _application_is_express(application)
 				order_data = create_stripe_checkout_session(
 					amount_minor=application.amount_due_pence,
 					currency=currency,
-					product_name="FlyOCI Service Payment",
+					product_name="FlyOCI Express Service Payment" if is_express else "FlyOCI Service Payment",
 					metadata={
 						"reference_number": validated_data["reference_number"],
 						"purpose": "full_service_payment",
 						"audit_credit_pence": str(application.audit_credit_pence),
+						"fee_plan_code": application.fee_plan_code or "",
+						"is_express": "1" if is_express else "0",
 					},
 					success_url=success_url,
 					cancel_url=cancel_url,
@@ -9093,28 +9431,85 @@ class FullPaymentSelectPlanAPIView(APIView):
 		if not requested_plan:
 			return api_error({"fee_plan_code": ["fee_plan_code is required."]}, error_code="VALIDATION_ERROR")
 
+		from core.evisa import (
+			parse_origin_option_id_from_plan_code,
+			origin_option_plan_code,
+			plan_code_is_express,
+			strip_express_overlay,
+			with_express_overlay,
+			resolve_origin_visa_option,
+		)
 		from core.fee_category_api import resolve_fee_plan
 
-		plan = resolve_fee_plan(application.service, requested_plan)
-		if plan is None:
+		requested_norm = requested_plan.lower()
+		exact_plan = None
+		if application.service_id:
+			exact_plan = application.service.fee_plans.filter(plan_code=requested_plan, is_active=True).first()
+			if exact_plan is None and requested_norm == "express":
+				exact_plan = application.service.fee_plans.filter(plan_code__iexact="express", is_active=True).first()
+
+		plan_label = requested_plan
+		if exact_plan is not None:
+			application.fee_plan_code = exact_plan.plan_code
+			application.fee_plan_fee_pence = None
+			application.service_total_pence = 0
+			plan_label = exact_plan.label
+		elif requested_norm == "express":
+			current = strip_express_overlay(application.fee_plan_code or "")
+			option_id = parse_origin_option_id_from_plan_code(current)
+			if option_id is None and getattr(application, "user", None):
+				from core.evisa import _parse_origin_option_id
+
+				option_id = _parse_origin_option_id(
+					(application.user.evisa_registration_snapshot or {}).get("origin_option_id")
+				)
+			if option_id and resolve_origin_visa_option(option_id) is not None:
+				application.fee_plan_code = with_express_overlay(origin_option_plan_code(option_id))
+			elif current:
+				application.fee_plan_code = with_express_overlay(current)
+			else:
+				application.fee_plan_code = "express"
+			plan_label = "Express Service"
+		elif requested_norm in {"standard", "default"} or requested_plan:
+			current = application.fee_plan_code or ""
+			if plan_code_is_express(current) and not exact_plan:
+				base = strip_express_overlay(current)
+				if base.lower() == "express":
+					plan = resolve_fee_plan(application.service, "standard")
+					application.fee_plan_code = (plan.plan_code if plan else "standard")
+					application.fee_plan_fee_pence = None
+					application.service_total_pence = 0
+					plan_label = plan.label if plan else "Standard"
+				else:
+					application.fee_plan_code = base or "standard"
+					plan_label = "Standard"
+			else:
+				plan = resolve_fee_plan(application.service, requested_plan)
+				if plan is None:
+					return api_error(
+						{"fee_plan_code": ["Selected fee plan is not available for this service."]},
+						error_code="VALIDATION_ERROR",
+					)
+				application.fee_plan_code = plan.plan_code
+				application.fee_plan_fee_pence = None
+				application.service_total_pence = 0
+				plan_label = plan.label
+		else:
 			return api_error(
 				{"fee_plan_code": ["Selected fee plan is not available for this service."]},
 				error_code="VALIDATION_ERROR",
 			)
 
-		application.fee_plan_code = plan.plan_code
-		application.fee_plan_fee_pence = None
-		application.service_total_pence = 0
 		# Invalidate pending checkout if amount will change
 		if application.full_payment_status == "created":
 			application.full_payment_order_id = ""
 			application.full_payment_status = ""
-		if str(plan.plan_code or "").strip().lower() == "express":
+		if plan_code_is_express(application.fee_plan_code):
 			_append_audit_log(
 				application,
 				action="express_plan_selected",
 				actor=f"customer:{core_user.email or core_user.id}",
-				metadata={"fee_plan_code": plan.plan_code, "fee_plan_label": plan.label},
+				metadata={"fee_plan_code": application.fee_plan_code, "fee_plan_label": plan_label},
 			)
 		application.save(
 			update_fields=[
@@ -9134,7 +9529,7 @@ class FullPaymentSelectPlanAPIView(APIView):
 			{
 				"reference_number": application.reference_number,
 				"fee_plan_code": application.fee_plan_code,
-				"fee_plan_label": plan.label,
+				"fee_plan_label": plan_label,
 				"is_express": _application_is_express(application),
 				"service_total_pence": application.service_total_pence,
 				"audit_credit_pence": application.audit_credit_pence,
@@ -9171,21 +9566,58 @@ class TaskListAPIView(APIView):
 		tasks = (
 			Task.objects
 			.select_related('application', 'application__user', 'application__service', 'assigned_staff')
-			.annotate(priority_rank=PRIORITY_RANK)
-			.order_by('-priority_rank', 'deadline')
+			.annotate(
+				priority_rank=PRIORITY_RANK,
+				express_rank=Case(
+					When(
+						Q(application__fee_plan_code__iexact="express")
+						| Q(application__fee_plan_code__istartswith="express")
+						| Q(application__fee_plan_code__iendswith="__express")
+						| Q(application__fee_plan_code__iexact="urgent")
+						| Q(application__fee_plan_code__istartswith="urgent"),
+						then=1,
+					),
+					default=0,
+					output_field=IntegerField(),
+				),
+			)
+			.order_by('-express_rank', '-priority_rank', 'deadline')
 		)
 
 		# Non managers may only list their own assigned tasks.
+		# Line staff: also hide leftover tasks on cases currently owned by someone else
+		# (same primary-assignee rule as Overview "Assigned staff").
 		actor = request.user if isinstance(request.user, StaffUser) else None
+		if actor and normalize_staff_role(actor) in STAFF_CASE_MANAGER_ROLES:
+			try:
+				from core.services.task_assignment_service import (
+					auto_assign_unassigned_tasks,
+					count_unassigned_pending_tasks,
+				)
+
+				if count_unassigned_pending_tasks() > 0:
+					auto_assign_unassigned_tasks()
+			except Exception:
+				logger.exception("Silent auto-assign on task list failed")
 		if actor and normalize_staff_role(actor) not in STAFF_CASE_MANAGER_ROLES:
-			tasks = tasks.filter(assigned_staff_id=actor.id)
+			if staff_requires_case_isolation(actor):
+				tasks = filter_tasks_for_staff_case_owner(tasks, actor)
+			else:
+				tasks = tasks.filter(assigned_staff_id=actor.id)
 		elif assigned_staff_id:
 			tasks = tasks.filter(assigned_staff_id=assigned_staff_id)
 		if status_filter:
 			tasks = tasks.filter(status=status_filter)
 
 		tasks = tasks[:limit]
-		serializer = TaskListSerializer(tasks, many=True)
+		task_list = list(tasks)
+		try:
+			from core.services.task_completion_service import sync_obsolete_open_tasks
+
+			sync_obsolete_open_tasks(tasks=task_list)
+		except Exception:
+			logger.exception("sync_obsolete_open_tasks failed on task list")
+		serializer = TaskListSerializer(task_list, many=True)
 		return api_success("Tasks retrieved successfully.", serializer.data)
 
 
@@ -9277,13 +9709,25 @@ class TaskDetailAPIView(APIView):
 				and task.application_id
 			):
 				try:
-					_ensure_payment_confirmed_processing_task(task.application)
 					app = task.application
+					current_stage = (getattr(app, "current_stage", "") or "").strip().lower()
+					app_status = (getattr(app, "application_status", "") or "").strip().lower()
+					persisted = ApplicationListCreateAPIView.normalize_persisted_kanban_stage(
+						getattr(app, "kanban_stage", "") or ""
+					)
+					already_advanced = (
+						persisted in {"READY_FOR_SUBMISSION", "SUBMITTED", "DELIVERED"}
+						or current_stage in {"submitted", "decision_received", "closed"}
+						or app_status in {"completed", "submitted", "dispatched"}
+					)
+					if not already_advanced:
+						_ensure_payment_confirmed_processing_task(app)
 					if ApplicationListCreateAPIView._application_is_fully_paid(app):
 						still_has_open_review = ApplicationListCreateAPIView._has_open_tasks(
 							app, ("document_review", "audit")
 						)
-						if not still_has_open_review:
+						# Never drag a submitted/delivered case back to Form Filling.
+						if not still_has_open_review and not already_advanced:
 							app.kanban_stage = "FORM_FILLING"
 							app.save(update_fields=["kanban_stage", "updated_at"])
 				except Exception:
@@ -9709,10 +10153,11 @@ class CartFullPaymentCreateOrderAPIView(APIView):
 				or getattr(app, "service_type", None)
 				or "Service"
 			)
+			plan_tag = " · Express" if _application_is_express(app) else ""
 			line_items.append(
 				{
 					"reference_number": app.reference_number,
-					"label": f"{service_label} ({app.reference_number})",
+					"label": f"{service_label}{plan_tag} ({app.reference_number})",
 					"amount_pence": amount,
 				}
 			)
@@ -9731,15 +10176,21 @@ class CartFullPaymentCreateOrderAPIView(APIView):
 			extra_query={"payment_kind": "cart_full", "resume": "1"},
 		)
 		refs_csv = ",".join(reference_numbers)
+		any_express = any(_application_is_express(app) for app in ordered_apps)
 		try:
 			order_data = create_stripe_checkout_session(
 				amount_minor=total_pence,
 				currency=currency,
-				product_name=f"FlyOCI Order ({len(line_items)} application{'s' if len(line_items) != 1 else ''})",
+				product_name=(
+					f"FlyOCI Express Order ({len(line_items)} application{'s' if len(line_items) != 1 else ''})"
+					if any_express
+					else f"FlyOCI Order ({len(line_items)} application{'s' if len(line_items) != 1 else ''})"
+				),
 				metadata={
 					"reference_number": primary_ref,
 					"reference_numbers": refs_csv,
 					"purpose": "cart_full_service_payment",
+					"is_express": "1" if any_express else "0",
 				},
 				success_url=success_url,
 				cancel_url=cancel_url,
@@ -10139,7 +10590,8 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 		application.quote_status = "PAID"
 		application.current_stage = "in_preparation"
 		application.application_status = "paid"
-		application.kanban_stage = "FORM_FILLING"
+		# Resolve from docs — do not force Form Filling when upload is still pending.
+		application.kanban_stage = None
 		application.amount_due_pence = 0
 		ActivityLog.objects.create(
 			user=core_user,

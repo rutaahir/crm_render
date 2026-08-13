@@ -15,13 +15,9 @@ EXCLUDED_LEAVE_TYPES = ("full_day", "sick")
 def application_is_express(application: Application | None) -> bool:
     if application is None:
         return False
-    code = str(getattr(application, "fee_plan_code", "") or "").strip().lower()
-    return (
-        code == "express"
-        or code.startswith("express")
-        or code == "urgent"
-        or code.startswith("urgent")
-    )
+    from core.evisa import plan_code_is_express
+
+    return plan_code_is_express(getattr(application, "fee_plan_code", "") or "")
 
 
 def _staff_ids_on_excluded_leave(for_date: date | None = None):

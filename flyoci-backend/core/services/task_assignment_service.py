@@ -109,6 +109,44 @@ def count_unassigned_pending_tasks() -> int:
     return _unassigned_pending_queryset().count()
 
 
+def assign_task_if_unassigned(task: Task, *, for_date: date | None = None) -> StaffUser | None:
+    """
+    Immediately assign one pending unassigned task (routing pin → least-loaded).
+    Used so cases never sit unassigned waiting for the Workload Auto-assign button.
+    """
+    if task is None:
+        return None
+    if str(getattr(task, "status", "") or "").strip().lower() not in PENDING_STATUSES:
+        return None
+    if getattr(task, "assigned_staff_id", None):
+        current = getattr(task, "assigned_staff", None)
+        if current and getattr(current, "is_active", False) and str(getattr(current, "access_scope", "") or "") != "easyfly_only":
+            return current
+
+    application = getattr(task, "application", None)
+    if application is None and getattr(task, "application_id", None):
+        from core.models import Application
+
+        application = Application.objects.select_related("service", "service__category").filter(id=task.application_id).first()
+
+    assignee = resolve_routed_staff(
+        application,
+        task_type=getattr(task, "task_type", None),
+        for_date=for_date,
+    )
+    assignment_source = "routing"
+    if assignee is None:
+        assignee = get_least_loaded_staff(for_date=for_date)
+        assignment_source = "auto"
+    if assignee is None:
+        return None
+
+    task.assigned_staff = assignee
+    task.save(update_fields=["assigned_staff", "updated_at"])
+    notify_staff_task_assigned(task, assignment_source=assignment_source, staff=assignee)
+    return assignee
+
+
 def auto_assign_unassigned_tasks(
     roles=None,
     *,

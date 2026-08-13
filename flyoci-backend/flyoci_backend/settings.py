@@ -90,7 +90,7 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt.token_blacklist",
     "django_filters",
     "django_extensions",
-    "core",
+    "core.apps.CoreConfig",
 ]
 
 MIDDLEWARE = [

@@ -27,6 +27,7 @@ def _express_fee_plan_q() -> Q:
     return (
         Q(application__fee_plan_code__iexact="express")
         | Q(application__fee_plan_code__istartswith="express")
+        | Q(application__fee_plan_code__iendswith="__express")
         | Q(application__fee_plan_code__iexact="urgent")
         | Q(application__fee_plan_code__istartswith="urgent")
     )

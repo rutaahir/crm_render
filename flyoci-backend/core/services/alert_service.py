@@ -15,7 +15,7 @@ def get_open_alerts_count() -> int:
 def get_critical_alerts_count() -> int:
     """Count active high/critical priority alerts that are not closed."""
     return (
-        AdminAlert.objects.filter(Q(severity__in=["high", "critical"]))
+        AdminAlert.objects.filter(Q(severity__in=["high", "critical", "super_critical"]))
         .exclude(status__in=["dismissed", "resolved"])
         .count()
     )

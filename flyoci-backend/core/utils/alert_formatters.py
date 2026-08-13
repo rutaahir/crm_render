@@ -380,6 +380,15 @@ def humanize(stage_string: Any) -> str:
     return " ".join(word.capitalize() for word in normalized.split())
 
 
+def overdue_stage_label(stage: Any) -> str:
+    value = _safe_lower(stage)
+    if value == "super_critical":
+        return "Super Critical"
+    if value == "critical":
+        return "Critical"
+    return "Overdue"
+
+
 def get_alert_type_label(action_type: Any) -> str:
     """Map technical action types to user-friendly labels."""
     return ALERT_TYPE_LABEL_MAP.get(_safe_lower(action_type), "System Activity")
@@ -442,9 +451,28 @@ def _format_sla_breach_message(
     if breach_kind == "task_deadline":
         overdue_hours = metadata.get("overdue_hours")
         overdue_label = f"{overdue_hours}h overdue" if overdue_hours not in (None, "") else "overdue"
+        required_action = _safe_text(metadata.get("required_action"))
+        overdue_lbl = overdue_stage_label(metadata.get("overdue_stage"))
         if concise:
-            return _task_file_notification_line(metadata, ref, suffix=f" — {overdue_label}")
-        return f"{_task_file_notification_line(metadata, ref)}. Deadline passed ({overdue_label})."
+            if required_action:
+                return f"{overdue_lbl}: {required_action} — {ref} ({overdue_label})"
+            return _task_file_notification_line(metadata, ref, suffix=f" — {overdue_lbl} {overdue_label}")
+        return (
+            f"{overdue_lbl}: {required_action or 'Review overdue case'} for "
+            f"{_task_file_notification_line(metadata, ref)}. Deadline passed ({overdue_label})."
+        )
+
+    if breach_kind == "staff_overdue":
+        staff_name = _safe_text(metadata.get("staff_name")) or "Staff"
+        count = metadata.get("overdue_count") or 1
+        required_action = _safe_text(metadata.get("required_action"))
+        overdue_lbl = overdue_stage_label(metadata.get("overdue_stage"))
+        if concise:
+            return f"{overdue_lbl}: {staff_name} — {required_action or f'{count} overdue case(s)'}"
+        return (
+            f"{overdue_lbl}: {staff_name} has {count} overdue case(s). "
+            f"Required action: {required_action or 'Clear overdue tasks'}."
+        )
 
     if breach_kind == "stage_aging":
         label = stage_alert or stage or "Stage"
@@ -473,8 +501,20 @@ def _format_sla_breach_message(
 
     if metadata.get("count"):
         count = metadata.get("count")
+        actions = metadata.get("required_actions") or metadata.get("required_action")
+        action_text = ""
+        if isinstance(actions, list) and actions:
+            action_text = ", ".join(str(item) for item in actions[:3])
+        elif actions:
+            action_text = str(actions)
         if concise:
-            return f"High-priority tasks overdue — {count} task(s)"
+            return (
+                f"High-priority overdue — {action_text}"
+                if action_text
+                else f"High-priority tasks overdue — {count} task(s)"
+            )
+        if action_text:
+            return f"{count} high/urgent task(s) passed their deadline. Required action: {action_text}."
         return f"{count} high/urgent task(s) passed their deadline."
 
     if title:

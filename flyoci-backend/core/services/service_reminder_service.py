@@ -108,6 +108,14 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
     subject = _apply_placeholders(reminder.email_subject, values)
     plain = _apply_placeholders(reminder.email_body, values)
 
+    # Deep-link to the correct service upload / resume page (not generic dashboard).
+    try:
+        from core.views import _build_service_upload_url
+
+        cta_url = f"{get_frontend_base_url()}{_build_service_upload_url(application)}"
+    except Exception:
+        cta_url = f"{get_frontend_base_url()}/dashboard"
+
     # Always append structured details so amount / file number / time are present
     # even when the admin template forgot the placeholders.
     details_plain = (
@@ -115,7 +123,7 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
         f"Reference: {values['reference_number']}\n"
         f"Amount due: {values['amount_due']}\n"
         f"Sent: {values['sent_at']}\n"
-        f"Dashboard: {get_frontend_base_url()}/dashboard\n"
+        f"Continue: {cta_url}\n"
     )
     if "{amount_due}" not in (reminder.email_body or "") and "{file_number}" not in (reminder.email_body or ""):
         plain = f"{plain.rstrip()}{details_plain}"
@@ -123,8 +131,8 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
     html = render_email_html(
         subject,
         f"{_body_to_html(_apply_placeholders(reminder.email_body, values))}{_details_card_html(values)}",
-        cta_label="Open dashboard",
-        cta_url=f"{get_frontend_base_url()}/dashboard",
+        cta_label="Upload / continue",
+        cta_url=cta_url,
     )
 
     try:
