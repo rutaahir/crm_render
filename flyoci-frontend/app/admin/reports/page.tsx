@@ -41,7 +41,7 @@ import { useAdminAuth } from "@/context/AdminAuthContext";
 import { useAdminModuleAccess } from "@/hooks/useAdminModuleAccess";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
 
-type ReportPeriod = "today" | "week" | "month" | "all";
+type ReportPeriod = "today" | "week" | "month" | "last_month" | "last_year" | "custom" | "all";
 type ReportType =
   | "revenue"
   | "leads"
@@ -127,10 +127,29 @@ function startOfToday() {
   return d;
 }
 
+function endOfToday() {
+  const d = new Date();
+  d.setHours(23, 59, 59, 999);
+  return d;
+}
+
 function daysAgo(n: number) {
   const d = startOfToday();
   d.setDate(d.getDate() - n);
   return d;
+}
+
+function toDateInput(date: Date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function parseDateInput(value: string, atEnd = false) {
+  if (!value) return null;
+  const date = new Date(`${value}T${atEnd ? "23:59:59.999" : "00:00:00"}`);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 function appCreatedAt(app: AdminApplication) {
@@ -140,12 +159,62 @@ function appCreatedAt(app: AdminApplication) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function inPeriod(date: Date | null, period: ReportPeriod) {
+type PeriodBounds = { start: Date | null; end: Date | null };
+
+function getPeriodBounds(period: ReportPeriod, customFrom: string, customTo: string): PeriodBounds {
+  const now = new Date();
+  if (period === "all") return { start: null, end: null };
+  if (period === "today") return { start: startOfToday(), end: endOfToday() };
+  if (period === "week") return { start: daysAgo(6), end: endOfToday() };
+  if (period === "month") return { start: daysAgo(29), end: endOfToday() };
+  if (period === "last_month") {
+    const firstThisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = new Date(firstThisMonth.getTime() - 1);
+    const start = new Date(end.getFullYear(), end.getMonth(), 1);
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+    return { start, end };
+  }
+  if (period === "last_year") {
+    const year = now.getFullYear() - 1;
+    return {
+      start: new Date(year, 0, 1),
+      end: new Date(year, 11, 31, 23, 59, 59, 999),
+    };
+  }
+  let start = parseDateInput(customFrom, false);
+  let end = parseDateInput(customTo, true);
+  if (start && end && start > end) {
+    const swap = start;
+    start = parseDateInput(customTo, false);
+    end = new Date(swap);
+    end.setHours(23, 59, 59, 999);
+  }
+  return { start: start || daysAgo(29), end: end || endOfToday() };
+}
+
+function inPeriod(date: Date | null, period: ReportPeriod, bounds: PeriodBounds) {
   if (!date) return period === "all";
   if (period === "all") return true;
-  if (period === "today") return date >= startOfToday();
-  if (period === "week") return date >= daysAgo(6);
-  return date >= daysAgo(29);
+  if (bounds.start && date < bounds.start) return false;
+  if (bounds.end && date > bounds.end) return false;
+  return true;
+}
+
+function inCalendarToday(date: Date | null) {
+  return Boolean(date && date >= startOfToday());
+}
+
+function truncateTick(value: unknown, max = 10) {
+  const text = String(value ?? "");
+  return text.length > max ? `${text.slice(0, Math.max(1, max - 1))}…` : text;
+}
+
+function moneyTick(value: unknown) {
+  const amount = Number(value || 0);
+  if (Math.abs(amount) >= 100000) return `${Math.round(amount / 1000)}k`;
+  if (Math.abs(amount) >= 1000) return `${(amount / 1000).toFixed(amount % 1000 === 0 ? 0 : 1)}k`;
+  return String(Math.round(amount));
 }
 
 function isPaidApplication(app: AdminApplication) {
@@ -194,52 +263,95 @@ function monthKey(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function periodDayCount(period: ReportPeriod) {
-  if (period === "today") return 1;
-  if (period === "week") return 7;
-  if (period === "month") return 30;
-  return 30;
+function eachDay(start: Date, end: Date) {
+  const days: Date[] = [];
+  const cursor = new Date(start);
+  cursor.setHours(0, 0, 0, 0);
+  const last = new Date(end);
+  last.setHours(0, 0, 0, 0);
+  const maxDays = 800;
+  while (cursor <= last && days.length < maxDays) {
+    days.push(new Date(cursor));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return days;
 }
 
-function buildDailyRevenueSeries(apps: AdminApplication[], period: ReportPeriod) {
-  const days = period === "all" ? 30 : periodDayCount(period);
-  const labels: string[] = [];
+function weekStartKey(date: Date) {
+  const week = new Date(date);
+  week.setHours(0, 0, 0, 0);
+  const weekday = week.getDay();
+  week.setDate(week.getDate() - (weekday === 0 ? 6 : weekday - 1));
+  return dayKey(week);
+}
+
+function monthLabel(key: string) {
+  const [year, month] = key.split("-");
+  return new Date(Number(year), Number(month) - 1, 1).toLocaleString(undefined, {
+    month: "short",
+    year: "2-digit",
+  });
+}
+
+function buildDailyRevenueSeries(apps: AdminApplication[], bounds: PeriodBounds) {
+  const end = bounds.end ? new Date(bounds.end) : new Date();
+  const start = bounds.start ? new Date(bounds.start) : daysAgo(29);
+  const days = eachDay(start, end);
+  const span = Math.max(days.length, 1);
+  const bucket: "day" | "week" | "month" = span > 180 ? "month" : span > 45 ? "week" : "day";
+
+  const bucketOf = (date: Date) => {
+    if (bucket === "month") return monthKey(date);
+    if (bucket === "week") return weekStartKey(date);
+    return dayKey(date);
+  };
+  const labelOf = (key: string) => {
+    if (bucket === "month") return monthLabel(key);
+    return key.slice(5);
+  };
+
   const map = new Map<string, number>();
-  for (let i = days - 1; i >= 0; i -= 1) {
-    const d = daysAgo(i);
-    const key = dayKey(d);
-    labels.push(key.slice(5)); // MM-DD
-    map.set(key, 0);
+  for (const day of days) {
+    const key = bucketOf(day);
+    if (!map.has(key)) map.set(key, 0);
   }
   for (const app of apps) {
     const created = appCreatedAt(app);
     if (!created || !isPaidApplication(app)) continue;
-    const key = dayKey(created);
+    const key = bucketOf(created);
     if (!map.has(key)) continue;
     map.set(key, (map.get(key) || 0) + appPaidGbp(app));
   }
-  const rows = Array.from(map.entries()).map(([key, actual], index) => {
-    const window = labels.slice(Math.max(0, index - 2), index + 1);
-    const keys = Array.from(map.keys()).slice(Math.max(0, index - 2), index + 1);
+  const keys = Array.from(map.keys());
+  return keys.map((key, index) => {
+    const windowKeys = keys.slice(Math.max(0, index - 2), index + 1);
     const expected =
-      keys.length > 0 ? keys.reduce((sum, k) => sum + (map.get(k) || 0), 0) / keys.length : 0;
+      windowKeys.length > 0 ? windowKeys.reduce((sum, item) => sum + (map.get(item) || 0), 0) / windowKeys.length : 0;
     return {
-      day: key.slice(5),
-      actual: Number(actual.toFixed(2)),
+      day: labelOf(key),
+      fullDay: key,
+      actual: Number((map.get(key) || 0).toFixed(2)),
       expected: Number(expected.toFixed(2)),
-      _window: window,
     };
   });
-  return rows;
 }
 
-function buildMonthlyRevenueSeries(apps: AdminApplication[]) {
+function buildMonthlyRevenueSeries(apps: AdminApplication[], bounds: PeriodBounds) {
   const map = new Map<string, number>();
-  for (let i = 5; i >= 0; i -= 1) {
-    const d = new Date();
-    d.setDate(1);
-    d.setMonth(d.getMonth() - i);
-    map.set(monthKey(d), 0);
+  if (bounds.start && bounds.end) {
+    const cursor = new Date(bounds.start.getFullYear(), bounds.start.getMonth(), 1);
+    const last = new Date(bounds.end.getFullYear(), bounds.end.getMonth(), 1);
+    while (cursor <= last) {
+      map.set(monthKey(cursor), 0);
+      cursor.setMonth(cursor.getMonth() + 1);
+    }
+  } else {
+    for (let i = 11; i >= 0; i -= 1) {
+      const month = new Date();
+      month.setDate(1);
+      month.setMonth(month.getMonth() - i);
+      map.set(monthKey(month), 0);
+    }
   }
   for (const app of apps) {
     const created = appCreatedAt(app);
@@ -249,7 +361,7 @@ function buildMonthlyRevenueSeries(apps: AdminApplication[]) {
     map.set(key, (map.get(key) || 0) + appPaidGbp(app));
   }
   return Array.from(map.entries()).map(([month, revenue]) => ({
-    month: month.slice(5),
+    month: monthLabel(month),
     revenue: Number(revenue.toFixed(2)),
     fullMonth: month,
   }));
@@ -324,7 +436,7 @@ function ChartBox({
   children: ReactNode;
 }) {
   return (
-    <div className={`rounded-[10px] border border-[#E5EAF0] bg-white p-3 overflow-hidden ${className}`}>
+    <div className={`rounded-[10px] border border-[#E5EAF0] bg-white p-3 ${className}`}>
       <p className="mb-2 truncate text-sm font-semibold text-[#102A43]">{title}</p>
       <div className="relative w-full min-w-0" style={{ height }}>
         {children}
@@ -333,7 +445,14 @@ function ChartBox({
   );
 }
 
-const CHART_MARGIN = { top: 12, right: 16, left: 4, bottom: 8 };
+const CHART_MARGIN = { top: 12, right: 16, left: 8, bottom: 8 };
+const CATEGORY_X_AXIS = {
+  interval: 0 as const,
+  angle: -35,
+  textAnchor: "end" as const,
+  height: 62,
+  tick: { fill: "#486581", fontSize: 10 },
+};
 const TOOLTIP_STYLE = { background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" };
 const TICK_STYLE = { fill: "#486581", fontSize: 11 };
 
@@ -350,6 +469,8 @@ export default function ReportsPage() {
     REPORT_OPTIONS.some((o) => o.id === initialType) ? initialType : "revenue",
   );
   const [period, setPeriod] = useState<ReportPeriod>("month");
+  const [customFrom, setCustomFrom] = useState(() => toDateInput(daysAgo(29)));
+  const [customTo, setCustomTo] = useState(() => toDateInput(new Date()));
   const [serviceFilter, setServiceFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [kpiFilter, setKpiFilter] = useState<string | null>(null);
@@ -384,31 +505,18 @@ export default function ReportsPage() {
     if (!canViewReports) return;
     setLoading(true);
     try {
-      const end = new Date();
-      const start = new Date();
-      start.setDate(end.getDate() - 29);
-      const to = end.toISOString().slice(0, 10);
-      const from = start.toISOString().slice(0, 10);
-
       const [overview, apps] = await Promise.all([
         getAdminDashboardOverview(),
         listAdminApplications(),
       ]);
       setDashboardData(overview);
       setApplications(apps);
-
-      if (canViewStaffAccuracy) {
-        const accuracyPayload = await getStaffAccuracyAll(from, to);
-        setAccuracyRows(accuracyPayload.results || []);
-      } else {
-        setAccuracyRows([]);
-      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to load reports data.");
     } finally {
       setLoading(false);
     }
-  }, [canViewReports, canViewStaffAccuracy]);
+  }, [canViewReports]);
 
   useEffect(() => {
     void loadReports();
@@ -428,17 +536,34 @@ export default function ReportsPage() {
     [applications],
   );
 
+  const periodBounds = useMemo(
+    () => getPeriodBounds(period, customFrom, customTo),
+    [period, customFrom, customTo],
+  );
+
+  useEffect(() => {
+    if (!canViewStaffAccuracy) {
+      setAccuracyRows([]);
+      return;
+    }
+    const start = periodBounds.start || new Date("2020-01-01");
+    const end = periodBounds.end || new Date();
+    void getStaffAccuracyAll(toDateInput(start), toDateInput(end))
+      .then((payload) => setAccuracyRows(payload.results || []))
+      .catch(() => setAccuracyRows([]));
+  }, [canViewStaffAccuracy, periodBounds]);
+
   const filteredApps = useMemo(() => {
     return applications.filter((app) => {
       const created = appCreatedAt(app);
-      if (!inPeriod(created, period)) return false;
+      if (!inPeriod(created, period, periodBounds)) return false;
       if (serviceFilter !== "all" && app.service_name !== serviceFilter) return false;
       if (statusFilter !== "all" && String(app.application_status || "").toLowerCase() !== statusFilter) {
         return false;
       }
       return true;
     });
-  }, [applications, period, serviceFilter, statusFilter]);
+  }, [applications, period, periodBounds, serviceFilter, statusFilter]);
 
   const pipelineOverview = dashboardData?.pipeline_overview ?? [];
   const staffMembers = dashboardData?.staff_members ?? [];
@@ -453,7 +578,7 @@ export default function ReportsPage() {
   const revenueInPeriod = paidApps.reduce((sum, app) => sum + appPaidGbp(app), 0);
   const auditRevenueInPeriod = filteredApps.reduce((sum, app) => sum + appAuditGbp(app), 0);
   const avgTicket = convertedInPeriod > 0 ? revenueInPeriod / convertedInPeriod : 0;
-  const todayLeads = filteredApps.filter((app) => inPeriod(appCreatedAt(app), "today")).length;
+  const todayLeads = filteredApps.filter((app) => inCalendarToday(appCreatedAt(app))).length;
   const auditPassCount = filteredApps.filter((app) => String(app.audit_result || "").toLowerCase() === "green").length;
   const auditFailCount = filteredApps.filter((app) => String(app.audit_result || "").toLowerCase() === "red").length;
   const auditRequestedCount = filteredApps.filter((app) => {
@@ -595,7 +720,7 @@ export default function ReportsPage() {
     if (!kpiFilter) return filteredApps;
     if (reportType === "revenue") {
       if (kpiFilter === "revenue_today") {
-        return filteredApps.filter((app) => inPeriod(appCreatedAt(app), "today") && isPaidApplication(app));
+        return filteredApps.filter((app) => inCalendarToday(appCreatedAt(app)) && isPaidApplication(app));
       }
       if (kpiFilter === "audit") {
         return filteredApps.filter((app) => isAuditPaid(app) || Boolean(app.audit_result));
@@ -605,7 +730,7 @@ export default function ReportsPage() {
     }
     if (reportType === "leads") {
       if (kpiFilter === "converted") return filteredApps.filter(isPaidApplication);
-      if (kpiFilter === "today") return filteredApps.filter((app) => inPeriod(appCreatedAt(app), "today"));
+      if (kpiFilter === "today") return filteredApps.filter((app) => inCalendarToday(appCreatedAt(app)));
       if (kpiFilter === "conversion") return filteredApps.filter(isPaidApplication);
     }
     if (reportType === "pending_payments") {
@@ -678,10 +803,13 @@ export default function ReportsPage() {
   ]);
 
   const filteredDailyRevenue = useMemo(
-    () => buildDailyRevenueSeries(chartApps, period),
-    [chartApps, period],
+    () => buildDailyRevenueSeries(chartApps, periodBounds),
+    [chartApps, periodBounds],
   );
-  const filteredMonthlyRevenue = useMemo(() => buildMonthlyRevenueSeries(chartApps), [chartApps]);
+  const filteredMonthlyRevenue = useMemo(
+    () => buildMonthlyRevenueSeries(chartApps, periodBounds),
+    [chartApps, periodBounds],
+  );
   const filteredServiceRevenue = useMemo(() => buildServiceRevenueSeries(chartApps), [chartApps]);
 
   const kpiStatusBreakdown = useMemo(() => {
@@ -719,10 +847,12 @@ export default function ReportsPage() {
 
   useEffect(() => {
     setKpiFilter(null);
-  }, [period, serviceFilter, statusFilter]);
+  }, [period, customFrom, customTo, serviceFilter, statusFilter]);
 
   const clearFilters = useCallback(() => {
     setPeriod("month");
+    setCustomFrom(toDateInput(daysAgo(29)));
+    setCustomTo(toDateInput(new Date()));
     setServiceFilter("all");
     setStatusFilter("all");
     setKpiFilter(null);
@@ -743,7 +873,7 @@ export default function ReportsPage() {
           icon: BarChart3,
           activeFilterCount,
           onClearFilters: clearFilters,
-          syncKey: `${reportType}|${period}|${serviceFilter}|${statusFilter}|${kpiFilter}|${loading}|${filteredApps.length}`,
+          syncKey: `${reportType}|${period}|${customFrom}|${customTo}|${serviceFilter}|${statusFilter}|${kpiFilter}|${loading}|${filteredApps.length}`,
           meta: loading ? "Loading…" : `${filteredApps.length} apps in period${kpiFilter ? " · KPI filter on" : ""}`,
           filtersContent: (
             <>
@@ -771,9 +901,36 @@ export default function ReportsPage() {
                   <option value="today">Today</option>
                   <option value="week">Last 7 days</option>
                   <option value="month">Last 30 days</option>
+                  <option value="last_month">Last month</option>
+                  <option value="last_year">Last year</option>
+                  <option value="custom">Custom dates</option>
                   <option value="all">All time</option>
                 </select>
               </label>
+              {period === "custom" ? (
+                <>
+                  <label className="block text-sm">
+                    <span className="text-xs font-semibold text-[#486581]">From</span>
+                    <input
+                      type="date"
+                      value={customFrom}
+                      max={customTo || undefined}
+                      onChange={(e) => setCustomFrom(e.target.value)}
+                      className={filterFieldClass}
+                    />
+                  </label>
+                  <label className="block text-sm">
+                    <span className="text-xs font-semibold text-[#486581]">To</span>
+                    <input
+                      type="date"
+                      value={customTo}
+                      min={customFrom || undefined}
+                      onChange={(e) => setCustomTo(e.target.value)}
+                      className={filterFieldClass}
+                    />
+                  </label>
+                </>
+              ) : null}
               <label className="block text-sm">
                 <span className="text-xs font-semibold text-[#486581]">Service</span>
                 <select
@@ -954,10 +1111,16 @@ export default function ReportsPage() {
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
               <ChartBox title="Daily revenue trend (filtered)" height={300} className="lg:col-span-2">
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={filteredDailyRevenue} margin={{ ...CHART_MARGIN, top: 28 }}>
+                  <LineChart data={filteredDailyRevenue} margin={{ ...CHART_MARGIN, top: 28, bottom: 18 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                    <XAxis dataKey="day" tick={TICK_STYLE} interval="preserveStartEnd" minTickGap={18} />
-                    <YAxis tick={TICK_STYLE} width={48} />
+                    <XAxis
+                      dataKey="day"
+                      tick={TICK_STYLE}
+                      interval="preserveStartEnd"
+                      minTickGap={22}
+                      tickFormatter={(value) => truncateTick(value, 8)}
+                    />
+                    <YAxis tick={TICK_STYLE} width={44} tickFormatter={moneyTick} />
                     <Tooltip contentStyle={TOOLTIP_STYLE} />
                     <Legend verticalAlign="top" height={24} wrapperStyle={{ fontSize: 12 }} />
                     <Line dataKey="actual" stroke="#009877" strokeWidth={3} name="Actual" dot={{ r: 3 }} />
@@ -967,10 +1130,14 @@ export default function ReportsPage() {
               </ChartBox>
               <ChartBox title="Monthly revenue (filtered)" height={300}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={filteredMonthlyRevenue} margin={CHART_MARGIN} barCategoryGap="28%">
+                  <BarChart data={filteredMonthlyRevenue} margin={{ ...CHART_MARGIN, bottom: 36 }} barCategoryGap="28%">
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                    <XAxis dataKey="month" tick={TICK_STYLE} interval={0} />
-                    <YAxis tick={TICK_STYLE} width={48} />
+                    <XAxis
+                      dataKey="month"
+                      {...CATEGORY_X_AXIS}
+                      tickFormatter={(value) => truncateTick(value, 8)}
+                    />
+                    <YAxis tick={TICK_STYLE} width={44} tickFormatter={moneyTick} />
                     <Tooltip contentStyle={TOOLTIP_STYLE} />
                     <Bar dataKey="revenue" fill="#009877" radius={[6, 6, 0, 0]} name="Revenue" maxBarSize={42} />
                   </BarChart>
@@ -997,7 +1164,12 @@ export default function ReportsPage() {
                           <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
                         ))}
                       </Pie>
-                      <Legend verticalAlign="bottom" height={56} wrapperStyle={{ fontSize: 11, paddingTop: 8 }} />
+                      <Legend
+                        verticalAlign="bottom"
+                        height={56}
+                        wrapperStyle={{ fontSize: 11, paddingTop: 8 }}
+                        formatter={(value) => truncateTick(value, 18)}
+                      />
                       <Tooltip contentStyle={TOOLTIP_STYLE} />
                     </PieChart>
                   </ResponsiveContainer>
@@ -1012,7 +1184,14 @@ export default function ReportsPage() {
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" horizontal={false} />
                     <XAxis type="number" tick={TICK_STYLE} allowDecimals={false} />
-                    <YAxis type="category" dataKey="name" width={118} tick={TICK_STYLE} interval={0} />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      width={92}
+                      tick={{ ...TICK_STYLE, fontSize: 10 }}
+                      interval={0}
+                      tickFormatter={(value) => truncateTick(value, 12)}
+                    />
                     <Tooltip
                       contentStyle={TOOLTIP_STYLE}
                       formatter={(value) => [Number(value || 0), "Cases"]}
@@ -1169,11 +1348,15 @@ export default function ReportsPage() {
                         {} as Record<string, { name: string; fullName: string; count: number; due: number }>,
                       ),
                     )}
-                    margin={{ ...CHART_MARGIN, bottom: 28 }}
+                    margin={{ ...CHART_MARGIN, bottom: 40 }}
                     barCategoryGap="24%"
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                    <XAxis dataKey="name" tick={TICK_STYLE} interval={0} angle={-20} textAnchor="end" height={48} />
+                    <XAxis
+                      dataKey="name"
+                      {...CATEGORY_X_AXIS}
+                      tickFormatter={(value) => truncateTick(value, 10)}
+                    />
                     <YAxis tick={TICK_STYLE} width={36} allowDecimals={false} />
                     <Tooltip
                       contentStyle={TOOLTIP_STYLE}
@@ -1253,11 +1436,15 @@ export default function ReportsPage() {
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
                     data={kpiScopedStaffRows.slice(0, 10).map((r) => ({ name: r.name.split(" ")[0], accuracy: r.accuracy, fullName: r.name }))}
-                    margin={CHART_MARGIN}
+                    margin={{ ...CHART_MARGIN, bottom: 40 }}
                     barCategoryGap="24%"
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                    <XAxis dataKey="name" tick={TICK_STYLE} interval={0} />
+                    <XAxis
+                      dataKey="name"
+                      {...CATEGORY_X_AXIS}
+                      tickFormatter={(value) => truncateTick(value, 8)}
+                    />
                     <YAxis domain={[0, 100]} tick={TICK_STYLE} width={36} />
                     <Tooltip
                       contentStyle={TOOLTIP_STYLE}
@@ -1322,9 +1509,13 @@ export default function ReportsPage() {
             </div>
             <ChartBox title="Open cases vs SLA breaches by stage" height={300}>
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={pipelineChartScoped} margin={{ ...CHART_MARGIN, top: 28 }} barCategoryGap="22%" barGap={4}>
+                <BarChart data={pipelineChartScoped} margin={{ ...CHART_MARGIN, top: 28, bottom: 40 }} barCategoryGap="22%" barGap={4}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                  <XAxis dataKey="stage" tick={TICK_STYLE} interval={0} />
+                  <XAxis
+                    dataKey="stage"
+                    {...CATEGORY_X_AXIS}
+                    tickFormatter={(value) => truncateTick(value, 10)}
+                  />
                   <YAxis tick={TICK_STYLE} width={40} allowDecimals={false} />
                   <Tooltip
                     contentStyle={TOOLTIP_STYLE}
@@ -1419,9 +1610,13 @@ export default function ReportsPage() {
                   <p className="flex h-full items-center justify-center text-sm text-[#627D98]">No staff check totals yet.</p>
                 ) : (
                   <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={staffAuditChart} margin={{ ...CHART_MARGIN, top: 28 }} barCategoryGap="22%" barGap={4}>
+                    <BarChart data={staffAuditChart} margin={{ ...CHART_MARGIN, top: 28, bottom: 40 }} barCategoryGap="22%" barGap={4}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                      <XAxis dataKey="name" tick={TICK_STYLE} interval={0} />
+                      <XAxis
+                        dataKey="name"
+                        {...CATEGORY_X_AXIS}
+                        tickFormatter={(value) => truncateTick(value, 8)}
+                      />
                       <YAxis tick={TICK_STYLE} width={36} allowDecimals={false} />
                       <Tooltip
                         contentStyle={TOOLTIP_STYLE}
@@ -1543,12 +1738,16 @@ export default function ReportsPage() {
                       ...row,
                       label: row.name.length > 12 ? `${row.name.slice(0, 10)}…` : row.name,
                     }))}
-                    margin={{ ...CHART_MARGIN, top: 28, bottom: 28 }}
+                    margin={{ ...CHART_MARGIN, top: 28, bottom: 40 }}
                     barCategoryGap="22%"
                     barGap={4}
                   >
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                    <XAxis dataKey="label" tick={TICK_STYLE} interval={0} angle={-15} textAnchor="end" height={48} />
+                    <XAxis
+                      dataKey="label"
+                      {...CATEGORY_X_AXIS}
+                      tickFormatter={(value) => truncateTick(value, 10)}
+                    />
                     <YAxis tick={TICK_STYLE} width={36} allowDecimals={false} />
                     <Tooltip
                       contentStyle={TOOLTIP_STYLE}

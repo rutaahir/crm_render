@@ -191,7 +191,7 @@ const getNextAction = (stage: PipelineCase["stage"]): string => {
     PAYMENT_PENDING: "Follow up on payment confirmation",
     DOCUMENT_UPLOAD_PENDING: "Wait for customer document upload",
     FORM_FILLING: "Complete government application form",
-    REVIEW_PENDING: "Admin review of completed form",
+    REVIEW_PENDING: "Review completed form before submission",
     READY_FOR_SUBMISSION: "Submit application and enter reference number",
     SUBMITTED: "Monitor and update application result",
     DELIVERED: "Confirm delivery and close case",

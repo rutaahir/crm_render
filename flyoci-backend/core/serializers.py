@@ -643,6 +643,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
     kanban_stage = serializers.CharField(read_only=True)
     customer_name = serializers.SerializerMethodField()
     assigned_staff = serializers.SerializerMethodField()
+    assigned_staff_id = serializers.SerializerMethodField()
     document_count = serializers.SerializerMethodField()
     latest_audit_id = serializers.SerializerMethodField()
     is_express = serializers.SerializerMethodField()
@@ -672,49 +673,59 @@ class ApplicationSerializer(serializers.ModelSerializer):
     def get_customer_name(self, obj):
         return resolve_application_customer_name(obj)
 
+    def _current_stage_open_task(self, obj):
+        from core.staff_case_access import (
+            get_newest_open_task,
+            get_open_task_for_kanban_stage,
+            resolve_application_kanban_stage,
+        )
+
+        missing = object()
+        cached = getattr(obj, "_current_stage_open_task_cache", missing)
+        if cached is not missing:
+            return cached
+        kanban = resolve_application_kanban_stage(obj).strip().upper()
+        task = get_open_task_for_kanban_stage(obj.pk, kanban)
+        if task is None:
+            task = get_newest_open_task(obj.pk)
+        obj._current_stage_open_task_cache = task
+        return task
+
+    def get_assigned_staff_id(self, obj):
+        task = self._current_stage_open_task(obj)
+        if task is not None:
+            return task.assigned_staff_id
+        return None
+
     def get_assigned_staff(self, obj):
         """
-        Prefer live Task assignee (same source as My Cases / workload).
-        Fall back to last audit-log staff actor for older cases with no tasks.
+        Prefer the current open stage task assignee.
+        If that step is unassigned, show Unassigned (do not fall back to the previous owner).
         """
-        open_statuses = {"new", "in_progress", "blocked"}
-        staff = None
+        task = self._current_stage_open_task(obj)
+        if task is not None:
+            staff = getattr(task, "assigned_staff", None)
+            if staff and getattr(staff, "is_active", True):
+                label = (getattr(staff, "full_name", None) or getattr(staff, "username", None) or "").strip()
+                return label or None
+            return None
 
-        # Use prefetched tasks when available to avoid N+1 on list endpoints.
+        staff = None
         prefetched = getattr(obj, "_prefetched_objects_cache", None)
         if isinstance(prefetched, dict) and "tasks" in prefetched:
-            tasks = list(obj.tasks.all())
-            for task in tasks:
-                if task.assigned_staff_id and str(getattr(task, "status", "") or "").lower() in open_statuses:
-                    staff = task.assigned_staff
+            for item in obj.tasks.all():
+                if item.assigned_staff_id:
+                    staff = item.assigned_staff
                     break
-            if staff is None:
-                for task in tasks:
-                    if task.assigned_staff_id:
-                        staff = task.assigned_staff
-                        break
         else:
-            open_task = (
-                Task.objects.filter(
-                    application_id=obj.pk,
-                    assigned_staff__isnull=False,
-                    status__in=list(open_statuses),
-                )
+            any_task = (
+                Task.objects.filter(application_id=obj.pk, assigned_staff__isnull=False)
                 .select_related("assigned_staff")
                 .order_by("-updated_at", "-id")
                 .first()
             )
-            if open_task:
-                staff = open_task.assigned_staff
-            else:
-                any_task = (
-                    Task.objects.filter(application_id=obj.pk, assigned_staff__isnull=False)
-                    .select_related("assigned_staff")
-                    .order_by("-updated_at", "-id")
-                    .first()
-                )
-                if any_task:
-                    staff = any_task.assigned_staff
+            if any_task:
+                staff = any_task.assigned_staff
 
         if staff and getattr(staff, "is_active", True):
             label = (getattr(staff, "full_name", None) or getattr(staff, "username", None) or "").strip()
@@ -756,6 +767,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "kanban_stage",
             "customer_name",
             "assigned_staff",
+            "assigned_staff_id",
             "document_count",
             "latest_audit_id",
             "pending_misc_charge_count",
@@ -1090,6 +1102,7 @@ class TaskSerializer(serializers.ModelSerializer):
 class TaskListSerializer(serializers.ModelSerializer):
     assigned_staff_name = serializers.CharField(source='assigned_staff.full_name', read_only=True)
     assigned_staff_role = serializers.CharField(source='assigned_staff.role', read_only=True)
+    completed_by_name = serializers.CharField(source='completed_by.full_name', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
     service_name = serializers.SerializerMethodField()
     customer_name = serializers.SerializerMethodField()
@@ -1126,6 +1139,8 @@ class TaskListSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
             'completed_at',
+            'completed_by',
+            'completed_by_name',
         ]
 
     def get_service_name(self, obj):

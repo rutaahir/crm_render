@@ -55,6 +55,9 @@ import {
 } from "@/components/console/workload/StaffWorkloadSlideOver";
 import { PageLoader } from "@/components/ui/PageLoader";
 
+const filterFieldClass =
+  "mt-1 w-full rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-sm text-[#102A43]";
+
 const ACCESS_SCOPES: AccessScope[] = ["all", "easyfly_only", "exclude_easyfly"];
 
 type StaffPageTab = "accounts" | "performance";
@@ -560,10 +563,23 @@ function AdminStaffPageInner() {
   const modalOpen = showCreate || editId != null;
 
   useSetAdminPageChrome({
-    title: "Staff Management",
+    title: isEmbedded ? "Team overview" : "Staff Management",
     subtitle: tab === "performance" ? "Performance, accuracy & staff load" : "Accounts, roles & access",
     icon: Briefcase,
-    syncKey: `${tab}|${loading}|${workloadLoading}|${staff.length}|${statusFilter}|${filteredStaff.length}|${workloadRows.length}|${teamPeriod}|${performanceView}`,
+    meta:
+      tab === "accounts"
+        ? loading
+          ? "Loading…"
+          : `${filteredStaff.length} / ${summary.total} users`
+        : workloadLoading
+          ? "Loading…"
+          : `${workloadRows.length} staff`,
+    activeFilterCount: tab === "accounts" ? (statusFilter !== "all" ? 1 : 0) : teamPeriod !== "month" ? 1 : 0,
+    onClearFilters: () => {
+      if (tab === "accounts") setStatusFilter("all");
+      else setTeamPeriod("month");
+    },
+    syncKey: `${tab}|${loading}|${workloadLoading}|${staff.length}|${statusFilter}|${filteredStaff.length}|${workloadRows.length}|${teamPeriod}|${performanceView}|${isEmbedded ? "embed" : "page"}`,
     actions: (
       <>
         <button
@@ -586,6 +602,37 @@ function AdminStaffPageInner() {
         ) : null}
       </>
     ),
+    filtersContent:
+      tab === "accounts" ? (
+        <label className="block text-sm">
+          <span className="text-xs font-semibold text-[#486581]">Status</span>
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as "all" | "active" | "inactive")}
+            className={filterFieldClass}
+          >
+            <option value="all">All ({summary.total})</option>
+            <option value="active">Active ({summary.active})</option>
+            <option value="inactive">Inactive ({summary.inactive})</option>
+          </select>
+        </label>
+      ) : (
+        <label className="block text-sm">
+          <span className="text-xs font-semibold text-[#486581]">Period</span>
+          <select
+            value={teamPeriod}
+            onChange={(e) => setTeamPeriod(e.target.value as TeamPerformancePeriod)}
+            className={filterFieldClass}
+            disabled={workloadLoading}
+          >
+            {TEAM_PERIOD_OPTIONS.map((option) => (
+              <option key={option.key} value={option.key}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      ),
   });
 
   const periodLabel =
@@ -634,48 +681,31 @@ function AdminStaffPageInner() {
             internalNotes={selectedStaffNotes}
           />
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-[10px] border border-[#D9E1EA] bg-white p-1">
-              <button
-                type="button"
-                onClick={() => setPerformanceView("table")}
-                className={`inline-flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-semibold transition ${
-                  performanceView === "table"
-                    ? "bg-[#009877] text-white shadow-sm"
-                    : "text-[#486581] hover:bg-[#F5F7FA]"
-                }`}
-              >
-                <Table2 className="h-3.5 w-3.5" />
-                Table
-              </button>
-              <button
-                type="button"
-                onClick={() => setPerformanceView("graphs")}
-                className={`inline-flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-semibold transition ${
-                  performanceView === "graphs"
-                    ? "bg-[#009877] text-white shadow-sm"
-                    : "text-[#486581] hover:bg-[#F5F7FA]"
-                }`}
-              >
-                <BarChart3 className="h-3.5 w-3.5" />
-                Graphs
-              </button>
-            </div>
-            <label className="inline-flex items-center gap-2 text-xs text-[#486581]">
-              <span className="font-semibold">Period</span>
-              <select
-                value={teamPeriod}
-                onChange={(e) => setTeamPeriod(e.target.value as TeamPerformancePeriod)}
-                className="rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#102A43]"
-                disabled={workloadLoading}
-              >
-                {TEAM_PERIOD_OPTIONS.map((option) => (
-                  <option key={option.key} value={option.key}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+          <div className="inline-flex rounded-[10px] border border-[#D9E1EA] bg-white p-1">
+            <button
+              type="button"
+              onClick={() => setPerformanceView("table")}
+              className={`inline-flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-semibold transition ${
+                performanceView === "table"
+                  ? "bg-[#009877] text-white shadow-sm"
+                  : "text-[#486581] hover:bg-[#F5F7FA]"
+              }`}
+            >
+              <Table2 className="h-3.5 w-3.5" />
+              Table
+            </button>
+            <button
+              type="button"
+              onClick={() => setPerformanceView("graphs")}
+              className={`inline-flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-semibold transition ${
+                performanceView === "graphs"
+                  ? "bg-[#009877] text-white shadow-sm"
+                  : "text-[#486581] hover:bg-[#F5F7FA]"
+              }`}
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              Graphs
+            </button>
           </div>
 
           {workloadLoading && !performanceData ? (

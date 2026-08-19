@@ -35,6 +35,7 @@ type DashboardApplication = {
   quote_status?: string | null;
   payment_confirmed?: boolean;
   pending_misc_charge_count?: number;
+  audit_result?: string | null;
 };
 
 function canDeleteDraftApplication(app: DashboardApplication): boolean {
@@ -156,6 +157,21 @@ function serviceCategory(app: DashboardApplication): Exclude<ServiceFilter, "all
   if (st.includes("passport") || name.includes("passport")) return "passport";
   if (st.includes("oci") || name.includes("oci")) return "oci";
   return "other";
+}
+
+function displayServiceName(app: DashboardApplication): string {
+  const name = String(app.service_name || "").trim();
+  if (name && name.toLowerCase() !== "service") return name;
+  const type = String(app.service_type || "").trim();
+  if (type) {
+    return type.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+  const category = serviceCategory(app);
+  if (category === "evisa") return "e-Visa";
+  if (category === "oci") return "OCI";
+  if (category === "passport") return "Passport";
+  if (category === "apostille") return "Apostille";
+  return "Service";
 }
 
 function statusBucket(status: string): Exclude<StatusFilter, "all"> {
@@ -630,7 +646,10 @@ export default function DashboardPage() {
               const progressLabel = progressStatusLabel(app);
               const actionLabel = customerActionNeeded(app);
               const showPaidBadge = isApplicationPaid(app);
-              const showActionTag = Boolean(actionLabel) && progressLabel !== actionLabel;
+              const statusBadgeLabel = actionLabel || progressLabel;
+              const statusBadgeIsAction = Boolean(actionLabel);
+              const serviceName = displayServiceName(app);
+              const primaryActionLabel = needsAction ? "Continue" : "View";
 
               return (
                 <article
@@ -639,43 +658,45 @@ export default function DashboardPage() {
                     needsAction ? "border-amber-300" : "border-white/80"
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <div
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
-                          needsAction
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-[#E8F3FC] text-[#0B69B7]"
-                        }`}
-                        aria-hidden
-                      >
-                        {initials}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-[#102A43]">{applicantName}</p>
-                        <p className="truncate text-[11px] text-[#829AB1]">{app.service_name || "Service"}</p>
-                      </div>
+                  <div className="flex items-start gap-2.5">
+                    <div
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
+                        needsAction
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-[#E8F3FC] text-[#0B69B7]"
+                      }`}
+                      aria-hidden
+                    >
+                      {initials}
                     </div>
-                    <div className="flex shrink-0 flex-wrap items-start justify-end gap-1">
+                    <div className="min-w-0 flex-1">
+                      <p className="break-words text-sm font-semibold leading-snug text-[#102A43]">
+                        {applicantName}
+                      </p>
+                      <p className="mt-0.5 break-words text-xs font-medium text-[#0B69B7]">{serviceName}</p>
+                    </div>
+                  </div>
+
+                  {showPaidBadge || statusBadgeLabel ? (
+                    <div className="mt-2.5 flex flex-wrap gap-1">
                       {showPaidBadge ? (
                         <span className="rounded-md border border-emerald-100 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
                           Paid
                         </span>
                       ) : null}
-                      {showActionTag ? (
-                        <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                          {actionLabel}
+                      {statusBadgeLabel ? (
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                            statusBadgeIsAction
+                              ? "border-amber-200 bg-amber-50 text-amber-800"
+                              : statusTone(statusBadgeLabel)
+                          }`}
+                        >
+                          {statusBadgeLabel}
                         </span>
                       ) : null}
-                      <span
-                        className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${statusTone(
-                          progressLabel,
-                        )}`}
-                      >
-                        {progressLabel}
-                      </span>
                     </div>
-                  </div>
+                  ) : null}
 
                   <div className="mt-3 flex items-center gap-1 rounded-lg border border-[#E8EEF5] bg-[#F8FAFC] px-2.5 py-1.5">
                     <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-[#486581]">
@@ -704,7 +725,7 @@ export default function DashboardPage() {
                         href={href}
                         className="inline-flex min-w-0 flex-1 items-center justify-center rounded-lg bg-[#0B69B7] px-3 py-2 text-sm font-semibold text-white transition hover:bg-[#095A9D]"
                       >
-                        {needsAction ? "Continue" : "View"}
+                        {primaryActionLabel}
                       </Link>
                       {canDeleteDraftApplication(app) ? (
                         <button

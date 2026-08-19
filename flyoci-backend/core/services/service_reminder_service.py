@@ -104,6 +104,13 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
         )
         return False
 
+    try:
+        from core.views import _refresh_unpaid_pricing_snapshot
+
+        application = _refresh_unpaid_pricing_snapshot(application)
+    except Exception:
+        logger.exception("Failed to refresh pricing snapshot for reminder application %s", application.id)
+
     values = _application_placeholders(application)
     subject = _apply_placeholders(reminder.email_subject, values)
     plain = _apply_placeholders(reminder.email_body, values)

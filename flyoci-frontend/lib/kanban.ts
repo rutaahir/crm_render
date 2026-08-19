@@ -255,6 +255,40 @@ export const KANBAN_COLUMNS: KanbanColumnDefinition[] = [
   { id: "DELIVERED", title: "DELIVERED", color: "bg-emerald-100 text-emerald-700 border-emerald-200" },
 ];
 
+const COMPLETED_APPLICATION_STATUSES = new Set([
+  "completed",
+  "dispatched",
+  "delivered",
+  "closed",
+  "collected",
+  "cancelled",
+  "canceled",
+  "rejected",
+]);
+
+const COMPLETED_KANBAN_STAGES = new Set([
+  "DELIVERED",
+  "CLOSED",
+  "DECISION_RECEIVED",
+  "COMPLETED",
+  "DISPATCHED",
+]);
+
+/** Finished / closed cases — hidden on Pipeline by default. */
+export function isPipelineCaseCompleted(item: {
+  stage?: string | null;
+  current_stage?: string | null;
+  application_status?: string | null;
+}): boolean {
+  const status = String(item.application_status || "").trim().toLowerCase();
+  if (COMPLETED_APPLICATION_STATUSES.has(status)) return true;
+  const stage = String(item.stage || item.current_stage || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+  return COMPLETED_KANBAN_STAGES.has(stage);
+}
+
 /** Map legacy / alias stage ids onto live kanban columns. */
 export function aliasKanbanStage(stage: string): KanbanStage {
   const normalized = (stage || "").trim().toUpperCase().replace(/\s+/g, "_");

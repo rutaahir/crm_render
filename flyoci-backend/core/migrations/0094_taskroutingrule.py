@@ -149,9 +149,9 @@ class Migration(migrations.Migration):
                         `created_at` datetime(6) NOT NULL,
                         `updated_at` datetime(6) NOT NULL,
                         `category_id` integer NULL,
-                        `created_by_id` bigint NULL,
-                        `service_id` bigint NULL,
-                        `staff_id` bigint NOT NULL,
+                        `created_by_id` int NULL,
+                        `service_id` int NULL,
+                        `staff_id` int NOT NULL,
                         CONSTRAINT `task_routing_rules_staff_id_fk`
                             FOREIGN KEY (`staff_id`) REFERENCES `staff_users` (`id`),
                         CONSTRAINT `task_routing_rules_created_by_id_fk`

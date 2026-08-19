@@ -190,3 +190,208 @@ class CaseRoutingAndPipelineTests(TestCase):
         refs = [row.get("reference_number") for row in response.data["data"]]
         self.assertIn("FO-EV-TEST-0001", refs)
         self.assertIn("FO-EV-TEST-0003", refs)
+
+    def test_review_pending_closes_form_filling_and_creates_form_review(self):
+        from core.services.task_completion_service import sync_workload_tasks_for_stage
+
+        filling = Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="form_filling",
+            description="Fill form",
+            status="in_progress",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        sync_workload_tasks_for_stage(
+            self.app,
+            stage_after="in_preparation",
+            status_after="under_review",
+            kanban_stage="REVIEW_PENDING",
+            actor=self.gargi,
+        )
+        filling.refresh_from_db()
+        self.assertEqual(filling.status, "completed")
+        review = Task.objects.filter(
+            application=self.app,
+            task_type="form_review",
+            status__in=["new", "in_progress", "blocked"],
+        ).first()
+        self.assertIsNotNone(review)
+        self.assertEqual(review.assigned_staff_id, self.gargi.id)
+        sync_workload_tasks_for_stage(
+            self.app,
+            stage_after="in_preparation",
+            status_after="under_review",
+            kanban_stage="REVIEW_PENDING",
+            actor=self.gargi,
+        )
+        self.assertEqual(
+            Task.objects.filter(application=self.app, task_type="form_review", status="new").count(),
+            1,
+        )
+
+    def test_ready_for_submission_closes_form_review_and_creates_submission(self):
+        from core.services.task_completion_service import sync_workload_tasks_for_stage
+
+        review = Task.objects.create(
+            application=self.app,
+            assigned_staff=self.juhi,
+            task_type="form_review",
+            description="Review form",
+            status="in_progress",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        sync_workload_tasks_for_stage(
+            self.app,
+            stage_after="in_preparation",
+            status_after="under_review",
+            kanban_stage="READY_FOR_SUBMISSION",
+            actor=self.admin,
+        )
+        review.refresh_from_db()
+        self.assertEqual(review.status, "completed")
+        submission = Task.objects.filter(
+            application=self.app,
+            task_type="submission",
+            status__in=["new", "in_progress", "blocked"],
+        ).first()
+        self.assertIsNotNone(submission)
+
+    def test_send_back_to_form_filling_creates_form_filling_task(self):
+        from core.services.task_completion_service import sync_workload_tasks_for_stage
+
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="form_filling",
+            description="Original fill",
+            status="completed",
+            priority="high",
+            deadline=timezone.now(),
+            completed_at=timezone.now(),
+        )
+        review = Task.objects.create(
+            application=self.app,
+            assigned_staff=self.juhi,
+            task_type="form_review",
+            description="Review form",
+            status="in_progress",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        sync_workload_tasks_for_stage(
+            self.app,
+            stage_after="in_preparation",
+            status_after="under_review",
+            kanban_stage="FORM_FILLING",
+            actor=self.admin,
+        )
+        review.refresh_from_db()
+        self.assertEqual(review.status, "completed")
+        filling = Task.objects.filter(
+            application=self.app,
+            task_type="form_filling",
+            status__in=["new", "in_progress", "blocked"],
+        ).first()
+        self.assertIsNotNone(filling)
+
+    def test_submitted_creates_delivery_follow_up_task(self):
+        from core.services.task_completion_service import sync_workload_tasks_for_stage
+
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="submission",
+            description="Submit",
+            status="in_progress",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        sync_workload_tasks_for_stage(
+            self.app,
+            stage_after="submitted",
+            status_after="submitted",
+            kanban_stage="SUBMITTED",
+            actor=self.gargi,
+        )
+        submission = Task.objects.get(application=self.app, task_type="submission")
+        self.assertEqual(submission.status, "completed")
+        follow_up = Task.objects.filter(
+            application=self.app,
+            task_type="delivery_follow_up",
+            status__in=["new", "in_progress", "blocked"],
+        ).first()
+        self.assertIsNotNone(follow_up)
+
+    def test_line_staff_cannot_complete_step_assigned_to_other(self):
+        from core.staff_case_access import staff_can_advance_kanban_stage
+
+        self.app.kanban_stage = "SUBMITTED"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="submission",
+            description="Submit",
+            status="completed",
+            priority="high",
+            deadline=timezone.now(),
+            completed_at=timezone.now(),
+        )
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.juhi,
+            task_type="delivery_follow_up",
+            description="Watch result",
+            status="new",
+            priority="medium",
+            deadline=timezone.now() + timedelta(hours=72),
+        )
+        ok, message = staff_can_advance_kanban_stage(
+            self.gargi,
+            self.app,
+            from_stage="SUBMITTED",
+            to_stage="DELIVERED",
+        )
+        self.assertFalse(ok)
+        self.assertIn("juhi", message.lower())
+
+    def test_line_staff_cannot_skip_ahead_before_assignment(self):
+        from core.staff_case_access import staff_can_advance_kanban_stage
+
+        self.app.kanban_stage = "SUBMITTED"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="submission",
+            description="Submit",
+            status="completed",
+            priority="high",
+            deadline=timezone.now(),
+            completed_at=timezone.now(),
+        )
+        ok, message = staff_can_advance_kanban_stage(
+            self.gargi,
+            self.app,
+            from_stage="SUBMITTED",
+            to_stage="DELIVERED",
+        )
+        self.assertFalse(ok)
+        self.assertIn("assign", message.lower())
+
+    def test_admin_can_mark_delivered_without_task(self):
+        from core.staff_case_access import staff_can_advance_kanban_stage
+
+        self.app.kanban_stage = "SUBMITTED"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        ok, message = staff_can_advance_kanban_stage(
+            self.admin,
+            self.app,
+            from_stage="SUBMITTED",
+            to_stage="DELIVERED",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(message, "")

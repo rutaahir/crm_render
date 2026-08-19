@@ -1,71 +1,80 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   getAdminDashboardOverview,
+  getAdminInternalMessagesFeed,
   getStaffAccuracyAll,
+  listAdminTasks,
+  staffIdsMatch,
   type AdminDashboardOverview,
+  type AdminStaffInternalMessage,
+  type AdminTaskItem,
   type StaffAccuracyRow,
 } from "@/lib/admin-auth";
 import { motion } from "framer-motion";
-import { Briefcase, UserCog, Users } from "lucide-react";
+import { Briefcase, RefreshCw, UserCog, Users } from "lucide-react";
 import toast from "react-hot-toast";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
-import { DashboardEmbedPanel } from "@/components/console/DashboardEmbedPanel";
+import AdminStaffPage from "@/app/admin/staff/page";
+import { WorkloadView } from "@/components/console/workload/WorkloadView";
+import {
+  StaffWorkloadSlideOver,
+  type StaffWorkloadSummary,
+} from "@/components/console/workload/StaffWorkloadSlideOver";
 
 type TeamKpiFilter = "all" | "assigned" | "completed";
 type TeamTab = "overview" | "workload" | "staff";
 
-const TEAM_TABS: Array<{ id: TeamTab; label: string; icon: typeof Users; href?: string }> = [
+const filterFieldClass =
+  "mt-1 w-full rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-sm text-[#102A43]";
+
+const TEAM_TABS: Array<{ id: TeamTab; label: string; icon: typeof Users }> = [
   { id: "overview", label: "Overview", icon: Users },
-  { id: "workload", label: "Workload", icon: UserCog, href: "/admin/workload" },
-  { id: "staff", label: "Staff accounts", icon: Briefcase, href: "/admin/staff" },
+  { id: "workload", label: "Workload", icon: UserCog },
+  { id: "staff", label: "Staff accounts", icon: Briefcase },
 ];
 
 export default function TeamPage() {
   const [dashboardData, setDashboardData] = useState<AdminDashboardOverview | null>(null);
   const [accuracyRows, setAccuracyRows] = useState<StaffAccuracyRow[]>([]);
+  const [taskItems, setTaskItems] = useState<AdminTaskItem[]>([]);
+  const [internalMessages, setInternalMessages] = useState<AdminStaffInternalMessage[]>([]);
+  const [selectedStaff, setSelectedStaff] = useState<StaffWorkloadSummary | null>(null);
   const [kpiFilter, setKpiFilter] = useState<TeamKpiFilter>("all");
   const [teamTab, setTeamTab] = useState<TeamTab>("overview");
 
-  useSetAdminPageChrome({
-    title: "Team overview",
-    subtitle:
-      teamTab === "overview"
-        ? "Load & accuracy snapshot"
-        : teamTab === "workload"
-          ? "Assign & balance work"
-          : "Accounts & performance",
-    icon: Users,
-    syncKey: `${dashboardData ? "loaded" : "loading"}|${accuracyRows.length}|${kpiFilter}|${teamTab}`,
-  });
+  const loadDashboard = useCallback(async () => {
+    try {
+      const [payload, tasks, notes] = await Promise.all([
+        getAdminDashboardOverview(),
+        listAdminTasks({ limit: 500 }).catch(() => [] as AdminTaskItem[]),
+        getAdminInternalMessagesFeed(80).catch(() => [] as AdminStaffInternalMessage[]),
+      ]);
+      setDashboardData(payload);
+      setTaskItems(tasks);
+      setInternalMessages(notes);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to load team data.");
+    }
+
+    try {
+      const end = new Date();
+      const start = new Date();
+      start.setDate(end.getDate() - 29);
+      const to = end.toISOString().slice(0, 10);
+      const from = start.toISOString().slice(0, 10);
+      const accuracyPayload = await getStaffAccuracyAll(from, to);
+      setAccuracyRows(accuracyPayload.results || []);
+    } catch {
+      // Keep the team view usable with dashboard staff metrics when role permissions block accuracy endpoint.
+    }
+  }, []);
 
   useEffect(() => {
     if (teamTab !== "overview") return;
-
-    const loadDashboard = async () => {
-      try {
-        const payload = await getAdminDashboardOverview();
-        setDashboardData(payload);
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Failed to load team data.");
-      }
-
-      try {
-        const end = new Date();
-        const start = new Date();
-        start.setDate(end.getDate() - 29);
-        const to = end.toISOString().slice(0, 10);
-        const from = start.toISOString().slice(0, 10);
-        const accuracyPayload = await getStaffAccuracyAll(from, to);
-        setAccuracyRows(accuracyPayload.results || []);
-      } catch {
-        // Keep the team view usable with dashboard staff metrics when role permissions block accuracy endpoint.
-      }
-    };
-
     void loadDashboard();
-  }, [teamTab]);
+  }, [teamTab, loadDashboard]);
 
   const staffMembers = dashboardData?.staff_members ?? [];
   const staffById = useMemo(() => {
@@ -132,7 +141,75 @@ export default function TeamPage() {
     { key: "completed", label: "Completed tasks", value: totalCompleted },
   ];
 
-  const activeEmbedHref = TEAM_TABS.find((tab) => tab.id === teamTab)?.href;
+  const selectedStaffTasks = useMemo(() => {
+    if (!selectedStaff) return [];
+    return taskItems
+      .filter((task) => staffIdsMatch(task.assigned_staff, selectedStaff.id))
+      .sort((a, b) => {
+        const aTime = new Date(a.updated_at || a.created_at || 0).getTime();
+        const bTime = new Date(b.updated_at || b.created_at || 0).getTime();
+        return bTime - aTime;
+      });
+  }, [selectedStaff, taskItems]);
+
+  const selectedStaffNotes = useMemo(() => {
+    if (!selectedStaff) return [];
+    return internalMessages.filter(
+      (note) =>
+        note.recipient_id === selectedStaff.id ||
+        String(note.recipient_name || "").toLowerCase() === selectedStaff.name.toLowerCase(),
+    );
+  }, [internalMessages, selectedStaff]);
+
+  const openStaffSummary = (row: (typeof mergedRows)[number]) => {
+    setSelectedStaff({
+      id: row.id,
+      name: row.name,
+      role: String(row.role),
+      assigned: row.assigned,
+      pending: row.pending,
+      completed: row.completed,
+      loadStatus: row.loadStatus,
+      slaBreach: row.slaBreach,
+    });
+  };
+
+  useSetAdminPageChrome(
+    {
+      title: "Team overview",
+      subtitle: "Load & accuracy snapshot",
+      icon: Users,
+      meta: dashboardData ? `${mergedRows.length} staff` : "Loading…",
+      activeFilterCount: kpiFilter !== "all" ? 1 : 0,
+      onClearFilters: () => setKpiFilter("all"),
+      syncKey: `${dashboardData ? "loaded" : "loading"}|${accuracyRows.length}|${kpiFilter}|${selectedStaff?.id ?? "none"}|${mergedRows.length}`,
+      actions: (
+        <button
+          type="button"
+          onClick={() => void loadDashboard()}
+          className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-sm font-semibold text-[#102A43] hover:bg-[#F5F7FA]"
+        >
+          <RefreshCw className="h-4 w-4" />
+          Refresh
+        </button>
+      ),
+      filtersContent: (
+        <label className="block text-sm">
+          <span className="text-xs font-semibold text-[#486581]">Staff</span>
+          <select
+            value={kpiFilter}
+            onChange={(e) => setKpiFilter(e.target.value as TeamKpiFilter)}
+            className={filterFieldClass}
+          >
+            <option value="all">All staff</option>
+            <option value="assigned">With assigned tasks</option>
+            <option value="completed">With completed tasks</option>
+          </select>
+        </label>
+      ),
+    },
+    { enabled: teamTab === "overview" },
+  );
 
   return (
     <motion.div
@@ -161,13 +238,30 @@ export default function TeamPage() {
         })}
       </div>
 
-      {teamTab !== "overview" && activeEmbedHref ? (
-        <DashboardEmbedPanel href={activeEmbedHref} />
+      {teamTab === "workload" ? (
+        <Suspense
+          fallback={
+            <div className="rounded-[12px] border border-[#D9E1EA] bg-white p-8 text-center text-sm text-[#627D98]">
+              Loading workload…
+            </div>
+          }
+        >
+          <WorkloadView embedded ownChrome />
+        </Suspense>
+      ) : teamTab === "staff" ? (
+        <AdminStaffPage />
       ) : (
         <>
-          <p className="text-xs text-[#627D98]">
-            Snapshot of load and accuracy — switch tabs above for workload or staff accounts
-          </p>
+          <StaffWorkloadSlideOver
+            isOpen={Boolean(selectedStaff)}
+            onClose={() => setSelectedStaff(null)}
+            staff={selectedStaff}
+            tasks={selectedStaffTasks}
+            allTasks={selectedStaffTasks}
+            internalNotes={selectedStaffNotes}
+          />
+
+          <p className="text-xs text-[#627D98]">Click a staff row for tasks and notes.</p>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             {kpiCards.map((card) => {
@@ -193,7 +287,10 @@ export default function TeamPage() {
 
           <div className="bg-white border-[0.5px] border-[#D9E1EA] rounded-[10px] overflow-hidden">
             <div className="px-3 py-2 border-b border-[#E5EAF0] flex items-center justify-between">
-              <h2 className="text-sm font-heading font-semibold text-[#102A43]">Team performance table</h2>
+              <div>
+                <h2 className="text-sm font-heading font-semibold text-[#102A43]">Team performance table</h2>
+                <p className="text-[11px] text-[#627D98]">Click staff → tasks and notes</p>
+              </div>
               <span className="text-xs text-[#627D98]">
                 {filteredRows.length} / {mergedRows.length} staff
               </span>
@@ -221,7 +318,13 @@ export default function TeamPage() {
                     </tr>
                   ) : (
                     filteredRows.map((member) => (
-                      <tr key={member.id} className="hover:bg-[#F8FCFF]">
+                      <tr
+                        key={member.id}
+                        className={`cursor-pointer transition-colors hover:bg-[#F8FCFF] ${
+                          selectedStaff?.id === member.id ? "bg-[#EFF7FF]" : ""
+                        }`}
+                        onClick={() => openStaffSummary(member)}
+                      >
                         <td className="px-3 py-2 text-xs">
                           <span className="font-semibold text-[#102A43]">{member.name}</span>
                           <span className="block text-[10px] text-[#627D98]">{member.role}</span>

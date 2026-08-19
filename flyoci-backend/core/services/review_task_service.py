@@ -79,11 +79,11 @@ def _cancel_other_open_review_tasks(application: Application, keep_marker: str) 
     for task in others:
         notes = (task.completion_notes or "").strip()
         task.completion_notes = (
-            f"{notes}\nSuperseded by a consolidated document review task.".strip()
+            f"{notes}\nReplaced by a newer document review task.".strip()
             if notes
-            else "Superseded by a consolidated document review task."
+            else "Replaced by a newer document review task."
         )
-        task.status = "cancelled"
+        task.status = "completed"
         task.completed_at = now_ts
         task.updated_at = now_ts
         task.save(update_fields=["completion_notes", "status", "completed_at", "updated_at"])

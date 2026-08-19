@@ -12,6 +12,7 @@ from pathlib import Path
 import secrets
 import random
 import re
+import threading
 from uuid import uuid4
 
 from django.contrib.auth import authenticate
@@ -138,6 +139,7 @@ from core.staff_case_access import (
 	normalize_staff_role,
 	staff_can_access_application,
 	staff_can_access_task,
+	staff_can_advance_kanban_stage,
 	staff_is_case_manager,
 	staff_requires_case_isolation,
 )
@@ -622,6 +624,32 @@ def _send_payment_confirmed_upload_email(application: Application) -> None:
 			cta_url=upload_link,
 		),
 	)
+
+
+def _queue_payment_confirmed_upload_email(application: Application) -> None:
+	"""Send the payment email after the DB commit so Stripe verify is not blocked by SMTP."""
+	pk = getattr(application, "pk", None)
+	if not pk:
+		return
+
+	def _send():
+		try:
+			app = Application.objects.select_related("user", "service").filter(pk=pk).first()
+			if app:
+				_send_payment_confirmed_upload_email(app)
+		except Exception:
+			logger.exception("Payment confirmation email failed for application %s", pk)
+		finally:
+			from django.db import connections
+			connections.close_all()
+
+	def _start():
+		threading.Thread(target=_send, daemon=True, name=f"pay-email-{pk}").start()
+
+	if transaction.get_connection().in_atomic_block:
+		transaction.on_commit(_start)
+	else:
+		_start()
 
 
 def _send_submitted_confirmation_email(application: Application) -> None:
@@ -1564,6 +1592,27 @@ def _apply_audit_snapshot(application: Application) -> Application:
 	return application
 
 
+def _refresh_unpaid_pricing_snapshot(application: Application) -> Application:
+	"""Recalculate service fee and amount due for unpaid applications ready to pay."""
+	if application.payment_confirmed or (application.full_payment_status or "").strip().lower() == "paid":
+		return application
+	status = (application.application_status or "").strip().lower()
+	stage = (application.current_stage or "").strip().lower()
+	audit_result = (application.audit_result or "").strip().lower()
+	skipped = bool(
+		getattr(application, "audit_skipped", False)
+		and getattr(application, "audit_skip_disclaimer_accepted", False)
+	)
+	if (
+		audit_result == "green"
+		or skipped
+		or status == "payment_pending"
+		or stage == "payment_pending"
+	):
+		return _apply_audit_snapshot(application)
+	return application
+
+
 def _decrypt_bytes_aes256(data: bytes) -> bytes:
 	if len(data) < 13:
 		raise ValueError("Encrypted payload is invalid.")
@@ -2001,7 +2050,7 @@ def _send_application_email(application: Application, subject: str, message: str
 			from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 			recipient_list=[recipient],
 			html_message=(html_message or None),
-			fail_silently=not settings.DEBUG,
+			fail_silently=True,
 		)
 	except Exception as exc:
 		logger.warning("Failed to send application email for %s: %s", application.reference_number, exc)
@@ -2845,6 +2894,72 @@ def resolve_application_owner_for_create(
 	return owner, payer_core_user
 
 
+_TERMINAL_APPLICATION_STATUSES = frozenset(
+	{"completed", "dispatched", "delivered", "closed", "collected", "cancelled", "canceled", "rejected"}
+)
+_TERMINAL_APPLICATION_STAGES = frozenset({"closed", "decision_received"})
+_TERMINAL_KANBAN_STAGES = frozenset({"DELIVERED", "CLOSED", "DECISION_RECEIVED", "COMPLETED", "DISPATCHED"})
+
+
+def _normalize_person_key(value: str) -> str:
+	return re.sub(r"\s+", " ", (value or "").strip().lower())
+
+
+def _application_is_finished_for_duplicate(app: Application) -> bool:
+	status = (getattr(app, "application_status", "") or "").strip().lower()
+	if status in _TERMINAL_APPLICATION_STATUSES:
+		return True
+	stage = (getattr(app, "current_stage", "") or "").strip().lower()
+	if stage in _TERMINAL_APPLICATION_STAGES:
+		return True
+	kanban = (getattr(app, "kanban_stage", "") or "").strip().upper()
+	return kanban in _TERMINAL_KANBAN_STAGES
+
+
+def find_duplicate_open_application(
+	*,
+	payer,
+	owner_user,
+	service,
+	applicant_name: str = "",
+):
+	"""Block a second open case for the same applicant name + same service."""
+	from core.utils.customer_name import extract_applicant_from_notes, resolve_application_customer_name
+
+	if service is None:
+		return None
+
+	name_key = _normalize_person_key(applicant_name)
+	if not name_key:
+		return None
+
+	owner_ids = {getattr(payer, "id", None), getattr(owner_user, "id", None)}
+	owner_ids.discard(None)
+
+	service_filter = Q(service=service)
+	service_type = (getattr(service, "service_type", "") or "").strip()
+	if service_type:
+		service_filter |= Q(service__service_type=service_type)
+
+	queryset = (
+		Application.objects.filter(Q(user_id__in=owner_ids) | Q(created_by_id__in=owner_ids))
+		.filter(service_filter)
+		.select_related("service", "user")
+		.order_by("-id")
+	)
+
+	for app in queryset:
+		if _application_is_finished_for_duplicate(app):
+			continue
+		notes = getattr(app, "notes", "") or ""
+		existing_name = _normalize_person_key(
+			extract_applicant_from_notes(notes) or resolve_application_customer_name(app)
+		)
+		if existing_name and existing_name == name_key:
+			return app
+	return None
+
+
 def generate_reference_number():
 	prefix = timezone.now().strftime("FO-%Y%m")
 	latest = Application.objects.filter(reference_number__startswith=prefix).aggregate(Max("id"))["id__max"]
@@ -3516,6 +3631,28 @@ def _deny_if_staff_lacks_task_access(user, task):
 	"""Return a 404 response when non-managers try to access another staffer's task."""
 	if isinstance(user, StaffUser) and not staff_can_access_task(user, task):
 		return api_error("Task not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+	return None
+
+
+def _current_kanban_for_app(app) -> str:
+	persisted = ApplicationListCreateAPIView.normalize_persisted_kanban_stage(
+		getattr(app, "kanban_stage", "") or ""
+	)
+	if persisted:
+		return persisted
+	return ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
+
+
+def _deny_if_staff_cannot_advance_stage(user, application, requested_stage: str):
+	"""Line staff cannot complete a pipeline step they do not currently own."""
+	ok, message = staff_can_advance_kanban_stage(
+		user,
+		application,
+		from_stage=_current_kanban_for_app(application),
+		to_stage=requested_stage,
+	)
+	if not ok:
+		return api_error(message, error_code="STAGE_NOT_ASSIGNED", http_status=status.HTTP_403_FORBIDDEN)
 	return None
 
 
@@ -6926,6 +7063,9 @@ class ApplicationListCreateAPIView(APIView):
 				.annotate(pending_misc_charge_count=pending_misc_charge_count)
 				.order_by("-created_at")
 			)
+		if not self._is_staff_request(request):
+			for app in queryset:
+				_refresh_unpaid_pricing_snapshot(app)
 		serialized = ApplicationSerializer(queryset, many=True).data
 		for index, app in enumerate(queryset):
 			serialized[index]["stage"] = self.resolve_kanban_stage_for_app(app)
@@ -7043,6 +7183,27 @@ class ApplicationCreateAPIView(APIView):
 		except ValueError as exc:
 			return api_error(str(exc), error_code="EMAIL_NOT_VERIFIED", http_status=status.HTTP_400_BAD_REQUEST)
 
+		duplicate = find_duplicate_open_application(
+			payer=core_user,
+			owner_user=owner_user,
+			service=service,
+			applicant_name=applicant_name,
+		)
+		if duplicate:
+			service_label = (
+				getattr(getattr(duplicate, "service", None), "service_name", "")
+				or getattr(service, "service_name", "")
+				or "this service"
+			)
+			return api_error(
+				(
+					f"An open application already exists for this person and {service_label} "
+					f"({duplicate.reference_number}). Continue that case instead of starting a new one."
+				),
+				error_code="DUPLICATE_APPLICATION",
+				http_status=status.HTTP_409_CONFLICT,
+			)
+
 		app = Application.objects.create(
 			user=owner_user,
 			created_by=created_by_user,
@@ -7102,6 +7263,15 @@ class ApplicationDetailAPIView(APIView):
 		app = self.get_object(request, reference_number)
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		if not isinstance(getattr(request, "user", None), StaffUser):
+			app = _refresh_unpaid_pricing_snapshot(app)
+		elif ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app) == "REVIEW_PENDING":
+			try:
+				from core.services.form_review_task_service import ensure_form_review_task
+
+				ensure_form_review_task(app.id)
+			except Exception:
+				logger.exception("ensure_form_review_task failed for %s", reference_number)
 		response_data = ApplicationSerializer(app).data
 		response_data["stage"] = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 		findings_payload = _latest_audit_findings_payload(app)
@@ -7162,6 +7332,10 @@ class ApplicationDetailAPIView(APIView):
 		elif requested_stage == "AUDIT_COMPLETED":
 			requested_stage = "ASSESSMENT_COMPLETED"
 
+		denied_stage = _deny_if_staff_cannot_advance_stage(request.user, app, requested_stage)
+		if denied_stage:
+			return denied_stage
+
 		stage_before = (app.current_stage or "").strip().lower()
 		status_before = (app.application_status or "").strip().lower()
 
@@ -7183,9 +7357,9 @@ class ApplicationDetailAPIView(APIView):
 		app.save(update_fields=["kanban_stage", "current_stage", "application_status", "updated_at"])
 
 		try:
-			from core.services.task_completion_service import auto_complete_tasks_for_stage
+			from core.services.task_completion_service import sync_workload_tasks_for_stage
 
-			auto_complete_tasks_for_stage(
+			sync_workload_tasks_for_stage(
 				app,
 				stage_after=(app.current_stage or "").strip().lower(),
 				status_after=(app.application_status or "").strip().lower(),
@@ -7193,7 +7367,7 @@ class ApplicationDetailAPIView(APIView):
 				actor=request.user if isinstance(request.user, StaffUser) else None,
 			)
 		except Exception:
-			logger.exception("auto_complete_tasks_for_stage failed for %s", reference_number)
+			logger.exception("sync_workload_tasks_for_stage failed for %s", reference_number)
 
 		if stage_before != (app.current_stage or "").strip().lower() or status_before != (
 			app.application_status or ""
@@ -7311,6 +7485,15 @@ class ApplicationDetailByIdAPIView(APIView):
 		if not app:
 			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
+		resolved_stage = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
+		if resolved_stage == "REVIEW_PENDING":
+			try:
+				from core.services.form_review_task_service import ensure_form_review_task
+
+				ensure_form_review_task(app.id)
+			except Exception:
+				logger.exception("ensure_form_review_task failed for application %s", application_id)
+
 		response_data = ApplicationSerializer(app).data
 		response_data["stage"] = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 		findings_payload = _latest_audit_findings_payload(app)
@@ -7396,6 +7579,10 @@ class ApplicationDetailByIdAPIView(APIView):
 					.exists()
 				)
 				requested_stage = "FORM_FILLING" if has_docs else "DOCUMENT_UPLOAD_PENDING"
+
+			denied_stage = _deny_if_staff_cannot_advance_stage(request.user, app, requested_stage)
+			if denied_stage:
+				return denied_stage
 
 			app.kanban_stage = requested_stage
 			updated_fields.append("kanban_stage")
@@ -7608,13 +7795,13 @@ class ApplicationDetailByIdAPIView(APIView):
 
 		# Keep Workload / My Cases in sync when Pipeline stage moves (incl. Delivered).
 		try:
-			from core.services.task_completion_service import auto_complete_tasks_for_stage
+			from core.services.task_completion_service import sync_workload_tasks_for_stage
 
 			kanban_after = (
 				ApplicationListCreateAPIView.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
 				or ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 			)
-			auto_complete_tasks_for_stage(
+			sync_workload_tasks_for_stage(
 				app,
 				stage_after=stage_after,
 				status_after=status_after,
@@ -7622,7 +7809,7 @@ class ApplicationDetailByIdAPIView(APIView):
 				actor=request.user if isinstance(request.user, StaffUser) else None,
 			)
 		except Exception:
-			logger.exception("auto_complete_tasks_for_stage failed for application %s", app.id)
+			logger.exception("sync_workload_tasks_for_stage failed for application %s", app.id)
 
 		response_data = ApplicationSerializer(app).data
 		response_data["stage"] = requested_stage if "stage" in request.data else ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
@@ -9153,6 +9340,8 @@ class AuditResultAdminAPIView(APIView):
 			detail_rows = _application_email_detail_rows(application)
 
 			if application.audit_result == "green":
+				application = _apply_audit_snapshot(application)
+				pay_url = _payment_upload_link(application)
 				currency = _audit_currency()
 				amount_due_label = format_email_money(
 					to_major_units(application.amount_due_pence or 0, currency),
@@ -9176,7 +9365,7 @@ class AuditResultAdminAPIView(APIView):
 						f"Your documents for {service_name} have been verified.\n"
 						f"Please complete your payment of {amount_due_label} to proceed.\n\n"
 						f"{_application_details_plain(detail_rows)}\n\n"
-						f"Pay now: {dashboard_url}\n\n"
+						f"Pay now: {pay_url}\n\n"
 						"FlyOCI"
 					),
 					html_message=_render_email_html(
@@ -9188,7 +9377,7 @@ class AuditResultAdminAPIView(APIView):
 							f"{_application_details_html(detail_rows)}"
 						),
 						cta_label="Pay Now",
-						cta_url=dashboard_url,
+						cta_url=pay_url,
 					),
 				)
 			elif application.audit_result == "amber":
@@ -9609,6 +9798,9 @@ class TaskListAPIView(APIView):
 		if status_filter:
 			tasks = tasks.filter(status=status_filter)
 
+		from core.services.task_completion_service import exclude_replaced_duplicate_tasks
+
+		tasks = exclude_replaced_duplicate_tasks(tasks)
 		tasks = tasks[:limit]
 		task_list = list(tasks)
 		try:
@@ -9619,6 +9811,55 @@ class TaskListAPIView(APIView):
 			logger.exception("sync_obsolete_open_tasks failed on task list")
 		serializer = TaskListSerializer(task_list, many=True)
 		return api_success("Tasks retrieved successfully.", serializer.data)
+
+
+class StaffAllCasesListAPIView(APIView):
+	"""Read-only directory of all cases for staff — assignee visible; task detail enforces open access."""
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated, StaffRolePermission]
+	allowed_staff_roles = ['admin', 'ops_manager', 'case_processor', 'reviewer', 'support_agent']
+
+	def get(self, request):
+		limit = min(int(request.query_params.get('limit', 500)), 1000)
+		status_filter = request.query_params.get('status')
+
+		tasks = (
+			Task.objects
+			.select_related('application', 'application__user', 'application__service', 'assigned_staff')
+			.annotate(
+				priority_rank=PRIORITY_RANK,
+				express_rank=Case(
+					When(
+						Q(application__fee_plan_code__iexact="express")
+						| Q(application__fee_plan_code__istartswith="express")
+						| Q(application__fee_plan_code__iendswith="__express")
+						| Q(application__fee_plan_code__iexact="urgent")
+						| Q(application__fee_plan_code__istartswith="urgent"),
+						then=1,
+					),
+					default=0,
+					output_field=IntegerField(),
+				),
+			)
+			.order_by('-express_rank', '-updated_at', '-id')
+		)
+
+		if status_filter:
+			tasks = tasks.filter(status=status_filter)
+
+		from core.services.task_completion_service import exclude_replaced_duplicate_tasks
+
+		tasks = exclude_replaced_duplicate_tasks(tasks)
+		tasks = tasks[:limit]
+		task_list = list(tasks)
+		try:
+			from core.services.task_completion_service import sync_obsolete_open_tasks
+
+			sync_obsolete_open_tasks(tasks=task_list)
+		except Exception:
+			logger.exception("sync_obsolete_open_tasks failed on all cases list")
+		serializer = TaskListSerializer(task_list, many=True)
+		return api_success("All cases retrieved successfully.", serializer.data)
 
 
 class TaskDetailAPIView(APIView):
@@ -9647,6 +9888,7 @@ class TaskDetailAPIView(APIView):
 			return denied
 
 		previous_status = task.status
+		actor = request.user if isinstance(request.user, StaffUser) else None
 
 		# Only allow updating specific fields
 		allowed_fields = ['status', 'priority', 'completion_notes', 'completed_at', 'is_sla_breached']
@@ -9662,12 +9904,19 @@ class TaskDetailAPIView(APIView):
 			end_ts = task.completed_at or timezone.now()
 			if task.created_at and end_ts >= task.created_at:
 				task.time_taken_minutes = int((end_ts - task.created_at).total_seconds() // 60)
+			if actor and not task.completed_by_id:
+				task.completed_by = actor
+		elif "status" in request.data and str(request.data["status"]).strip().lower() in {
+			"new",
+			"in_progress",
+			"blocked",
+		}:
+			task.completed_by = None
 
 		task.updated_at = timezone.now()
 		task.save()
 
 		if "status" in request.data:
-			actor = request.user if isinstance(request.user, StaffUser) else None
 			new_status = str(request.data["status"]).strip().lower()
 			prev_status = str(previous_status or "").strip().lower()
 			need_help = str(request.data.get("need_help") or "").strip().lower() in {"1", "true", "yes"}
@@ -10036,7 +10285,7 @@ class FullPaymentVerifyAPIView(APIView):
 			]
 		)
 		_ensure_payment_confirmed_processing_task(application)
-		_send_payment_confirmed_upload_email(application)
+		_queue_payment_confirmed_upload_email(application)
 
 		return api_success("Full payment verified successfully.", ApplicationSerializer(application).data)
 
@@ -10090,7 +10339,7 @@ def _mark_application_full_payment_paid(application: Application, *, payment_id:
 		]
 	)
 	_ensure_payment_confirmed_processing_task(application)
-	_send_payment_confirmed_upload_email(application)
+	_queue_payment_confirmed_upload_email(application)
 	return application
 
 
@@ -10618,7 +10867,7 @@ class PassportRenewalQuoteVerifyAPIView(APIView):
 			]
 		)
 		_ensure_payment_confirmed_processing_task(application)
-		_send_payment_confirmed_upload_email(application)
+		_queue_payment_confirmed_upload_email(application)
 
 		_send_application_email(
 			application,

@@ -25,7 +25,10 @@ import {
   isTaskClosedOut,
   isTaskCompleted,
   isTaskPending,
+  formatTaskCompletionAttribution,
+  formatTaskDisplayStatus,
   formatTaskStatusLabel,
+  isMeaningfulCompletedTask,
   taskStatusBadgeClass,
   listAdminTasks,
   listOwnStaffLeave,
@@ -148,12 +151,15 @@ export function WorkloadView({
   embedded = false,
   focusTab = null,
   externalSearch,
+  ownChrome,
 }: {
   embedded?: boolean;
   /** When opened from dashboard (no URL ?tab=), force Overview/Reassigns/etc. */
   focusTab?: string | null;
   /** When embedded (e.g. My Cases → Workload), use the host page search. */
   externalSearch?: string;
+  /** Use this view's navbar filters/actions even when embedded on another page. */
+  ownChrome?: boolean;
 }) {
   const { adminUser } = useAdminAuth();
   const router = useRouter();
@@ -385,7 +391,7 @@ export function WorkloadView({
       if (isTaskPending(task)) {
         counts[staffId].pending += 1;
       }
-      if (isTaskCompleted(task)) {
+      if (isMeaningfulCompletedTask(task)) {
         counts[staffId].completed += 1;
       }
     }
@@ -408,7 +414,7 @@ export function WorkloadView({
 
     for (const task of taskItems) {
       const isPending = isTaskPending(task);
-      const isCompleted = isTaskCompleted(task);
+      const isCompleted = isMeaningfulCompletedTask(task);
 
       if (!isTaskUnassigned(task)) {
         assigned += 1;
@@ -1075,7 +1081,7 @@ export function WorkloadView({
           ),
         }
       : { title: "Workload", icon: UserCog },
-    { enabled: !embedded },
+    { enabled: ownChrome ?? !embedded },
   );
 
   if (!canManageTasks) {
@@ -1550,6 +1556,7 @@ export function WorkloadView({
                       </button>
                     </th>
                     <SortableTh label="Status" sortKey="status" activeKey={taskSortKey} dir={taskSortDir} onSort={handleTaskSort} />
+                    <th className="hidden lg:table-cell px-3 py-2 text-left font-medium">Completed by</th>
                     <th className="hidden lg:table-cell px-3 py-2 text-left font-medium">
                       <button
                         type="button"
@@ -1592,7 +1599,7 @@ export function WorkloadView({
                 <tbody className="divide-y divide-[#E5EAF0]">
                   {filteredTasks.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-3 py-6 text-center text-[#627D98]">
+                      <td colSpan={9} className="px-3 py-6 text-center text-[#627D98]">
                         No tasks match filters.
                       </td>
                     </tr>
@@ -1603,7 +1610,7 @@ export function WorkloadView({
                       const assignedToSelf = staffIdsMatch(task.assigned_staff, adminUser?.id);
                       const isClosedOut = isTaskClosedOut(task);
                       const effectiveStatus = getTaskEffectiveStatus(task);
-                      const displayStatus = formatTaskStatusLabel(effectiveStatus);
+                      const displayStatus = formatTaskDisplayStatus(task);
                       const createdAt = getTaskCreatedAt(task);
                       return (
                         <tr
@@ -1640,6 +1647,11 @@ export function WorkloadView({
                             >
                               {displayStatus}
                             </span>
+                          </td>
+                          <td className="hidden lg:table-cell px-3 py-2 text-[11px] text-[#334E68]">
+                            {isMeaningfulCompletedTask(task)
+                              ? formatTaskCompletionAttribution(task, adminUser?.id)
+                              : "—"}
                           </td>
                           <td className="hidden lg:table-cell px-3 py-2 text-[#102A43]">
                             {assignedToSelf ? (

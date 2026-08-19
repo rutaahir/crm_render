@@ -21,6 +21,71 @@ PENDING_TASK_STATUSES = ["new", "in_progress", "blocked"]
 FORM_REVIEW_SLA_HOURS = 24
 FORM_REVIEW_ALERT_TYPE = "form_review_pending"
 FORM_REVIEW_NOTIFY_ROLES = ("admin", "ops_manager")
+FORM_REVIEW_ASSIGNEE_ROLES = frozenset({"case_processor", "reviewer", "ops_manager"})
+
+
+def _staff_can_take_form_review(staff: StaffUser | None) -> bool:
+    if not staff or not staff.is_active:
+        return False
+    if str(getattr(staff, "access_scope", "") or "") == "easyfly_only":
+        return False
+    return str(getattr(staff, "role", "") or "").strip().lower() in FORM_REVIEW_ASSIGNEE_ROLES
+
+
+def _resolve_form_review_assignee(
+    application: Application,
+    *,
+    submitted_by: StaffUser | None = None,
+) -> tuple[StaffUser | None, str]:
+    from core.services.task_routing_service import resolve_assignee_for_application, resolve_routed_staff
+
+    routed = resolve_routed_staff(application, task_type="form_review")
+    if routed:
+        return routed, "routing"
+
+    if _staff_can_take_form_review(submitted_by):
+        return submitted_by, "submitted_by"
+
+    previous_form_filling = (
+        Task.objects.filter(application=application, task_type="form_filling", assigned_staff__isnull=False)
+        .select_related("assigned_staff")
+        .order_by("-id")
+        .first()
+    )
+    if previous_form_filling and _staff_can_take_form_review(previous_form_filling.assigned_staff):
+        return previous_form_filling.assigned_staff, "form_filling_owner"
+
+    assignee = resolve_assignee_for_application(
+        application,
+        task_type="form_review",
+        roles=["case_processor", "reviewer", "ops_manager"],
+    )
+    if assignee:
+        return assignee, "auto"
+
+    return None, ""
+
+
+def _assign_form_review_task(
+    task: Task,
+    application: Application,
+    *,
+    submitted_by: StaffUser | None = None,
+) -> bool:
+    if task.assigned_staff_id:
+        return False
+
+    from core.services.task_notification_service import notify_staff_task_assigned
+
+    assignee, assignment_source = _resolve_form_review_assignee(application, submitted_by=submitted_by)
+    if not assignee:
+        return False
+
+    task.assigned_staff = assignee
+    task.updated_at = timezone.now()
+    task.save(update_fields=["assigned_staff", "updated_at"])
+    notify_staff_task_assigned(task, assignment_source=assignment_source or "auto", staff=assignee)
+    return True
 
 
 def _form_review_task_marker(application_id: int, round_key: str) -> str:
@@ -53,11 +118,11 @@ def _cancel_other_open_form_review_tasks(application: Application, keep_marker: 
     for task in others:
         notes = (task.completion_notes or "").strip()
         task.completion_notes = (
-            f"{notes}\nSuperseded by a new form review request.".strip()
+            f"{notes}\nReplaced by a newer form review task.".strip()
             if notes
-            else "Superseded by a new form review request."
+            else "Replaced by a newer form review task."
         )
-        task.status = "cancelled"
+        task.status = "completed"
         task.completed_at = now_ts
         task.updated_at = now_ts
         task.save(update_fields=["completion_notes", "status", "completed_at", "updated_at"])
@@ -222,7 +287,7 @@ def ensure_form_review_task(
 ) -> Task | None:
     """
     Create one open form_review task when staff sends a case to Review Pending.
-    Notifies admin + ops manager to assign and complete the review.
+    Assigns to routing / workload rules, else the submitter or form-filling owner.
     """
     with transaction.atomic():
         application = (
@@ -247,6 +312,7 @@ def ensure_form_review_task(
             .first()
         )
         if existing:
+            _assign_form_review_task(existing, application, submitted_by=submitted_by)
             return existing
 
         _cancel_other_open_form_review_tasks(application, task_marker)
@@ -262,20 +328,13 @@ def ensure_form_review_task(
 
         description = (
             f"{task_marker} Case {application.reference_number}: Form review required "
-            f"({service_name}). Senior/admin review before submission approval. "
+            f"({service_name}). Review completed form and documents before submission approval. "
             f"Review within {FORM_REVIEW_SLA_HOURS}h. Deadline: {deadline_label}."
         )
 
-        from core.services.task_routing_service import resolve_assignee_for_application, resolve_routed_staff
         from core.services.task_notification_service import notify_staff_task_assigned
 
-        routed = resolve_routed_staff(application, task_type="form_review")
-        assignee = resolve_assignee_for_application(
-            application,
-            task_type="form_review",
-            roles=["case_processor", "reviewer", "ops_manager"],
-        )
-        assignment_source = "routing" if routed and assignee and routed.id == assignee.id else "auto"
+        assignee, assignment_source = _resolve_form_review_assignee(application, submitted_by=submitted_by)
 
         task = Task.objects.create(
             application=application,

@@ -37,26 +37,35 @@ class StaffCaseAccessHelperTests(SimpleTestCase):
 		admin = StaffUser(role="admin", username="admin", password="x", full_name="Admin")
 		admin.id = 1
 
-		own_task = SimpleNamespace(assigned_staff_id=10, application_id=99)
-		peer_task = SimpleNamespace(assigned_staff_id=20, application_id=99)
-		unassigned = SimpleNamespace(assigned_staff_id=None, application_id=99)
+		own_task = SimpleNamespace(assigned_staff_id=10, application_id=99, status="in_progress")
+		peer_task = SimpleNamespace(assigned_staff_id=20, application_id=99, status="in_progress")
+		unassigned = SimpleNamespace(assigned_staff_id=None, application_id=99, status="in_progress")
+		completed_own = SimpleNamespace(
+			assigned_staff_id=10,
+			application_id=99,
+			status="completed",
+			completed_by_id=10,
+		)
 
 		self.assertTrue(staff_can_access_task(alice, own_task))
+		self.assertTrue(staff_can_access_task(alice, completed_own))
 		self.assertFalse(staff_can_access_task(alice, peer_task))
 		self.assertFalse(staff_can_access_task(alice, unassigned))
 		self.assertTrue(staff_can_access_task(admin, peer_task))
 
+	@patch("core.staff_case_access.staff_has_closed_task_on_application", return_value=False)
 	@patch("core.staff_case_access.staff_is_primary_assignee", return_value=False)
-	def test_leftover_task_hidden_when_someone_else_owns_case(self, _mock_primary):
-		"""Spartan has an old task, but Parita owns the case → Spartan cannot see it."""
+	def test_leftover_task_hidden_when_someone_else_owns_case(self, _mock_primary, _mock_closed):
+		"""Spartan has an old open task, but Parita owns the case → Spartan cannot see it."""
 		spartan = StaffUser(role="case_processor", username="spartan1", password="x", full_name="Spartan")
 		spartan.id = 10
-		leftover = SimpleNamespace(assigned_staff_id=10, application_id=75)
+		leftover = SimpleNamespace(assigned_staff_id=10, application_id=75, status="in_progress")
 		self.assertFalse(staff_can_access_task(spartan, leftover))
 		self.assertFalse(staff_can_access_application(spartan, SimpleNamespace(id=75)))
 
+	@patch("core.staff_case_access.staff_has_closed_task_on_application", return_value=False)
 	@patch("core.staff_case_access.staff_is_primary_assignee")
-	def test_application_access_uses_primary_owner(self, mock_primary):
+	def test_application_access_uses_primary_owner(self, mock_primary, _mock_closed):
 		alice = StaffUser(role="case_processor", username="alice", password="x", full_name="Alice")
 		alice.id = 10
 		admin = StaffUser(role="admin", username="admin", password="x", full_name="Admin")

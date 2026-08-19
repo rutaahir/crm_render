@@ -1449,6 +1449,13 @@ class Task(models.Model):
     sla_hours = models.IntegerField(null=True, blank=True)
     time_taken_minutes = models.IntegerField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    completed_by = models.ForeignKey(
+        'StaffUser',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='completed_tasks',
+    )
     is_sla_breached = models.BooleanField(default=False)
     completion_notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

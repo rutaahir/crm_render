@@ -743,9 +743,12 @@ export const verifyApplicantEmailOtp = async (payload: {
 export type CustomerApplicationSummary = {
   id: number;
   reference_number: string;
+  service?: number | string | null;
   service_name?: string;
   service_type?: string;
   application_status?: string;
+  current_stage?: string;
+  stage?: string;
   customer_name?: string;
   notes?: string;
   created_by?: number | null;

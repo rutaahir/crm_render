@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import { Suspense, type ComponentType } from "react";
 import { PageLoader } from "@/components/ui/PageLoader";
 import { AdminChromeIsolation } from "@/components/console/AdminPageChromeContext";
+import { AdminEmbedQueryProvider } from "@/lib/admin-embed-query";
 import { WorkloadView } from "@/components/console/workload/WorkloadView";
 import { KanbanView } from "@/components/console/kanban/KanbanView";
 
@@ -97,11 +98,14 @@ export function DashboardEmbedPanel({ href }: { href: string }) {
   }
 
   const Page = prefixed;
+  const embedQuery = href.includes("?") ? href.slice(href.indexOf("?") + 1) : "";
   return (
     <AdminChromeIsolation>
-      <Suspense fallback={<Loading />}>
-        <Page />
-      </Suspense>
+      <AdminEmbedQueryProvider query={embedQuery}>
+        <Suspense fallback={<Loading />}>
+          <Page />
+        </Suspense>
+      </AdminEmbedQueryProvider>
     </AdminChromeIsolation>
   );
 }

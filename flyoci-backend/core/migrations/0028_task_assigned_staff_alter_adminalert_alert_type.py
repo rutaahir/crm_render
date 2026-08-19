@@ -16,7 +16,7 @@ class Migration(migrations.Migration):
                 migrations.RunSQL(
                     sql="""
                         ALTER TABLE `tasks`
-                        ADD COLUMN `assigned_staff_id` bigint NULL,
+                        ADD COLUMN `assigned_staff_id` int NULL,
                         ADD CONSTRAINT `tasks_assigned_staff_id_a7a014aa_fk_staff_users_id`
                         FOREIGN KEY (`assigned_staff_id`) REFERENCES `staff_users`(`id`);
                     """,

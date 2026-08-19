@@ -19,12 +19,14 @@ import { createPortal } from "react-dom";
 import {
   DndContext,
   closestCenter,
+  DragOverlay,
   KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
   type CollisionDetection,
   type DragEndEvent,
+  type DragStartEvent,
 } from "@dnd-kit/core";
 import {
   SortableContext,
@@ -76,6 +78,9 @@ import {
   LayoutTemplate,
   GitBranch,
   RotateCcw,
+  Lock,
+  Unlock,
+  GripVertical,
 } from "lucide-react";
 
 type NavItem = {
@@ -96,6 +101,7 @@ type SidebarOrder = {
 };
 
 const SIDEBAR_ORDER_KEY = (userId: string | number) => `flyoci:admin-sidebar-order:${userId}`;
+const SIDEBAR_DRAG_UNLOCK_KEY = (userId: string | number) => `flyoci:admin-sidebar-drag-unlock:${userId}`;
 
 function groupDragId(groupId: string) {
   return `group:${groupId}`;
@@ -170,6 +176,24 @@ function saveSidebarOrder(userId: string | number | undefined, order: SidebarOrd
   }
 }
 
+function loadSidebarDragUnlocked(userId: string | number | undefined): boolean {
+  if (userId == null || typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(SIDEBAR_DRAG_UNLOCK_KEY(userId)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveSidebarDragUnlocked(userId: string | number | undefined, unlocked: boolean) {
+  if (userId == null || typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SIDEBAR_DRAG_UNLOCK_KEY(userId), unlocked ? "1" : "0");
+  } catch {
+    // ignore quota / private mode
+  }
+}
+
 /** Nested group+item sortables: only collide with matching type. */
 const sidebarCollisionDetection: CollisionDetection = (args) => {
   const activeId = String(args.active.id);
@@ -210,8 +234,8 @@ function SortableNavGroup({
         setNodeRef,
         style: {
           transform: CSS.Transform.toString(transform),
-          transition,
-          opacity: isDragging ? 0.85 : 1,
+          transition: isDragging ? transition : `${transition}, transform 200ms ease`,
+          opacity: isDragging ? 0.45 : 1,
           zIndex: isDragging ? 20 : undefined,
         },
         isDragging,
@@ -249,8 +273,8 @@ function SortableNavItem({
         setNodeRef,
         style: {
           transform: CSS.Transform.toString(transform),
-          transition,
-          opacity: isDragging ? 0.8 : 1,
+          transition: isDragging ? transition : `${transition}, transform 200ms ease`,
+          opacity: isDragging ? 0.4 : 1,
           zIndex: isDragging ? 30 : undefined,
         },
         isDragging,
@@ -285,6 +309,8 @@ export function Sidebar({
   const [modulePermissions, setModulePermissions] = useState<Record<string, boolean> | null>(null);
   const [sidebarOrder, setSidebarOrder] = useState<SidebarOrder | null>(null);
   const [orderReady, setOrderReady] = useState(false);
+  const [dragUnlocked, setDragUnlocked] = useState(false);
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!adminUser?.id) return;
@@ -313,6 +339,7 @@ export function Sidebar({
       return;
     }
     setSidebarOrder(loadSidebarOrder(userId));
+    setDragUnlocked(loadSidebarDragUnlocked(userId));
     setOrderReady(true);
   }, [userId]);
 
@@ -347,6 +374,7 @@ export function Sidebar({
         items: [
           { name: dashboardLabel, href: dashboardHref, icon: BarChart3 },
           ...(canViewMyCases ? [{ name: "My Cases", href: "/admin/my-cases", icon: ClipboardList }] : []),
+          { name: "All cases", href: "/admin/all-cases", icon: List },
           { name: "Pipeline", href: "/admin/kanban", icon: KanbanSquare },
           { name: "Workload", href: "/admin/workload", icon: UserCog },
         ],
@@ -408,17 +436,24 @@ export function Sidebar({
         return false;
       }
 
-      if (!hasFlyOciConsoleAccess(accessScope) && (item.href === "/admin" || item.href.startsWith("/admin/my-cases"))) {
+      if (!hasFlyOciConsoleAccess(accessScope) && (item.href === "/admin" || item.href.startsWith("/admin/my-cases") || item.href === "/admin/all-cases")) {
         return false;
       }
 
       if ((role || "").toLowerCase() === "admin") return true;
       if (item.href === dashboardHref) return true;
       if (!modulePermissions) {
-        return item.href === dashboardHref || (canViewMyCases && item.href === "/admin/my-cases");
+        return (
+          item.href === dashboardHref ||
+          (canViewMyCases && item.href === "/admin/my-cases") ||
+          item.href === "/admin/all-cases"
+        );
       }
       if (item.href === "/admin/my-cases") {
         return canViewMyCases && canAccessAdminRoute(item.href, modulePermissions, role);
+      }
+      if (item.href === "/admin/all-cases") {
+        return canAccessAdminRoute(item.href, modulePermissions, role);
       }
       if (item.href === "/admin/easyfly" && hasEasyFlyConsoleAccess(accessScope)) return true;
       return canAccessAdminRoute(item.href, modulePermissions, role);
@@ -456,10 +491,10 @@ export function Sidebar({
     return () => mq.removeEventListener("change", update);
   }, []);
 
-  const canDrag = isDesktop && !collapsed;
+  const canDrag = isDesktop && !collapsed && dragUnlocked;
 
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 10 } }),
+    useSensor(PointerSensor, { activationConstraint: { distance: dragUnlocked ? 6 : 9999 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
@@ -483,8 +518,14 @@ export function Sidebar({
     [visibleGroups],
   );
 
+  const handleDragStart = useCallback((event: DragStartEvent) => {
+    if (!canDrag) return;
+    setActiveDragId(String(event.active.id));
+  }, [canDrag]);
+
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
+      setActiveDragId(null);
       if (!canDrag) return;
       const { active, over } = event;
       if (!over || active.id === over.id) return;
@@ -569,6 +610,28 @@ export function Sidebar({
     [canDrag, defaultNavGroups, persistOrder, resolveGroupIdFromOver, sidebarOrder, visibleGroups],
   );
 
+  const handleDragCancel = useCallback(() => {
+    setActiveDragId(null);
+  }, []);
+
+  const setDragUnlockedState = useCallback(
+    (next: boolean) => {
+      setDragUnlocked(next);
+      saveSidebarDragUnlocked(userId, next);
+      if (!next) setActiveDragId(null);
+    },
+    [userId],
+  );
+
+  const toggleDragUnlocked = useCallback(() => {
+    setDragUnlocked((current) => {
+      const next = !current;
+      saveSidebarDragUnlocked(userId, next);
+      if (!next) setActiveDragId(null);
+      return next;
+    });
+  }, [userId]);
+
   const resetOrder = useCallback(() => {
     setSidebarOrder(null);
     if (userId != null && typeof window !== "undefined") {
@@ -581,6 +644,22 @@ export function Sidebar({
   }, [userId]);
 
   const hasCustomOrder = Boolean(sidebarOrder);
+
+  const activeDragPreview = useMemo(() => {
+    if (!activeDragId) return null;
+    const groupId = parseGroupDragId(activeDragId);
+    if (groupId) {
+      const group = visibleGroups.find((entry) => entry.id === groupId);
+      return group ? { kind: "group" as const, label: group.label } : null;
+    }
+    const href = parseItemDragId(activeDragId);
+    if (!href) return null;
+    for (const group of visibleGroups) {
+      const item = group.items.find((entry) => entry.href === href);
+      if (item) return { kind: "item" as const, label: item.name, icon: item.icon };
+    }
+    return null;
+  }, [activeDragId, visibleGroups]);
 
   const linkClass = (isActive: boolean) =>
     cn(
@@ -643,7 +722,13 @@ export function Sidebar({
       </div>
 
       <nav className="flex-1 py-3 overflow-y-auto px-2.5 scrollbar-none">
-        <DndContext sensors={sensors} collisionDetection={sidebarCollisionDetection} onDragEnd={handleDragEnd}>
+        <DndContext
+          sensors={sensors}
+          collisionDetection={sidebarCollisionDetection}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+          onDragCancel={handleDragCancel}
+        >
           <SortableContext items={visibleGroups.map((group) => groupDragId(group.id))} strategy={verticalListSortingStrategy}>
             {visibleGroups.map((group, groupIndex) => (
               <SortableNavGroup key={group.id} id={group.id} canDrag={canDrag}>
@@ -802,6 +887,22 @@ export function Sidebar({
               </SortableNavGroup>
             ))}
           </SortableContext>
+          <DragOverlay
+            dropAnimation={{
+              duration: 220,
+              easing: "cubic-bezier(0.18, 0.67, 0.6, 1.22)",
+            }}
+          >
+            {activeDragPreview ? (
+              <div className="flex items-center gap-2 rounded-[10px] border border-[#009877]/40 bg-white px-3 py-2.5 text-sm font-semibold text-[#102A43] shadow-[0_12px_28px_rgba(15,42,67,0.18)] ring-1 ring-[#009877]/20">
+                <GripVertical className="h-4 w-4 shrink-0 text-[#009877]" />
+                {activeDragPreview.kind === "item" ? (
+                  <activeDragPreview.icon className="h-4 w-4 shrink-0 text-[#009877]" />
+                ) : null}
+                <span className="truncate">{activeDragPreview.label}</span>
+              </div>
+            ) : null}
+          </DragOverlay>
         </DndContext>
       </nav>
 
@@ -844,19 +945,61 @@ export function Sidebar({
         )}
 
       <div className="p-2 border-t border-[0.5px] border-[#D9E1EA] flex flex-col gap-1">
-        {hasCustomOrder && (!collapsed || mobileOpen) && (
+        {(!collapsed || mobileOpen) && (
+          <div className={cn("flex items-center gap-1", collapsed && "lg:hidden")}>
+            {hasCustomOrder ? (
+              <button
+                type="button"
+                onClick={resetOrder}
+                className="flex flex-1 items-center justify-center gap-1.5 px-2 py-1.5 rounded-[8px] text-[11px] font-semibold text-[#627D98] hover:bg-[#F5F7FA] hover:text-slate-800 transition-colors"
+                title="Reset sidebar order"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset order</span>
+              </button>
+            ) : (
+              <div className="flex-1" />
+            )}
+            <label
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-2 rounded-[8px] border px-2 py-1.5 transition-colors select-none",
+                dragUnlocked
+                  ? "border-[#009877]/35 bg-[#009877]/10 text-[#006F57]"
+                  : "border-[#D9E1EA] bg-white text-[#627D98] hover:bg-[#F5F7FA] hover:text-slate-800",
+                !hasCustomOrder && "flex-1 justify-center",
+              )}
+              title={dragUnlocked ? "Lock sidebar — disable drag and drop" : "Unlock sidebar — enable drag and drop"}
+            >
+              <input
+                type="checkbox"
+                checked={dragUnlocked}
+                onChange={(event) => setDragUnlockedState(event.target.checked)}
+                className="h-3.5 w-3.5 rounded border-[#CBD5E1] text-[#009877] focus:ring-[#009877]/30"
+              />
+              {dragUnlocked ? <Unlock className="h-3 w-3 shrink-0" /> : <Lock className="h-3 w-3 shrink-0" />}
+              <span className="text-[11px] font-semibold">{dragUnlocked ? "Unlocked" : "Locked"}</span>
+            </label>
+          </div>
+        )}
+        {collapsed && isDesktop && (
           <button
             type="button"
-            onClick={resetOrder}
+            onClick={toggleDragUnlocked}
             className={cn(
-              "flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-[8px] text-[11px] font-semibold text-[#627D98] hover:bg-[#F5F7FA] hover:text-slate-800 transition-colors",
-              collapsed && "lg:hidden",
+              "hidden lg:flex p-2 rounded-[10px] transition-colors w-full justify-center",
+              dragUnlocked
+                ? "text-[#009877] hover:bg-[#009877]/10"
+                : "text-slate-500 hover:bg-[#F5F7FA] hover:text-slate-800",
             )}
-            title="Reset sidebar order"
+            title={dragUnlocked ? "Lock sidebar order" : "Unlock sidebar order"}
           >
-            <RotateCcw className="h-3 w-3" />
-            <span>Reset order</span>
+            {dragUnlocked ? <Unlock className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
           </button>
+        )}
+        {dragUnlocked && canDrag && (!collapsed || mobileOpen) && (
+          <p className={cn("px-1 text-[10px] leading-snug text-[#829AB1]", collapsed && "lg:hidden")}>
+            Drag section titles or links to reorder.
+          </p>
         )}
         <motion.button
           onClick={() => setCollapsed(!collapsed)}

@@ -12,6 +12,7 @@ import {
   createAdminMiscCharge,
   downloadAdminApostilleDocumentBlob,
   getAdminApplicationMessages,
+  getAdminApplicationDetails,
   getAdminApplicationDocuments,
   listAdminMiscCharges,
   markPaidAdminMiscCharge,
@@ -26,6 +27,7 @@ import {
   listStaffUsers,
   sendAdminApostilleThreadMessage,
   submitAdminAuditResult,
+  staffIdsMatch,
   updateAdminApplicationStage,
   updateAdminApplicationNotes,
   type AdminApplication,
@@ -163,7 +165,7 @@ const getNextActionLabel = (stage: PipelineCase["stage"]): string => {
     PAYMENT_PENDING: "Follow up on payment confirmation",
     DOCUMENT_UPLOAD_PENDING: "Wait for customer document upload",
     FORM_FILLING: "Complete government application form",
-    REVIEW_PENDING: "Admin review of completed form",
+    REVIEW_PENDING: "Review completed form before submission",
     READY_FOR_SUBMISSION: "Submit application and enter reference number",
     SUBMITTED: "Monitor and update application result",
     DELIVERED: "Confirm delivery and close case",
@@ -578,7 +580,9 @@ export function SlideOverPanel({
   onStageResolved,
 }: SlideOverPanelProps) {
   const { adminUser } = useAdminAuth();
-  const canSendToAllTeam = adminUser?.role === "admin" || adminUser?.role === "ops_manager";
+  const isCaseManager = adminUser?.role === "admin" || adminUser?.role === "ops_manager";
+  const canSendToAllTeam = isCaseManager;
+  const [liveDetails, setLiveDetails] = useState<AdminApplication | null>(details ?? null);
   const autoMovedCorrectionRef = useRef<string | null>(null);
   const previousCaseIdRef = useRef<string | null>(null);
   const [activeTab, setActiveTab] = useState<"overview" | "messages" | "audit" | "documents" | "charges">("overview");
@@ -645,6 +649,10 @@ export function SlideOverPanel({
   useEffect(() => {
     setlatestdocuments(documents);
   }, [documents]);
+
+  useEffect(() => {
+    setLiveDetails(details ?? null);
+  }, [details]);
 
   useEffect(() => {
     const currentCaseId = caseData?.id ?? null;
@@ -1199,7 +1207,7 @@ export function SlideOverPanel({
   if (caseData?.slaBreached) warnings.push("SLA breached — case is overdue");
   if (isRejected) warnings.push("Application rejected — review required");
   if (isDocumentsRequired && !allFlaggedReuploaded) warnings.push("Waiting for customer to reupload documents");
-  if (effectiveStage === "REVIEW_PENDING") warnings.push("Awaiting admin/senior review before submission");
+  if (effectiveStage === "REVIEW_PENDING") warnings.push("Awaiting form review before submission");
 
   const correctedDocumentIds = useMemo(() => {
     if (requestedDocumentStatuses.length === 0 || correctionRequestedAt <= 0) {
@@ -1630,6 +1638,10 @@ export function SlideOverPanel({
       toast.error("Application id missing.");
       return;
     }
+    if (!isCaseManager) {
+      toast.error("Only admin or ops can move the stage manually.");
+      return;
+    }
 
     try {
       await updateAdminApplicationStage(details.id, targetStage, {
@@ -1756,6 +1768,32 @@ export function SlideOverPanel({
     }
   };
 
+  const caseDetails = liveDetails || details;
+  const assignedStaffId = caseDetails?.assigned_staff_id ?? null;
+  const assignedStaffLabel =
+    caseDetails?.assigned_staff != null && String(caseDetails.assigned_staff).trim()
+      ? String(caseDetails.assigned_staff)
+      : "Unassigned";
+  const ownsCurrentStepTask = assignedStaffId != null && staffIdsMatch(assignedStaffId, adminUser?.id);
+  const canPerformCurrentStep = isCaseManager || ownsCurrentStepTask;
+  const stepLockMessage = canPerformCurrentStep
+    ? ""
+    : assignedStaffId == null
+      ? effectiveStage === "REVIEW_PENDING"
+        ? "Form review is not assigned yet. Ask admin or ops to assign it, or refresh after routing updates."
+        : "This step is not assigned yet. Ask admin or ops to assign it before completing it."
+      : `This step is assigned to ${assignedStaffLabel}. You can view the case but cannot complete this step.`;
+
+  const refreshLiveDetails = async () => {
+    if (!details?.id) return;
+    try {
+      const updated = await getAdminApplicationDetails(details.id);
+      setLiveDetails(updated);
+    } catch {
+      // Keep the current view if refresh fails.
+    }
+  };
+
   const handleMoveToAuditReview = async () => {
     if (!details?.id) return;
     try {
@@ -1769,6 +1807,10 @@ export function SlideOverPanel({
 
   const handleSendToReview = async () => {
     if (!details?.id) return;
+    if (!canPerformCurrentStep) {
+      toast.error(stepLockMessage);
+      return;
+    }
     const checklistSummary = Object.entries(formChecklist)
       .map(([key, value]) => `${key}:${value ? "yes" : "no"}`)
       .join(", ");
@@ -1778,6 +1820,7 @@ export function SlideOverPanel({
         stage: "REVIEW_PENDING",
         notes: `${auditorNotes.trim()}\nChecklist: ${checklistSummary}`.trim(),
       });
+      await refreshLiveDetails();
       onStageResolved?.("REVIEW_PENDING");
       setActionBanner("Moved to Review Pending.");
     } catch (error) {
@@ -1787,12 +1830,17 @@ export function SlideOverPanel({
 
   const handleApproveForSubmission = async () => {
     if (!details?.id) return;
+    if (!canPerformCurrentStep) {
+      toast.error(stepLockMessage);
+      return;
+    }
     if (effectiveStage === "READY_FOR_SUBMISSION") {
       toast.success("Already approved. Use Mark as Submitted below.");
       return;
     }
     try {
       await patchAdminApplication(details.id, { stage: "READY_FOR_SUBMISSION" });
+      await refreshLiveDetails();
       onStageResolved?.("READY_FOR_SUBMISSION");
       setActionBanner("Application approved for submission. Enter government reference to mark submitted.");
       toast.success("Approved for submission.");
@@ -1803,11 +1851,16 @@ export function SlideOverPanel({
 
   const handleSendBackToForm = async () => {
     if (!details?.id) return;
+    if (!canPerformCurrentStep) {
+      toast.error(stepLockMessage);
+      return;
+    }
     try {
       await patchAdminApplication(details.id, {
         stage: "FORM_FILLING",
         notes: reviewSendBackReason.trim(),
       });
+      await refreshLiveDetails();
       onStageResolved?.("FORM_FILLING");
       setActionBanner("Sent back to Form Filling.");
     } catch (error) {
@@ -1822,6 +1875,10 @@ export function SlideOverPanel({
       toast.error("Government reference and submission date are required.");
       return;
     }
+    if (!canPerformCurrentStep) {
+      toast.error(stepLockMessage);
+      return;
+    }
 
     const formattedDate = submissionDate.includes("T")
       ? submissionDate
@@ -1833,6 +1890,7 @@ export function SlideOverPanel({
         submission_date: formattedDate,
         notes: `Submitted. Govt ref: ${submissionGovRef.trim()}`,
       });
+      await refreshLiveDetails();
       onStageResolved?.("SUBMITTED");
       setActionBanner("Marked as submitted.");
     } catch (error) {
@@ -1846,6 +1904,10 @@ export function SlideOverPanel({
       toast.error("Decision date is required.");
       return;
     }
+    if (!canPerformCurrentStep) {
+      toast.error(stepLockMessage);
+      return;
+    }
 
     try {
       const notesLine = decisionReference.trim() ? `Decision ref: ${decisionReference.trim()}` : "Decision recorded.";
@@ -1855,6 +1917,7 @@ export function SlideOverPanel({
         completion_date: `${decisionDate}T09:00:00`,
         notes: notesLine,
       });
+      await refreshLiveDetails();
       onStageResolved?.("DELIVERED");
       setActionBanner("Marked as delivered.");
     } catch (error) {
@@ -2040,7 +2103,7 @@ export function SlideOverPanel({
                           ["Stage", processStatusLabel],
                           ["Payment status", paymentStatusLabel],
                           ["SLA timer", caseData.slaTimer],
-                          ["Assigned staff", caseData.assignedTo || "Unassigned"],
+                          ["Assigned staff", assignedStaffLabel],
                           ["Created date", details?.created_at ? new Date(details.created_at).toLocaleString() : "-"],
                         ].map(([label, value]) => (
                           <div
@@ -3064,12 +3127,14 @@ export function SlideOverPanel({
                             onClick={() => {
                               void handleSendToReview();
                             }}
-                            disabled={!allChecklistComplete}
-                            className={`inline-flex items-center gap-1 rounded-lg bg-[#102A43] text-white px-3 py-2 text-xs font-semibold ${!allChecklistComplete ? "opacity-40 cursor-not-allowed" : ""}`}
+                            disabled={!allChecklistComplete || !canPerformCurrentStep}
+                            className={`inline-flex items-center gap-1 rounded-lg bg-[#102A43] text-white px-3 py-2 text-xs font-semibold ${!allChecklistComplete || !canPerformCurrentStep ? "opacity-40 cursor-not-allowed" : ""}`}
                           >
                             <MoveRight className="w-3 h-3" /> Send to Review
                           </button>
-                          {allChecklistComplete ? (
+                          {!canPerformCurrentStep ? (
+                            <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
+                          ) : allChecklistComplete ? (
                             <p className="text-xs text-emerald-700">All checklist items are complete. Ready to send to review.</p>
                           ) : (
                             <p className="text-xs text-[#627D98]">Complete all checklist items to proceed</p>
@@ -3130,13 +3195,24 @@ export function SlideOverPanel({
                   />
 
                   <div className="flex flex-wrap gap-2">
-                    <button onClick={() => { void handleApproveForSubmission(); }} className="inline-flex items-center gap-1 rounded-lg bg-[#009877] text-white px-3 py-2 text-xs font-semibold">
+                    <button
+                      onClick={() => { void handleApproveForSubmission(); }}
+                      disabled={!canPerformCurrentStep}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#009877] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
                       <CheckCircle className="w-3 h-3" /> Approve for Submission
                     </button>
-                    <button onClick={() => { void handleSendBackToForm(); }} className="inline-flex items-center gap-1 rounded-lg bg-[#B87333] text-white px-3 py-2 text-xs font-semibold">
+                    <button
+                      onClick={() => { void handleSendBackToForm(); }}
+                      disabled={!canPerformCurrentStep}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#B87333] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
                       <AlertTriangle className="w-3 h-3" /> Send Back to Form Filling
                     </button>
                   </div>
+                  {!canPerformCurrentStep ? (
+                    <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
+                  ) : null}
                 </div>
               )}
 
@@ -3156,9 +3232,16 @@ export function SlideOverPanel({
                     max={new Date().toISOString().split("T")[0]}
                     className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
                   />
-                  <button onClick={() => { void handleMarkSubmitted(); }} className="inline-flex items-center gap-1 rounded-lg bg-[#0B69B7] text-white px-3 py-2 text-xs font-semibold">
+                  <button
+                    onClick={() => { void handleMarkSubmitted(); }}
+                    disabled={!canPerformCurrentStep}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#0B69B7] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
                     Mark as Submitted
                   </button>
+                  {!canPerformCurrentStep ? (
+                    <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
+                  ) : null}
                 </div>
               )}
 
@@ -3181,9 +3264,16 @@ export function SlideOverPanel({
                     placeholder="Government reference (optional)"
                     className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
                   />
-                  <button onClick={() => { void handleMarkDelivered(); }} className="inline-flex items-center gap-1 rounded-lg bg-[#009877] text-white px-3 py-2 text-xs font-semibold">
+                  <button
+                    onClick={() => { void handleMarkDelivered(); }}
+                    disabled={!canPerformCurrentStep}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#009877] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
                     Mark as Delivered
                   </button>
+                  {!canPerformCurrentStep ? (
+                    <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
+                  ) : null}
                 </div>
               )}
 
@@ -3209,9 +3299,11 @@ export function SlideOverPanel({
                   <button onClick={() => setShowSendMessage((prev) => !prev)} className="flex items-center justify-center gap-2 bg-white border border-blue-200 text-slate-700 py-2 px-3 rounded-lg text-xs font-medium">
                     <MessageSquare className="w-4 h-4 text-[#0B69B7]" /> Send Message
                   </button>
+                  {isCaseManager ? (
                   <button onClick={() => setShowMoveStage((prev) => !prev)} className="flex items-center justify-center gap-2 bg-white border border-blue-200 text-slate-700 py-2 px-3 rounded-lg text-xs font-medium">
                     <MoveRight className="w-4 h-4 text-[#B87333]" /> Move Stage
                   </button>
+                  ) : null}
                   <button onClick={() => setActiveTab("documents")} className="flex items-center justify-center gap-2 bg-white border border-blue-200 text-slate-700 py-2 px-3 rounded-lg text-xs font-medium">
                     <FileText className="w-4 h-4 text-[#009877]" /> View Documents
                   </button>

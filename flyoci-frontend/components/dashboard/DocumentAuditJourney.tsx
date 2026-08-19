@@ -92,6 +92,7 @@ type OrderCartApp = {
   applicationId: number;
   referenceNumber: string;
   docsComplete: boolean;
+  questionnaireAnswers?: Answers;
 };
 type QuestionId = string;
 type DocumentStatus = "not_uploaded" | "uploaded" | "pending_reupload";
@@ -274,6 +275,9 @@ const emptyAnswersFromQuestions = (questions: JourneyQuestion[]): Answers => {
   }
   return next;
 };
+
+const answersHaveValues = (answers?: Answers | null): boolean =>
+  Object.values(answers || {}).some((value) => String(value || "").trim().length > 0);
 
 const SERVICES: Array<{
   id: ServiceId;
@@ -680,6 +684,7 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
   const refreshRedirectHandledRef = useRef(false);
   const autoServiceStartAppliedRef = useRef<string | null>(null);
   const preferredFeePlanRef = useRef("");
+  const auditIdRef = useRef<number | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [resumeHydrated, setResumeHydrated] = useState(() => !resumeReference);
   const [stage, setStage] = useState<FlowStage>("service");
@@ -712,6 +717,10 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
           applicationId: Number(row.applicationId || 0),
           referenceNumber: String(row.referenceNumber || ""),
           docsComplete: Boolean(row.docsComplete),
+          questionnaireAnswers:
+            row.questionnaireAnswers && typeof row.questionnaireAnswers === "object"
+              ? (row.questionnaireAnswers as Answers)
+              : undefined,
         }))
         .filter((row: OrderCartApp) => row.referenceNumber && row.applicationId > 0 && row.service);
     } catch {
@@ -802,10 +811,18 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
     return Number.isFinite(id) && id > 0 ? id : null;
   });
   const pendingChargesRef = useRef<HTMLDivElement | null>(null);
+  const latestReferenceRef = useRef("");
+  latestReferenceRef.current = String(
+    resumeReference || referenceNumber || applicationRecord?.reference_number || "",
+  ).trim();
 
   useEffect(() => {
     stageRef.current = stage;
   }, [stage]);
+
+  useEffect(() => {
+    auditIdRef.current = auditId;
+  }, [auditId]);
 
   useEffect(() => {
     preferredFeePlanRef.current = selectedFeePlanCode;
@@ -1415,14 +1432,14 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
       return "full-payment";
     }
 
-    // Assessment approved → payment pending (full service payment).
+    // Assessment approved → show result first; user proceeds to payment from there.
     if (
       auditResult === "green" &&
       fullPaymentStatus !== "paid" &&
       !record.payment_confirmed &&
       applicationStatus !== "paid"
     ) {
-      return "full-payment";
+      return "audit-result";
     }
 
     if (["payment_pending"].includes(applicationStatus) || currentStage === "payment_pending") {
@@ -1430,6 +1447,9 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
       const assessmentDone =
         auditResult === "green" ||
         Boolean(record.audit_skipped && record.audit_skip_disclaimer_accepted);
+      if (assessmentDone && auditResult === "green") {
+        return "audit-result";
+      }
       if (!needsAssessment || assessmentDone) {
         return "full-payment";
       }
@@ -1546,8 +1566,10 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
         const progressiveStages = ["summary", "full-payment", "checklist", "upload", "audit-pending", "audit-result", "processing", "completed"];
         const currentStageIsProgressive = progressiveStages.includes(stageRef.current);
         const backendWouldRegress = backendStage === "service" || backendStage === "questions";
+        const userProceededToPayment =
+          stageRef.current === "full-payment" && backendStage === "audit-result";
 
-        if (!(currentStageIsProgressive && backendWouldRegress)) {
+        if (!(currentStageIsProgressive && backendWouldRegress) && !userProceededToPayment) {
           setStage(backendStage);
         }
       }
@@ -1835,15 +1857,9 @@ useEffect(() => {
 
   // User abandoned Stripe Checkout (back / cancel) — keep the case open, don't show "not found".
   if (readStripeCanceledParam()) {
-    const ref =
-      String(
-        readStripeReturnParams().reference ||
-          resumeReference ||
-          referenceNumber ||
-          applicationRecord?.reference_number ||
-          "",
-      ).trim();
+    const ref = String(readStripeReturnParams().reference || latestReferenceRef.current || "").trim();
     clearStripeReturnParams();
+    setPostPaymentRedirecting(false);
     toast("Payment not completed. Your application is still here — you can pay when ready.");
     if (ref) {
       setReferenceNumber(ref);
@@ -1856,16 +1872,12 @@ useEffect(() => {
   try {
     const params = new URLSearchParams(window.location.search);
     if (params.get("payment") === "success" && !readStripeReturnParams().sessionId) {
-      setPostPaymentRedirecting(true);
       toast.success("Payment successful.");
-      const ref =
-        String(resumeReference || referenceNumber || applicationRecord?.reference_number || "").trim();
-      if (ref) {
-        router.replace(`/dashboard/document-audit?reference=${encodeURIComponent(ref)}&resume=1`);
-      } else {
-        setStage("checklist");
-        setPostPaymentRedirecting(false);
-      }
+      params.delete("payment");
+      const next = params.toString();
+      window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}${window.location.hash}`);
+      setStage("checklist");
+      setPostPaymentRedirecting(false);
       return;
     }
   } catch {
@@ -1873,10 +1885,17 @@ useEffect(() => {
   }
 
   const { sessionId, paymentKind, reference } = readStripeReturnParams();
-  if (!sessionId || !paymentKind) return;
+  if (!sessionId || !paymentKind) {
+    // Resume links must never stay on the payment spinner.
+    setPostPaymentRedirecting(false);
+    return;
+  }
 
-  const refNum = String(reference || resumeReference || referenceNumber || applicationRecord?.reference_number || "").trim();
-  if (!refNum) return;
+  const refNum = String(reference || latestReferenceRef.current || "").trim();
+  if (!refNum) {
+    setPostPaymentRedirecting(false);
+    return;
+  }
 
   const redirectAfterServicePayment = (message: string) => {
     setPostPaymentRedirecting(false);
@@ -1973,6 +1992,10 @@ useEffect(() => {
                 applicationId: Number(row.applicationId || 0),
                 referenceNumber: String(row.referenceNumber || "").trim(),
                 docsComplete: Boolean(row.docsComplete),
+                questionnaireAnswers:
+                  row.questionnaireAnswers && typeof row.questionnaireAnswers === "object"
+                    ? (row.questionnaireAnswers as Answers)
+                    : undefined,
               }),
             );
           }
@@ -2023,6 +2046,7 @@ useEffect(() => {
         // Keep cart so we can walk document upload per application after payment.
         setBannerMessage("Order payment confirmed. Upload documents for each application.");
         toast.success("Order payment confirmed.");
+        setPostPaymentRedirecting(false);
         clearStripeReturnParams();
         try {
           const raw = sessionStorage.getItem("flyoci:order-cart-apps");
@@ -2053,6 +2077,7 @@ useEffect(() => {
     } finally {
       if (active) {
         setApiLoading(false);
+        setPostPaymentRedirecting(false);
       }
     }
   })();
@@ -2060,7 +2085,15 @@ useEffect(() => {
   return () => {
     active = false;
   };
-}, [referenceNumber, applicationRecord?.reference_number, resumeReference, router]);
+}, [resumeReference, router]);
+
+useEffect(() => {
+  if (!postPaymentRedirecting) return;
+  const timer = window.setTimeout(() => {
+    setPostPaymentRedirecting(false);
+  }, 12000);
+  return () => window.clearTimeout(timer);
+}, [postPaymentRedirecting]);
 
 useEffect(() => {
   if (!draftRestored || !loaded || refreshRedirectHandledRef.current) {
@@ -2226,6 +2259,11 @@ const draftStage =
 const hasGeneratedChecklist = questionnaireChecklist.length > 0 || generatedChecklist.length > 0;
 const hasChecklistArtifacts = hasGeneratedChecklist || restoredChecklistCount > 0 || Boolean(resolvedAuditId);
 const hasQuestions = loadedQuestions.length > 0;
+const needsQuestionnaire =
+  hasQuestions &&
+  !hasUploadedDocs &&
+  questionnaireChecklist.length === 0 &&
+  restoredChecklistCount === 0;
 const goQuestionsOrNext = async () => {
   if (hasQuestions) {
     setStage("questions");
@@ -2238,8 +2276,19 @@ const goQuestionsOrNext = async () => {
   setStage(hasChecklistArtifacts || hasUploadedDocs ? "checklist" : "service");
 };
 
-if (backendStage && backendStage !== "service" && backendStage !== "questions") {
-  setStage(backendStage);
+if (needsQuestionnaire) {
+  await goQuestionsOrNext();
+} else if (backendStage && backendStage !== "service" && backendStage !== "questions") {
+  if (
+    (backendStage === "checklist" || backendStage === "full-payment") &&
+    questionnaireChecklist.length === 0 &&
+    !hasUploadedDocs &&
+    resolvedService
+  ) {
+    await routeAfterQuestionnaire(resolvedService, resumeAnswers, app);
+  } else {
+    setStage(backendStage);
+  }
 } else if (draftStage === "checklist" || draftStage === "upload" || draftStage === "summary" || draftStage === "full-payment") {
   if (hasChecklistArtifacts || hasUploadedDocs || draftStage === "full-payment" || draftStage === "summary") {
     setStage(draftStage);
@@ -2301,8 +2350,14 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
         if (!active) return;
         if (statusValue === "green") {
           setAuditOutcome("green");
-          setStage("full-payment");
-          setBannerMessage(notesValue || "Assessment approved. Continue to service payment.");
+          try {
+            await syncApplicationFromBackend(referenceNumber, { skipStageSync: true });
+          } catch {
+            // Continue to result screen even if refresh fails.
+          }
+          if (!active) return;
+          setStage("audit-result");
+          setBannerMessage(notesValue || "Assessment approved. Review your result, then proceed to payment.");
         } else if (statusValue === "amber" || statusValue === "red") {
           setAuditOutcome(statusValue as AuditOutcome);
           setStage("audit-result");
@@ -2327,7 +2382,7 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
       active = false;
       window.clearInterval(intervalId);
     };
-  }, [stage, auditId]);
+  }, [stage, auditId, referenceNumber]);
 
   useEffect(() => {
     if (stage !== "audit-result") return;
@@ -2348,10 +2403,16 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
           throw new Error("Audit result is not ready yet.");
         }
 
-        // Green = payment pending — move off the result screen into full payment.
+        setAuditOutcome(statusValue as AuditOutcome);
+
         if (statusValue === "green") {
-          setAuditOutcome("green");
-          proceedToFullPayment();
+          setAuditResultData({
+            status: "green",
+            auditor_notes: String(app.auditor_notes || ""),
+            flagged_documents: [],
+            reviewed_at: String(app.updated_at || ""),
+          });
+          setFlaggedReuploads({});
           return;
         }
 
@@ -2565,7 +2626,7 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
         setPaymentSummaryLoading(true);
         setPaymentSummaryError(null);
 
-        const app = await syncApplicationFromBackend(referenceNumber);
+        const app = await syncApplicationFromBackend(referenceNumber, { skipStageSync: true });
         if (!active) return;
 
         const refNum = String(app.reference_number || referenceNumber || "").trim();
@@ -2740,13 +2801,14 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
   };
 
   const ensureAuditStarted = async (record: ApplicationRecord): Promise<number | null> => {
-    const fromState = Number(auditId || 0);
+    const fromState = Number(auditIdRef.current || 0);
     if (Number.isFinite(fromState) && fromState > 0) {
       return fromState;
     }
 
     const fromRecord = Number(record.latest_audit_id || 0);
     if (Number.isFinite(fromRecord) && fromRecord > 0) {
+      auditIdRef.current = fromRecord;
       setAuditId(fromRecord);
       return fromRecord;
     }
@@ -2766,6 +2828,7 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
       const result = normalizePayload<{ id?: number; audit_id?: number }>(raw);
       const createdAuditId = Number(result.audit_id || result.id || 0);
       if (Number.isFinite(createdAuditId) && createdAuditId > 0) {
+        auditIdRef.current = createdAuditId;
         setAuditId(createdAuditId);
         return createdAuditId;
       }
@@ -2957,7 +3020,29 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
   if (answerSet) {
     setLastChecklistAnswers(answerSet);
   }
-  const checklist = await resolveDocuments(service, answersForChecklist);
+  let checklist = await resolveDocuments(service, answersForChecklist);
+  const hasMeaningfulAnswers = answersHaveValues(answersForChecklist);
+
+  // Never land on "0 of 0 documents" for a new applicant: ask questions, or show the catalog list.
+  if (checklist.length === 0 && !hasMeaningfulAnswers) {
+    const questions = await loadQuestionsForService(service);
+    if (questions.length > 0) {
+      setQuestionIndex(0);
+      setAnswers(emptyAnswersFromQuestions(questions));
+      setGeneratedChecklist([]);
+      setStage("questions");
+      setBannerMessage(
+        `Answer a few questions so we can build the document list for ${labelForService(service)}.`,
+      );
+      return;
+    }
+    const backendType = toBackendServiceType(service);
+    if (backendType) {
+      const rows = await fetchDocumentRequirements(backendType);
+      checklist = rows.map(mapRequirementToChecklistItem) as DocumentItem[];
+    }
+  }
+
   setGeneratedChecklist(checklist);
   const idMap: Record<string, string | number> = {};
   checklist.forEach((item) => {
@@ -3247,6 +3332,7 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
 
     setOrderCartIndex(index);
     // Wipe prior app's local upload UI before switching reference — never reuse files across apps.
+    auditIdRef.current = null;
     setDocuments(emptyDocStatus());
     setFlaggedReuploads({});
     setChecklistItemIdByDocId({});
@@ -3272,32 +3358,42 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
     });
     setShowServicePicker(false);
 
-    await syncApplicationFromBackend(target.referenceNumber, { skipStageSync: true });
+    const refreshed = await syncApplicationFromBackend(target.referenceNumber, { skipStageSync: true });
     setApplicationId(target.applicationId);
     setReferenceNumber(target.referenceNumber);
     // Ensure UI stays empty until this app's backend docs hydrate.
     setDocuments(emptyDocStatus());
 
     const questions = await loadQuestionsForService(target.service);
+    const savedAnswers = target.questionnaireAnswers || {};
+    const hasSavedAnswers = answersHaveValues(savedAnswers);
+
     setQuestionIndex(0);
-    setAnswers(emptyAnswersFromQuestions(questions));
-    setDocuments(emptyDocStatus());
-    setGeneratedChecklist([]);
-    setLastChecklistAnswers(null);
     setUploadConsentsAccepted(false);
 
-    if (questions.length > 0) {
+    // Each applicant must answer their own questionnaire. Do not reuse the previous pack.
+    if (questions.length > 0 && !hasSavedAnswers && !target.docsComplete) {
+      setAnswers(emptyAnswersFromQuestions(questions));
+      setLastChecklistAnswers(null);
+      setGeneratedChecklist([]);
       setStage("questions");
       setBannerMessage(
         apps.length > 1
-          ? `Applicant ${index + 1} of ${apps.length}: ${target.applicantName || "Applicant"} — ${labelForService(target.service)}. Answer the smart questionnaire for this service.`
-          : `Answer a few questions, then pay before uploading documents.`,
+          ? `Applicant ${index + 1} of ${apps.length}: ${target.applicantName || "Applicant"} — ${labelForService(target.service)}. Answer the smart questionnaire so we can build this applicant's document list.`
+          : `Answer a few questions, then upload your documents.`,
       );
-    } else {
-      const refreshed = await syncApplicationFromBackend(target.referenceNumber, { skipStageSync: true });
-      await ensureAuditStarted(refreshed);
-      await routeAfterQuestionnaire(target.service, undefined, refreshed);
+      return;
     }
+
+    const answersForThisApp = hasSavedAnswers ? savedAnswers : emptyAnswersFromQuestions(questions);
+    setAnswers(answersForThisApp);
+    setLastChecklistAnswers(hasSavedAnswers ? savedAnswers : null);
+    await ensureAuditStarted(refreshed);
+    await routeAfterQuestionnaire(
+      target.service,
+      hasSavedAnswers ? savedAnswers : answersForThisApp,
+      refreshed,
+    );
   };
 
   const getCatalogPlansForService = (service: ServiceId) => {
@@ -3620,14 +3716,33 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
     setChecklistGenerationError(null);
   };
 
+  const persistOrderCartApps = (apps: OrderCartApp[]) => {
+    setOrderCartApps(apps);
+    if (typeof window === "undefined") return;
+    sessionStorage.setItem(
+      "flyoci:order-cart-apps",
+      JSON.stringify({ createdAt: Date.now(), apps }),
+    );
+  };
+
   const completeQuestionnaire = async (answerSet: Answers) => {
-    const app = await syncApplicationFromBackend(referenceNumber);
+    const app = await syncApplicationFromBackend(referenceNumber, { skipStageSync: true });
     const appId = app.id;
     const refNum = app.reference_number;
     const questionnaireChecklist = selectedService ? await resolveDocuments(selectedService, answerSet) : [];
 
-    let nextAuditId = auditId;
-    if (!nextAuditId) {
+    if (orderCartApps.length > 1 && refNum) {
+      persistOrderCartApps(
+        orderCartApps.map((row) =>
+          row.referenceNumber === refNum || row.applicationId === appId
+            ? { ...row, questionnaireAnswers: answerSet }
+            : row,
+        ),
+      );
+    }
+
+    let nextAuditId = Number(auditIdRef.current || 0);
+    if (!Number.isFinite(nextAuditId) || nextAuditId <= 0) {
       const raw = await startAudit(appId, serviceType, answerSet, refNum || null);
       const result = normalizePayload<{ id?: number; audit_id?: number; checklist_items?: AuditChecklistItem[] }>(raw);
       const createdAuditId = Number(result.audit_id || result.id || 0);
@@ -3635,6 +3750,7 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
         throw new Error("Invalid audit id from startAudit.");
       }
       nextAuditId = createdAuditId;
+      auditIdRef.current = createdAuditId;
       setAuditId(createdAuditId);
       await applyChecklistFromAudit(Array.isArray(result.checklist_items) ? result.checklist_items : [], {
         preferredChecklist: questionnaireChecklist,
@@ -3655,7 +3771,7 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
     setAuditId(nextAuditId);
     setReuploadOnlyFlagged(false);
     setMessageRequestedDocIds([]);
-    await routeAfterQuestionnaire(selectedService || "undecided", answerSet, applicationRecord);
+    await routeAfterQuestionnaire(selectedService || "undecided", answerSet, app);
   };
 
   const retryChecklistGeneration = async () => {
@@ -6087,6 +6203,15 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
               checkoutPlans[0]?.planCode ||
               "standard";
             const expressSelected = activePlanCode === "express";
+            const assessmentCredit =
+              paymentSummary?.audit_credit ??
+              Number(applicationRecord?.audit_credit_pence || 0) / 100;
+            const planCheckoutAmount = (plan: { planCode: string; fee: number }, selected: boolean) => {
+              if (selected && paymentSummary && !cartCanCombineFullPayment(orderCartApps)) {
+                return paymentSummary.total_due;
+              }
+              return Math.max(plan.fee - assessmentCredit, 0);
+            };
             // If Express is chosen, only show Express — hide Standard / other plans.
             const visiblePlans = expressSelected
               ? checkoutPlans.filter((plan) => plan.planCode === "express")
@@ -6279,11 +6404,13 @@ if (backendStage && backendStage !== "service" && backendStage !== "questions") 
                             <span className="mt-0.5 block text-[11px] text-[#829AB1]">
                               {isExpress
                                 ? "Urgent priority handling after full payment"
-                                : "Standard processing fee"}
+                                : assessmentCredit > 0
+                                  ? `Remaining after £${assessmentCredit.toFixed(0)} assessment credit`
+                                  : "Standard processing fee"}
                             </span>
                           </span>
                           <span className={`shrink-0 text-[14px] font-bold ${isExpress ? "text-[#c2410c]" : "text-[#0F1F3D]"}`}>
-                            £{plan.fee.toFixed(2)}
+                            £{planCheckoutAmount(plan, selected).toFixed(2)}
                           </span>
                         </button>
                       );

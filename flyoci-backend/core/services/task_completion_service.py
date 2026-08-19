@@ -1,13 +1,30 @@
 """
-Auto-complete workload tasks when staff finish case actions (audit, stage moves).
+Auto-complete workload tasks when staff finish case actions (audit, stage moves),
+and create the next staff-owned task for Review Pending / Ready for Submission.
 """
 from __future__ import annotations
 
-from core.models import Application, StaffUser, Task
+import logging
+from datetime import timedelta
+
+from core.models import Application, Document, StaffUser, Task
 from core.services.task_notification_service import notify_admins_task_status_change
+from django.db.models import Q, QuerySet
 from django.utils import timezone
 
+logger = logging.getLogger(__name__)
+
 PENDING_TASK_STATUSES = ["new", "in_progress", "blocked"]
+
+
+def exclude_replaced_duplicate_tasks(queryset: QuerySet) -> QuerySet:
+    """Hide old duplicate review tasks closed when a newer task was created for the same case."""
+    return queryset.exclude(
+        Q(completion_notes__icontains="Superseded")
+        | Q(completion_notes__icontains="Replaced by a newer")
+    )
+
+
 TERMINAL_STAGES = {"closed", "decision_received"}
 TERMINAL_STATUSES = {"completed", "approved", "rejected", "dispatched"}
 TERMINAL_KANBAN = {"DELIVERED"}
@@ -174,7 +191,16 @@ def is_open_task_obsolete(task: Task, application: Application | None = None) ->
         if kanban == "SUBMITTED" or stage == "submitted":
             return True
 
-    if task_type in {"delivery_follow_up", "other"}:
+    if task_type == "delivery_follow_up":
+        if _is_apostille_case(app):
+            return stage in {"closed"} or app_status in {"completed", "dispatched"}
+        return (
+            stage in {"decision_received", "closed"}
+            or app_status in {"completed", "approved", "rejected", "dispatched"}
+            or _kanban_at_or_past(kanban, "DELIVERED")
+        )
+
+    if task_type == "other":
         if _is_apostille_case(app):
             return stage in {"closed"} or app_status in {"completed", "dispatched"}
         if stage in {"submitted", "decision_received", "closed"}:
@@ -252,8 +278,10 @@ def sync_obsolete_open_tasks(*, tasks: list[Task] | None = None, actor: StaffUse
         task.status = "completed"
         task.completed_at = now_ts
         task.updated_at = now_ts
+        if actor:
+            task.completed_by = actor
         task.save(
-            update_fields=["completion_notes", "status", "completed_at", "updated_at"]
+            update_fields=["completion_notes", "status", "completed_at", "updated_at", "completed_by"]
         )
         notify_admins_task_status_change(
             task,
@@ -295,8 +323,10 @@ def complete_pending_tasks(
         task.status = "completed"
         task.completed_at = now_ts
         task.updated_at = now_ts
+        if actor:
+            task.completed_by = actor
         task.save(
-            update_fields=["completion_notes", "status", "completed_at", "updated_at"]
+            update_fields=["completion_notes", "status", "completed_at", "updated_at", "completed_by"]
         )
         notify_admins_task_status_change(
             task,
@@ -390,3 +420,165 @@ def auto_complete_tasks_for_stage(
         )
 
     return total
+
+
+def _ensure_open_form_filling_task(application: Application, *, actor: StaffUser | None = None) -> Task | None:
+    """Recreate form filling when a case is sent back, if none is already open."""
+    existing = (
+        Task.objects.filter(
+            application=application,
+            task_type="form_filling",
+            status__in=PENDING_TASK_STATUSES,
+        )
+        .order_by("-id")
+        .first()
+    )
+    if existing:
+        return existing
+
+    has_documents = (
+        Document.objects.filter(application=application)
+        .exclude(file_path__isnull=True)
+        .exclude(file_path="")
+        .exists()
+    )
+    if not has_documents:
+        return None
+
+    has_open_review = Task.objects.filter(
+        application=application,
+        task_type__in=["document_review", "audit"],
+        status__in=PENDING_TASK_STATUSES,
+    ).exists()
+    if has_open_review:
+        return None
+
+    from core.services.task_notification_service import notify_staff_task_assigned
+    from core.services.task_routing_service import resolve_assignee_for_application, resolve_routed_staff
+
+    now_ts = timezone.now()
+    deadline = now_ts + timedelta(hours=24)
+    deadline_label = timezone.localtime(deadline).strftime("%Y-%m-%d %H:%M")
+    marker = f"[auto_task:form-filling-return:{application.id}:{int(now_ts.timestamp())}]"
+    routed = resolve_routed_staff(application, task_type="form_filling")
+    assignee = resolve_assignee_for_application(
+        application,
+        task_type="form_filling",
+        roles=["case_processor", "reviewer", "ops_manager"],
+    )
+    assignment_source = "routing" if routed and assignee and routed.id == assignee.id else "auto"
+    description = (
+        f"{marker} Case {application.reference_number}: Form filling required "
+        f"(returned from review). Deadline: {deadline_label}."
+    )
+    task = Task.objects.create(
+        application=application,
+        assigned_staff=assignee,
+        created_by=application.user,
+        task_type="form_filling",
+        description=description,
+        status="new",
+        priority="high",
+        deadline=deadline,
+        sla_hours=24,
+    )
+    if assignee:
+        notify_staff_task_assigned(task, assignment_source=assignment_source, staff=assignee)
+    return task
+
+
+def _ensure_open_delivery_follow_up_task(application: Application, *, actor: StaffUser | None = None) -> Task | None:
+    """Create delivery follow-up when a case is marked submitted, if none is already open."""
+    existing = (
+        Task.objects.filter(
+            application=application,
+            task_type="delivery_follow_up",
+            status__in=PENDING_TASK_STATUSES,
+        )
+        .order_by("-id")
+        .first()
+    )
+    if existing:
+        return existing
+
+    from core.services.task_notification_service import notify_staff_task_assigned
+    from core.services.task_routing_service import resolve_assignee_for_application, resolve_routed_staff
+
+    now_ts = timezone.now()
+    sla_hours = 72
+    deadline = now_ts + timedelta(hours=sla_hours)
+    deadline_label = timezone.localtime(deadline).strftime("%Y-%m-%d %H:%M")
+    marker = f"[auto_task:delivery-follow-up:{application.id}:{int(now_ts.timestamp())}]"
+    routed = resolve_routed_staff(application, task_type="delivery_follow_up")
+    assignee = resolve_assignee_for_application(
+        application,
+        task_type="delivery_follow_up",
+        roles=["case_processor", "reviewer", "ops_manager"],
+    )
+    assignment_source = "routing" if routed and assignee and routed.id == assignee.id else "auto"
+    description = (
+        f"{marker} Case {application.reference_number}: Monitor government decision and update "
+        f"the result. Deadline: {deadline_label}."
+    )
+    task = Task.objects.create(
+        application=application,
+        assigned_staff=assignee,
+        created_by=application.user,
+        task_type="delivery_follow_up",
+        description=description,
+        status="new",
+        priority="medium",
+        deadline=deadline,
+        sla_hours=sla_hours,
+    )
+    if assignee:
+        notify_staff_task_assigned(task, assignment_source=assignment_source, staff=assignee)
+    return task
+
+
+def ensure_follow_on_tasks_for_stage(
+    application: Application,
+    *,
+    kanban_stage: str | None = None,
+    actor: StaffUser | None = None,
+) -> None:
+    """Create the next staff-owned workload task after a pipeline stage move."""
+    kanban = (kanban_stage or getattr(application, "kanban_stage", "") or "").strip().upper()
+    if kanban == "REVIEW_PENDING":
+        from core.services.form_review_task_service import ensure_form_review_task
+
+        ensure_form_review_task(application.id, submitted_by=actor)
+    elif kanban == "READY_FOR_SUBMISSION":
+        from core.services.submission_task_service import ensure_submission_task
+
+        ensure_submission_task(application.id, approved_by=actor)
+    elif kanban == "FORM_FILLING":
+        _ensure_open_form_filling_task(application, actor=actor)
+    elif kanban == "SUBMITTED":
+        _ensure_open_delivery_follow_up_task(application, actor=actor)
+
+
+def sync_workload_tasks_for_stage(
+    application: Application,
+    *,
+    stage_after: str,
+    status_after: str,
+    kanban_stage: str | None = None,
+    actor: StaffUser | None = None,
+) -> int:
+    """Close tasks for the stage that just finished, then open the next owned task."""
+    completed = auto_complete_tasks_for_stage(
+        application,
+        stage_after=stage_after,
+        status_after=status_after,
+        kanban_stage=kanban_stage,
+        actor=actor,
+    )
+    try:
+        ensure_follow_on_tasks_for_stage(application, kanban_stage=kanban_stage, actor=actor)
+    except Exception:
+        logger.exception(
+            "ensure_follow_on_tasks_for_stage failed for application %s",
+            getattr(application, "id", None),
+        )
+    return completed

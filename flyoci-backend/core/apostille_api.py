@@ -43,7 +43,7 @@ from core.apostille_support import (
 from core.auth import StaffJWTAuthentication
 from core.encryption import decrypt_file
 from core.models import AdminAlert, Application, Document, StaffUser
-from core.services.task_completion_service import auto_complete_tasks_for_stage
+from core.services.task_completion_service import sync_workload_tasks_for_stage
 from core.views import _decrypt_bytes_aes256, _send_ops_manager_alert_email
 from core.currency_helper import to_minor_units
 from core.stripe_helper import build_stripe_return_urls, create_stripe_checkout_session, verify_stripe_checkout_session
@@ -944,6 +944,17 @@ class ApostilleFinalSubmissionAPIView(APIView):
         if is_correction_reupload and uploaded_doc_ids:
             _notify_apostille_document_reupload(app, uploaded_doc_ids)
 
+        try:
+            sync_workload_tasks_for_stage(
+                app,
+                stage_after=(app.current_stage or "").strip().lower(),
+                status_after=(app.application_status or "").strip().lower(),
+                kanban_stage=app.kanban_stage,
+                actor=None,
+            )
+        except Exception:
+            logger.exception("sync_workload_tasks_for_stage failed for apostille %s", app.file_number)
+
         return api_success("Final details saved.", {"status": app.application_status})
 
 
@@ -1098,7 +1109,7 @@ class AdminApostilleDetailAPIView(APIView):
         if "flagged_documents" in request.data:
             update_fields.append("flagged_documents")
         app.save(update_fields=update_fields)
-        auto_complete_tasks_for_stage(
+        sync_workload_tasks_for_stage(
             app,
             stage_after=app.current_stage,
             status_after=app.application_status,

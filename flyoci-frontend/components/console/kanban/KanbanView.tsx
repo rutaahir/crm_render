@@ -17,13 +17,63 @@ import {
   Zap,
 } from "lucide-react";
 import { listAdminApplications, type AdminApplication } from "@/lib/admin-auth";
-import { KANBAN_COLUMNS, isExpressOrUrgentPlan, normalizeServiceCategory, type KanbanStage } from "@/lib/kanban";
+import {
+  KANBAN_COLUMNS,
+  isExpressOrUrgentPlan,
+  isPipelineCaseCompleted,
+  normalizeServiceCategory,
+  type KanbanStage,
+} from "@/lib/kanban";
 import { staffActionNeeded } from "@/lib/case-action";
 import toast from "react-hot-toast";
 
 const STAGE_LABELS: Record<KanbanStage, string> = Object.fromEntries(KANBAN_COLUMNS.map((column) => [column.id, column.title])) as Record<KanbanStage, string>;
 
-const LIVE_STAGES: KanbanStage[] = ["DOCUMENTS_REQUIRED", "PAYMENT_PENDING", "REVIEW_PENDING"];
+type CaseStatusFilter = "open" | "completed" | "all";
+type StatsTab = "evisa" | "health" | "volume";
+
+type SavedPipelineFilters = {
+  serviceFilter: string;
+  staffFilter: string;
+  ageingFilter: string;
+  dateFrom: string;
+  dateTo: string;
+  caseStatusFilter: CaseStatusFilter;
+  viewMode: KanbanViewMode;
+  searchQuery: string;
+  activeQuickFilter: KanbanQuickFilter | null;
+  activeStatsTab: StatsTab | null;
+};
+
+const PIPELINE_FILTERS_KEY = "flyoci:admin-pipeline-filters";
+
+function readSavedPipelineFilters(): SavedPipelineFilters | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(PIPELINE_FILTERS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedPipelineFilters>;
+    const caseStatusFilter: CaseStatusFilter =
+      parsed.caseStatusFilter === "completed" || parsed.caseStatusFilter === "all" || parsed.caseStatusFilter === "open"
+        ? parsed.caseStatusFilter
+        : "open";
+    const viewMode: KanbanViewMode = parsed.viewMode === "list" ? "list" : "pipeline";
+    return {
+      serviceFilter: typeof parsed.serviceFilter === "string" ? parsed.serviceFilter : "All",
+      staffFilter: typeof parsed.staffFilter === "string" ? parsed.staffFilter : "All",
+      ageingFilter: typeof parsed.ageingFilter === "string" ? parsed.ageingFilter : "Any",
+      dateFrom: typeof parsed.dateFrom === "string" ? parsed.dateFrom : "",
+      dateTo: typeof parsed.dateTo === "string" ? parsed.dateTo : "",
+      caseStatusFilter,
+      viewMode,
+      searchQuery: typeof parsed.searchQuery === "string" ? parsed.searchQuery : "",
+      activeQuickFilter: parsed.activeQuickFilter ?? null,
+      activeStatsTab: parsed.activeStatsTab ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
 
 const filterFieldClass =
   "mt-1 w-full rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-sm text-[#102A43]";
@@ -96,16 +146,67 @@ export function KanbanView({
   const [applications, setApplications] = useState<AdminApplication[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [activeQuickFilter, setActiveQuickFilter] = useState<KanbanQuickFilter | null>(null);
-  const [activeStatsTab, setActiveStatsTab] = useState<"evisa" | "health" | "volume" | null>(null);
+  const [activeStatsTab, setActiveStatsTab] = useState<StatsTab | null>(null);
   const [serviceFilter, setServiceFilter] = useState("All");
   const [staffFilter, setStaffFilter] = useState("All");
   const [ageingFilter, setAgeingFilter] = useState("Any");
-  /** Default: from today, open end → present + future */
-  const [dateFrom, setDateFrom] = useState(todayLocalIso);
+  const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [caseStatusFilter, setCaseStatusFilter] = useState<CaseStatusFilter>("open");
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<KanbanViewMode>("pipeline");
+  const [filtersHydrated, setFiltersHydrated] = useState(false);
   const activeSearch = externalSearch ?? searchQuery;
+
+  useEffect(() => {
+    const saved = readSavedPipelineFilters();
+    if (saved) {
+      setServiceFilter(saved.serviceFilter);
+      setStaffFilter(saved.staffFilter);
+      setAgeingFilter(saved.ageingFilter);
+      setDateFrom(saved.dateFrom);
+      setDateTo(saved.dateTo);
+      setCaseStatusFilter(saved.caseStatusFilter);
+      setViewMode(saved.viewMode);
+      if (!externalSearch) setSearchQuery(saved.searchQuery);
+      setActiveQuickFilter(saved.activeQuickFilter);
+      setActiveStatsTab(saved.activeStatsTab);
+    }
+    setFiltersHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!filtersHydrated) return;
+    try {
+      const payload: SavedPipelineFilters = {
+        serviceFilter,
+        staffFilter,
+        ageingFilter,
+        dateFrom,
+        dateTo,
+        caseStatusFilter,
+        viewMode,
+        searchQuery,
+        activeQuickFilter,
+        activeStatsTab,
+      };
+      window.localStorage.setItem(PIPELINE_FILTERS_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore quota / private-mode failures.
+    }
+  }, [
+    filtersHydrated,
+    serviceFilter,
+    staffFilter,
+    ageingFilter,
+    dateFrom,
+    dateTo,
+    caseStatusFilter,
+    viewMode,
+    searchQuery,
+    activeQuickFilter,
+    activeStatsTab,
+  ]);
 
   const toggleQuickFilter = (key: KanbanQuickFilter) => {
     setActiveQuickFilter((prev) => (prev === key ? null : key));
@@ -250,22 +351,23 @@ export function KanbanView({
     return ["All", ...values, "Unassigned"];
   }, [applications]);
 
-  const todayIso = todayLocalIso();
-  const isDefaultDateRange = dateFrom === todayIso && dateTo === "";
+  const isDefaultDateRange = !dateFrom && !dateTo;
 
   const activeFilterCount =
     (activeSearch.trim() ? 1 : 0) +
     (serviceFilter !== "All" ? 1 : 0) +
     (staffFilter !== "All" ? 1 : 0) +
     (ageingFilter !== "Any" ? 1 : 0) +
+    (caseStatusFilter !== "open" ? 1 : 0) +
     (isDefaultDateRange ? 0 : 1);
 
   const clearFilters = () => {
     setServiceFilter("All");
     setStaffFilter("All");
     setAgeingFilter("Any");
-    setDateFrom(todayLocalIso());
+    setDateFrom("");
     setDateTo("");
+    setCaseStatusFilter("open");
     setActiveQuickFilter(null);
   };
 
@@ -284,6 +386,13 @@ export function KanbanView({
   const searchedApplications = useMemo(() => {
     const q = activeSearch.trim().toLowerCase();
     return applications.filter((application) => {
+      const completed = isPipelineCaseCompleted({
+        stage: application.stage || application.current_stage,
+        current_stage: application.current_stage,
+        application_status: application.application_status,
+      });
+      if (caseStatusFilter === "open" && completed) return false;
+      if (caseStatusFilter === "completed" && !completed) return false;
       if (!q) {
         const dateIso = application.application_date || application.created_at;
         return matchesDateRange(dateIso, dateFrom, dateTo);
@@ -304,10 +413,10 @@ export function KanbanView({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [applications, activeSearch, dateFrom, dateTo]);
+  }, [applications, activeSearch, dateFrom, dateTo, caseStatusFilter]);
 
   const dateRangeLabel = (() => {
-    if (isDefaultDateRange) return "From today";
+    if (isDefaultDateRange) return "All dates";
     if (!dateFrom && !dateTo) return "All dates";
     if (dateFrom && dateTo && dateFrom === dateTo) return dateFrom;
     if (dateFrom && dateTo) return `${dateFrom} → ${dateTo}`;
@@ -332,7 +441,7 @@ export function KanbanView({
     activeFilterCount,
     onClearFilters: clearFilters,
     meta: isLoading ? "Loading…" : `${searchedApplications.length} shown · ${applications.length} total`,
-    syncKey: `${searchQuery}|${serviceFilter}|${staffFilter}|${ageingFilter}|${dateFrom}|${dateTo}|${isLoading}|${applications.length}|${viewMode}|${activeStatsTab}|${activeQuickFilter}`,
+    syncKey: `${searchQuery}|${serviceFilter}|${staffFilter}|${ageingFilter}|${dateFrom}|${dateTo}|${caseStatusFilter}|${isLoading}|${applications.length}|${viewMode}|${activeStatsTab}|${activeQuickFilter}`,
     actions: (
       <button
         type="button"
@@ -403,9 +512,21 @@ export function KanbanView({
             </button>
           </div>
           <p className="text-[11px] text-[#829AB1]">
-            Default: from today (hides past). Leave To empty for open end.
+            Default: all dates. Completed cases are hidden unless you change Cases below.
           </p>
         </div>
+        <label className="block text-sm">
+          <span className="text-xs font-semibold text-[#486581]">Cases</span>
+          <select
+            value={caseStatusFilter}
+            onChange={(e) => setCaseStatusFilter(e.target.value as CaseStatusFilter)}
+            className={filterFieldClass}
+          >
+            <option value="open">Not completed</option>
+            <option value="completed">Completed</option>
+            <option value="all">All cases</option>
+          </select>
+        </label>
         <label className="block text-sm">
           <span className="text-xs font-semibold text-[#486581]">Service Type</span>
           <select
@@ -594,6 +715,7 @@ export function KanbanView({
           ageingFilter={ageingFilter}
           dateFrom={dateFrom}
           dateTo={dateTo}
+          caseStatusFilter={caseStatusFilter}
           searchQuery={activeSearch}
           viewMode={viewMode}
         />

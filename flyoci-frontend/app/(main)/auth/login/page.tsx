@@ -244,19 +244,16 @@ export default function LoginPage() {
     void sendExistingOtp();
   }, [initialized, stage, accountExists, otpRequested, requestingOtp, normalizedEmail, captchaToken]);
 
-  const handleSendSignupOtp = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    clearError();
-    setLocalError("");
-    setInfo("");
-
+  const sendSignupOtp = async (tokenOverride?: string) => {
     if (!normalizedEmail || !normalizedFullName || !mobileNumber.trim() || !countryOfResidence.trim()) {
       setLocalError("Full name, email, mobile, and country of residence are required.");
       return;
     }
-    const captchaMsg = requireCaptchaToken(captchaToken);
+    const token = (tokenOverride ?? captchaToken).trim();
+    const captchaMsg = requireCaptchaToken(token);
     if (captchaMsg) {
       setCaptchaError(captchaMsg);
+      setLocalError(captchaMsg);
       return;
     }
     setCaptchaError("");
@@ -268,10 +265,11 @@ export default function LoginPage() {
         fullName: normalizedFullName,
         mobileNumber: mobileNumber.trim(),
         countryOfResidence: countryOfResidence.trim(),
-        captchaToken,
+        captchaToken: token,
       });
       setOtpRequested(true);
       setStage("newOtp");
+      setOtp("");
       if (response.prefill) {
         setInfo("OTP sent. Enter it to create your account.");
       } else {
@@ -286,6 +284,27 @@ export default function LoginPage() {
     } finally {
       setRequestingOtp(false);
     }
+  };
+
+  const handleResendSignupOtp = async () => {
+    clearError();
+    setLocalError("");
+    setInfo("");
+    const captchaMsg = requireCaptchaToken(captchaToken);
+    if (captchaMsg) {
+      setCaptchaError(captchaMsg);
+      setLocalError("Complete the captcha again to resend OTP.");
+      return;
+    }
+    await sendSignupOtp();
+  };
+
+  const handleSendSignupOtp = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    clearError();
+    setLocalError("");
+    setInfo("");
+    await sendSignupOtp();
   };
 
   const handleVerifyExistingOtp = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -624,6 +643,28 @@ export default function LoginPage() {
                     </div>
                   </label>
                 </div>
+
+                {otpRequested ? (
+                  <div className="flex items-center justify-between gap-3 rounded-2xl border border-dashed border-[#d5e3f5] bg-[#f8fbff] px-4 py-3 text-sm text-[#486581]">
+                    <span>{requestingOtp ? "Sending OTP..." : "OTP sent. Enter it below."}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleResendSignupOtp()}
+                      disabled={requestingOtp || verifyingOtp}
+                      className="shrink-0 font-semibold text-[#1c64c8] hover:underline disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      Resend
+                    </button>
+                  </div>
+                ) : null}
+
+                <RecaptchaField
+                  onChange={(token) => {
+                    setCaptchaToken(token);
+                    if (token) setCaptchaError("");
+                  }}
+                  error={captchaError}
+                />
 
                 {otpRequested ? (
                   <div className="space-y-3 rounded-2xl border border-[#d9e6f5] bg-[#f8fbff] px-4 py-4">

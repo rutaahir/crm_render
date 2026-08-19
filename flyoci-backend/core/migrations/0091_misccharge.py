@@ -86,7 +86,7 @@ class Migration(migrations.Migration):
                           `created_at` datetime(6) NOT NULL,
                           `updated_at` datetime(6) NOT NULL,
                           `application_id` integer NOT NULL,
-                          `created_by_id` bigint NULL,
+                          `created_by_id` int NULL,
                           PRIMARY KEY (`id`),
                           KEY `misc_chg_status_idx` (`status`),
                           KEY `misc_chg_status_crt_idx` (`status`, `created_at`),

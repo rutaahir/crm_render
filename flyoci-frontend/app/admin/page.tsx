@@ -52,20 +52,24 @@ import {
 } from "recharts";
 import { useAdminAuth } from "@/context/AdminAuthContext";
 import {
+  formatTaskCompletionAttribution,
+  formatTaskDisplayStatus,
+  formatTaskStatusLabel,
+  getAdminAlerts,
   getAdminDashboardOverview,
   getStaffPerformanceBadge,
   hasFlyOciConsoleAccess,
+  isMeaningfulCompletedTask,
   isStaffOwnRevenueDashboard,
   listAdminApplications,
   listAdminTasks,
-  patchAdminTask,
   patchAdminApplication,
+  patchAdminTask,
   staffIdsMatch,
-  formatTaskStatusLabel,
+  type AdminAlert,
   type AdminApplication,
   type AdminDashboardOverview,
   type AdminTaskItem,
-  type StaffRevenueKpi,
 } from "@/lib/admin-auth";
 import toast from "react-hot-toast";
 import { useRouter } from "next/navigation";
@@ -83,7 +87,74 @@ type DashboardKpiKey =
   | "revenue"
   | "audit"
   | "avg_ticket"
-  | "pending";
+  | "pending"
+  | "alerts";
+
+type AlertSeverityFilter = "critical_plus" | "priority" | "super_critical" | "critical" | "high" | "all";
+type AlertStatusFilter = "open" | "acknowledged" | "all";
+
+const ALERT_SEVERITY_ORDER: Record<AdminAlert["severity"], number> = {
+  super_critical: 0,
+  critical: 1,
+  high: 2,
+  medium: 3,
+  low: 4,
+};
+
+function sortAlertsBySeverity(alerts: AdminAlert[]) {
+  return [...alerts].sort((a, b) => {
+    const severityDiff = ALERT_SEVERITY_ORDER[a.severity] - ALERT_SEVERITY_ORDER[b.severity];
+    if (severityDiff !== 0) return severityDiff;
+    return new Date(b.last_seen_at || b.first_seen_at || 0).getTime() - new Date(a.last_seen_at || a.first_seen_at || 0).getTime();
+  });
+}
+
+function alertSeverityLabel(severity: AdminAlert["severity"]) {
+  switch (severity) {
+    case "super_critical":
+      return "Super critical";
+    case "critical":
+      return "Critical";
+    case "high":
+      return "High";
+    case "medium":
+      return "Medium";
+    default:
+      return "Low";
+  }
+}
+
+function alertSeverityTone(severity: AdminAlert["severity"]) {
+  switch (severity) {
+    case "super_critical":
+      return "border-[#7F1D1D] bg-[#FEE2E2] text-[#991B1B]";
+    case "critical":
+      return "border-[#F1A7A0] bg-[#FDECEC] text-[#B42318]";
+    case "high":
+      return "border-[#F4D89A] bg-[#FFF8E8] text-[#8D5E12]";
+    case "medium":
+      return "border-[#D9E1EA] bg-[#F5F7FA] text-[#486581]";
+    default:
+      return "border-[#D9E1EA] bg-white text-[#627D98]";
+  }
+}
+
+function alertStatusTone(status: AdminAlert["status"]) {
+  switch (status) {
+    case "open":
+      return "border-[#F0D2A8] bg-[#FFF8F1] text-[#9C4F17]";
+    case "acknowledged":
+      return "border-[#B6E3D8] bg-[#F0FDFA] text-[#0F766E]";
+    case "resolved":
+      return "border-[#B6E3D8] bg-[#ECFDF5] text-[#047857]";
+    default:
+      return "border-[#D9E1EA] bg-[#F5F7FA] text-[#627D98]";
+  }
+}
+
+function isActiveAlertStatus(status: AdminAlert["status"]) {
+  return status !== "resolved" && status !== "dismissed";
+}
 
 const PAID_STATUSES = new Set([
   "paid",
@@ -283,6 +354,9 @@ export default function ConsoleDashboard() {
   const [staffTaskKpi, setStaffTaskKpi] = useState<"all" | "pending" | "assigned" | "completed">("all");
   const [embeddedPage, setEmbeddedPage] = useState<{ href: string; label: string } | null>(null);
   const [dashboardData, setDashboardData] = useState<AdminDashboardOverview | null>(null);
+  const [adminAlerts, setAdminAlerts] = useState<AdminAlert[]>([]);
+  const [alertSeverityFilter, setAlertSeverityFilter] = useState<AlertSeverityFilter>("critical_plus");
+  const [alertStatusFilter, setAlertStatusFilter] = useState<AlertStatusFilter>("open");
   const [workloadFocusTab, setWorkloadFocusTab] = useState<string | null>(null);
   const [workloadFocusNonce, setWorkloadFocusNonce] = useState(0);
   const [needHelpTask, setNeedHelpTask] = useState<{
@@ -406,7 +480,8 @@ export default function ConsoleDashboard() {
 
     try {
       const shouldLoadTasks = isFounderView || isOpsView;
-      const [payload, appPayload, taskPayload] = await Promise.all([
+      const shouldLoadAlerts = isFounderView || isOpsView;
+      const [payload, appPayload, taskPayload, alertsPayload] = await Promise.all([
         getAdminDashboardOverview(),
         isStaffConsoleRole ? Promise.resolve([] as AdminApplication[]) : listAdminApplications(),
         shouldLoadTasks
@@ -414,6 +489,9 @@ export default function ConsoleDashboard() {
           : isStaffConsoleRole && adminUser?.id
             ? listAdminTasks({ limit: 100, assignedStaffId: adminUser.id })
             : Promise.resolve([] as AdminTaskItem[]),
+        shouldLoadAlerts
+          ? getAdminAlerts().catch(() => ({ alerts: [] as AdminAlert[], notifications: [], summary: { open: 0, acknowledged: 0, critical: 0 } }))
+          : Promise.resolve(null),
       ]);
 
       if (requestId !== loadRequestIdRef.current) {
@@ -422,6 +500,9 @@ export default function ConsoleDashboard() {
 
       setDashboardData(payload);
       setApplications(appPayload);
+      if (shouldLoadAlerts && alertsPayload) {
+        setAdminAlerts(alertsPayload.alerts ?? []);
+      }
       if (shouldLoadTasks || isStaffConsoleRole) {
         setTaskItems(taskPayload);
       }
@@ -635,7 +716,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
       pendingTaskStatuses.has(String(task.status || "").toLowerCase()),
     );
     const completed = myTasks.filter(
-      (task) => String(task.status || "").toLowerCase() === "completed",
+      (task) => isMeaningfulCompletedTask(task) && staffIdsMatch(task.assigned_staff, adminUser?.id),
     );
 
     const completionTs = (task: AdminTaskItem) => {
@@ -654,8 +735,35 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
       pending: pending.length,
       completed: completed.length,
       recentCompletions,
+      myTasks,
+      pendingTasks: pending,
+      completedTasks: completed,
     };
   }, [adminUser?.id, pendingTaskStatuses, taskItems]);
+
+  const staffDashboardPreviewTasks = useMemo(() => {
+    const completionTs = (task: AdminTaskItem) => {
+      const raw = task.completed_at || task.updated_at || task.created_at;
+      if (!raw) return 0;
+      const t = new Date(raw).getTime();
+      return Number.isNaN(t) ? 0 : t;
+    };
+
+    const { pendingTasks, completedTasks } = staffTaskSummary;
+
+    if (staffTaskKpi === "completed") {
+      return [...completedTasks]
+        .sort((a, b) => completionTs(b) - completionTs(a))
+        .slice(0, 8);
+    }
+
+    const pendingSorted = [...pendingTasks].sort(compareExpressFirst);
+    if (staffTaskKpi === "pending") {
+      return pendingSorted.slice(0, 8);
+    }
+
+    return pendingSorted.slice(0, 8);
+  }, [staffTaskKpi, staffTaskSummary]);
 
   const filteredApplications = useMemo(() => {
     if (activeKpi === "all") return [];
@@ -724,6 +832,72 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
 
   const alertsSummary = dashboardData?.alerts_summary;
 
+  const superCriticalAlertCount = useMemo(() => {
+    return adminAlerts.filter(
+      (alert) => alert.severity === "super_critical" && isActiveAlertStatus(alert.status),
+    ).length;
+  }, [adminAlerts]);
+
+  const criticalOnlyAlertCount = useMemo(() => {
+    return adminAlerts.filter(
+      (alert) => alert.severity === "critical" && isActiveAlertStatus(alert.status),
+    ).length;
+  }, [adminAlerts]);
+
+  const criticalSuperCriticalCount = superCriticalAlertCount + criticalOnlyAlertCount;
+
+  const criticalAlertsTrendLabel = useMemo(() => {
+    if (criticalSuperCriticalCount === 0) {
+      return Number(alertsSummary?.open || 0) > 0 ? `${alertsSummary?.open} other open` : "All clear";
+    }
+    const parts: string[] = [];
+    if (superCriticalAlertCount > 0) {
+      parts.push(`${superCriticalAlertCount} super`);
+    }
+    if (criticalOnlyAlertCount > 0) {
+      parts.push(`${criticalOnlyAlertCount} critical`);
+    }
+    return parts.join(" · ");
+  }, [
+    alertsSummary?.open,
+    criticalOnlyAlertCount,
+    criticalSuperCriticalCount,
+    superCriticalAlertCount,
+  ]);
+
+  const dashboardAlertPreview = useMemo(() => {
+    return sortAlertsBySeverity(
+      adminAlerts.filter(
+        (alert) =>
+          ["super_critical", "critical"].includes(alert.severity) && isActiveAlertStatus(alert.status),
+      ),
+    ).slice(0, 4);
+  }, [adminAlerts]);
+
+  const filteredDashboardAlerts = useMemo(() => {
+    let rows = [...adminAlerts];
+
+    if (alertStatusFilter === "open") {
+      rows = rows.filter((alert) => alert.status === "open");
+    } else if (alertStatusFilter === "acknowledged") {
+      rows = rows.filter((alert) => alert.status === "acknowledged");
+    }
+
+    if (alertSeverityFilter === "critical_plus") {
+      rows = rows.filter((alert) => ["super_critical", "critical"].includes(alert.severity));
+    } else if (alertSeverityFilter === "priority") {
+      rows = rows.filter((alert) => ["super_critical", "critical", "high"].includes(alert.severity));
+    } else if (alertSeverityFilter === "super_critical") {
+      rows = rows.filter((alert) => alert.severity === "super_critical");
+    } else if (alertSeverityFilter === "critical") {
+      rows = rows.filter((alert) => alert.severity === "critical");
+    } else if (alertSeverityFilter === "high") {
+      rows = rows.filter((alert) => alert.severity === "high");
+    }
+
+    return sortAlertsBySeverity(rows);
+  }, [adminAlerts, alertSeverityFilter, alertStatusFilter]);
+
   const serviceRevenueRows = useMemo(
     () =>
       [...serviceRevenueBreakdown]
@@ -770,7 +944,15 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
   const toggleKpi = (key: Exclude<DashboardKpiKey, "all">) => {
     setPendingServiceFilter(null);
     setEmbeddedPage(null);
-    setActiveKpi((current) => (current === key ? "all" : key));
+    setActiveKpi((current) => {
+      const next = current === key ? "all" : key;
+      if (next === "alerts") {
+        setAlertSeverityFilter("critical_plus");
+        setAlertStatusFilter("open");
+        setDashTab("overview");
+      }
+      return next;
+    });
   };
 
   const togglePendingService = (serviceName: string) => {
@@ -780,18 +962,20 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
   useSetAdminPageChrome({
     title: isOwnRevenueDashboard ? "My Dashboard" : "FlyOCI Console",
     subtitle: isOwnRevenueDashboard
-      ? "Your assigned cases & attributed revenue"
+      ? "Your assigned cases"
       : embeddedPage
         ? `Open on dashboard · ${embeddedPage.label}`
         : dashTab !== "overview"
           ? DASH_TABS.find((t) => t.id === dashTab)?.label
           : `${roleLabel} · site overview`,
     icon: LayoutDashboard,
-    syncKey: `${isOwnRevenueDashboard}|${loading}|${authReady}|${isBootstrapped}|${activeKpi}|${pendingServiceFilter}|${dashTab}|${caseStatusFilter}|${embeddedPage?.href || ""}|${applications.length}`,
+    syncKey: `${isOwnRevenueDashboard}|${loading}|${authReady}|${isBootstrapped}|${activeKpi}|${pendingServiceFilter}|${dashTab}|${caseStatusFilter}|${embeddedPage?.href || ""}|${applications.length}|${adminAlerts.length}|${alertSeverityFilter}|${alertStatusFilter}`,
     meta:
       loading
         ? "Loading…"
-        : activeKpi !== "all"
+        : activeKpi === "alerts"
+          ? `${filteredDashboardAlerts.length} alerts`
+          : activeKpi !== "all"
           ? `${displayedApplications.length} matches`
           : embeddedPage
             ? embeddedPage.label
@@ -887,6 +1071,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               <th className="px-3 py-2 font-semibold">Service</th>
               <th className="px-3 py-2 font-semibold">Task</th>
               <th className="px-3 py-2 font-semibold">Status</th>
+              <th className="px-3 py-2 font-semibold">Completed by</th>
               <th className="px-3 py-2 font-semibold text-right">Action</th>
             </tr>
           </thead>
@@ -927,14 +1112,21 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                   <td className="whitespace-nowrap px-3 py-1.5 font-medium text-[#102A43]">{taskLabel || "Task"}</td>
                   <td className="whitespace-nowrap px-3 py-1.5">
                     <span className="text-[11px] font-semibold text-[#486581]">
-                      {isCompleted ? "Completed" : formatTaskStatusLabel(task.status)}
+                      {formatTaskDisplayStatus(task)}
                       <span className="ml-1 font-normal capitalize text-[#829AB1]">{task.priority || "medium"}</span>
                     </span>
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-1.5 text-[11px] text-[#334E68]">
+                    {isCompleted
+                      ? formatTaskCompletionAttribution(task, adminUser?.id)
+                      : isCancelled
+                        ? "Cancelled"
+                        : "—"}
                   </td>
                   <td className="px-3 py-1.5">
                     {isClosedOut || !showActions ? (
                       <div className="text-right text-[11px] text-[#829AB1]">
-                        {isCompleted ? "Done" : isCancelled ? "Cancelled" : "—"}
+                        {isCompleted ? "View" : isCancelled ? "—" : "—"}
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center justify-end gap-1">
@@ -999,40 +1191,6 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
   }
 
   if (isOwnRevenueDashboard) {
-    const staffRevenue: StaffRevenueKpi = dashboardData?.my_revenue?.kpi_snapshot ?? {
-      revenue_today: 0,
-      revenue_30d: 0,
-      revenue_total: 0,
-      order_revenue: 0,
-      audit_revenue: 0,
-      full_revenue: 0,
-      paid_cases_total: 0,
-      paid_cases_30d: 0,
-    };
-    const myAssignedTasks = taskItems.filter((task) => staffIdsMatch(task.assigned_staff, adminUser?.id));
-    const taskRecencyTs = (task: AdminTaskItem) => {
-      const raw = task.updated_at || task.created_at || task.deadline;
-      if (!raw) return 0;
-      const ts = new Date(raw).getTime();
-      return Number.isNaN(ts) ? 0 : ts;
-    };
-    // Latest first — dashboard shows only a short recent slice.
-    const RECENT_CASE_LIMIT = 5;
-    const pendingCases = [...myAssignedTasks]
-      .filter((task) => pendingTaskStatuses.has(String(task.status || "").toLowerCase()))
-      .sort((a, b) => taskRecencyTs(b) - taskRecencyTs(a))
-      .slice(0, RECENT_CASE_LIMIT);
-    const latestAssigned = [...myAssignedTasks]
-      .sort((a, b) => taskRecencyTs(b) - taskRecencyTs(a))
-      .slice(0, RECENT_CASE_LIMIT);
-    const completedCases = staffTaskSummary.recentCompletions.slice(0, RECENT_CASE_LIMIT);
-    const shownCases =
-      staffTaskKpi === "completed"
-        ? completedCases
-        : staffTaskKpi === "assigned"
-          ? latestAssigned
-          : pendingCases;
-
     return (
       <div className="animate-in fade-in zoom-in-95 duration-500 max-w-[1300px] mx-auto space-y-4 font-body">
         <SlideOverPanel
@@ -1151,7 +1309,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         {!embeddedPage ? (
         <>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-[#486581] text-sm">{roleLabel} · your cases and revenue only</p>
+          <p className="text-[#486581] text-sm">{roleLabel} · your cases only</p>
           <div className="flex flex-wrap items-center gap-1 rounded-[10px] border border-[#D9E1EA] bg-white p-1">
             <button
               type="button"
@@ -1176,7 +1334,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           </div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
           <button type="button" onClick={() => setStaffTaskKpi((c) => (c === "pending" ? "all" : "pending"))} className={`rounded-[10px] border bg-white px-3 py-2.5 text-left ${staffTaskKpi === "pending" ? "border-[#009877] ring-1 ring-[#009877]/25" : "border-[#D9E1EA]"}`}>
             <p className="text-[11px] text-[#627D98]">Pending</p>
             <p className="mt-0.5 text-xl font-heading font-semibold text-[#9C4F17]">{staffTaskSummary.pending}</p>
@@ -1189,18 +1347,6 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
             <p className="text-[11px] text-[#627D98]">Completed</p>
             <p className="mt-0.5 text-xl font-heading font-semibold text-[#006F57]">{staffTaskSummary.completed}</p>
           </button>
-          <div className="rounded-[10px] border border-[#D9E1EA] bg-white px-3 py-2.5">
-            <p className="text-[11px] text-[#627D98]">Revenue today</p>
-            <p className="mt-0.5 text-lg font-heading font-semibold text-[#B87333]">₹{Number(staffRevenue.revenue_today || 0).toLocaleString("en-IN")}</p>
-          </div>
-          <div className="rounded-[10px] border border-[#D9E1EA] bg-white px-3 py-2.5">
-            <p className="text-[11px] text-[#627D98]">Revenue (30d)</p>
-            <p className="mt-0.5 text-lg font-heading font-semibold text-[#102A43]">₹{Number(staffRevenue.revenue_30d || 0).toLocaleString("en-IN")}</p>
-          </div>
-          <div className="rounded-[10px] border border-[#D9E1EA] bg-white px-3 py-2.5">
-            <p className="text-[11px] text-[#627D98]">Revenue (all time)</p>
-            <p className="mt-0.5 text-lg font-heading font-semibold text-[#102A43]">₹{Number(staffRevenue.revenue_total || 0).toLocaleString("en-IN")}</p>
-          </div>
           <div className="rounded-[10px] border border-[#D9E1EA] bg-[#F8FCFF] px-3 py-2.5">
             <p className="text-[11px] text-[#627D98]">Performance</p>
             <p className="mt-0.5 text-base font-heading font-semibold text-[#102A43]">{staffBadge || "—"}</p>
@@ -1211,13 +1357,41 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EEF2F6] px-3 py-2.5">
             <h2 className="text-sm font-heading font-semibold text-[#102A43] flex items-center gap-2">
               <ClipboardList className="w-4 h-4 text-[#0B69B7]" />
-              {staffTaskKpi === "completed" ? "Recently completed" : staffTaskKpi === "assigned" ? "Assigned cases" : "Recent cases"}
+              {staffTaskKpi === "completed" ? "Completed cases" : "My active cases"}
             </h2>
-            <button type="button" onClick={() => openAdminInDash("/admin/my-cases", "My cases")} className="text-xs font-semibold text-[#0B69B7] hover:underline">
-              View all my cases
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => router.push("/admin/all-cases")}
+                className="text-xs font-semibold text-[#627D98] hover:text-[#0B69B7] hover:underline"
+              >
+                Browse all cases
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openAdminInDash(
+                    staffTaskKpi === "completed"
+                      ? "/admin/my-cases?kpi=completed"
+                      : "/admin/my-cases",
+                    staffTaskKpi === "completed" ? "Completed cases" : "My cases",
+                  )
+                }
+                className="text-xs font-semibold text-[#0B69B7] hover:underline"
+              >
+                {staffTaskKpi === "completed" ? "View all completed" : "Open My cases"}
+              </button>
+            </div>
           </div>
-          {renderStaffTaskTable(shownCases, staffTaskKpi !== "completed")}
+          {staffDashboardPreviewTasks.length === 0 ? (
+            <p className="px-3 py-6 text-sm text-[#627D98]">
+              {staffTaskKpi === "completed"
+                ? "No completed tasks yet."
+                : "No pending tasks assigned to you right now."}
+            </p>
+          ) : (
+            renderStaffTaskTable(staffDashboardPreviewTasks, staffTaskKpi !== "completed")
+          )}
         </div>
 
         {staffTaskKpi !== "completed" ? (
@@ -1227,7 +1401,11 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               <CheckCircle2 className="w-4 h-4 text-[#006F57]" />
               Recently completed
             </h2>
-            <button type="button" onClick={() => openAdminInDash("/admin/my-cases", "My cases")} className="text-xs font-semibold text-[#0B69B7] hover:underline">
+            <button
+              type="button"
+              onClick={() => openAdminInDash("/admin/my-cases?kpi=completed", "Completed cases")}
+              className="text-xs font-semibold text-[#0B69B7] hover:underline"
+            >
               View all completed
             </button>
           </div>
@@ -1238,54 +1416,6 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           )}
         </div>
         ) : null}
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          <div className="lg:col-span-2 bg-white rounded-[10px] border border-[#D9E1EA] p-4">
-            <h2 className="text-sm font-heading font-semibold text-[#102A43] mb-1">My revenue (last 7 days)</h2>
-            <p className="text-xs text-[#627D98] mb-3">{dashboardData?.staff_revenue_summary?.attribution_note || "Revenue from your assigned cases only."}</p>
-            <div className="h-[240px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={dailyRevenue}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                  <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 12 }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fill: "#486581", fontSize: 12 }} axisLine={false} tickLine={false} />
-                  <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", color: "#102A43", borderRadius: "12px" }} />
-                  <Bar dataKey="actual" fill="#009877" radius={[6, 6, 0, 0]} name="My revenue" />
-                  <Line type="monotone" dataKey="expected" stroke="#33A1FD" strokeWidth={2} name="3-day avg" />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="bg-white rounded-[10px] border border-[#D9E1EA] p-4">
-            <h2 className="text-sm font-heading font-semibold text-[#102A43] mb-3">My revenue split</h2>
-            {serviceRevenueBreakdown.length === 0 ? (
-              <p className="text-sm text-[#627D98]">No attributed revenue yet.</p>
-            ) : (
-              <>
-                <div className="h-[200px]">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart>
-                      <Pie data={serviceRevenueBreakdown} dataKey="value" nameKey="name" outerRadius={75}>
-                        {serviceRevenueBreakdown.map((_, index) => (
-                          <Cell key={index} fill={chartColors[index % chartColors.length]} />
-                        ))}
-                      </Pie>
-                      <Legend />
-                      <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", color: "#102A43", borderRadius: "12px" }} />
-                    </PieChart>
-                  </ResponsiveContainer>
-                </div>
-                <div className="mt-3 space-y-2 text-xs text-[#486581]">
-                  <p>Order: ₹{Number(staffRevenue.order_revenue || 0).toLocaleString("en-IN")}</p>
-                  <p>Audit: ₹{Number(staffRevenue.audit_revenue || 0).toLocaleString("en-IN")}</p>
-                  <p>Full payment: ₹{Number(staffRevenue.full_revenue || 0).toLocaleString("en-IN")}</p>
-                  <p>Paid cases (30d): {staffRevenue.paid_cases_30d ?? 0}</p>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
         </>
         ) : null}
       </div>
@@ -1341,7 +1471,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         </button>
       ) : null}
       {!isOwnRevenueDashboard && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-8 gap-2">
           <StatCard
             title="Total Leads"
             value={kpiSnapshot.total_leads}
@@ -1419,16 +1549,86 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
             active={activeKpi === "pending"}
             onClick={() => toggleKpi("pending")}
           />
+          <StatCard
+            title="Critical alerts"
+            value={criticalSuperCriticalCount}
+            trend={criticalAlertsTrendLabel}
+            isPositive={criticalSuperCriticalCount === 0}
+            icon={AlertTriangle}
+            colorClass="text-[#9C4F17]"
+            bgClass="bg-[#FFF8F1]"
+            active={activeKpi === "alerts"}
+            onClick={() => toggleKpi("alerts")}
+          />
         </div>
       )}
 
       {!isOwnRevenueDashboard && activeKpi === "all" ? (
         <p className="-mt-2 text-[11px] text-[#829AB1]">
-          Click a KPI to filter cases · use tabs below for Cases, Money, and Ops shortcuts
+          Click a KPI to filter cases or expand alerts · use tabs below for Cases, Money, and Ops shortcuts
         </p>
       ) : null}
 
-      {!isOwnRevenueDashboard && activeKpi !== "all" ? (
+      {!isOwnRevenueDashboard && activeKpi === "all" ? (
+        <div className="rounded-[10px] border border-[#F0D2A8] bg-[#FFFBF5] p-3.5">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-heading font-semibold text-[#102A43]">Critical & super-critical alerts</h2>
+              <p className="text-[11px] text-[#627D98]">
+                {criticalSuperCriticalCount > 0
+                  ? `${criticalSuperCriticalCount} active · click Alerts KPI for filters and full list`
+                  : "No critical alerts right now · click Alerts KPI to browse all alerts"}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => toggleKpi("alerts")}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9C4F17] hover:underline"
+            >
+              {criticalSuperCriticalCount > 0 ? "View all alerts" : "Open alerts"}
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          </div>
+          {dashboardAlertPreview.length > 0 ? (
+            <div className="space-y-2">
+              {dashboardAlertPreview.map((alert) => (
+                <button
+                  key={alert.id}
+                  type="button"
+                  onClick={() => toggleKpi("alerts")}
+                  className="flex w-full flex-wrap items-start gap-2 rounded-[8px] border border-[#F0D2A8] bg-white px-3 py-2 text-left transition hover:border-[#E8B86D] hover:bg-[#FFF8F1]"
+                >
+                  <span
+                    className={`inline-flex shrink-0 rounded-[6px] border px-1.5 py-0.5 text-[10px] font-semibold ${alertSeverityTone(alert.severity)}`}
+                  >
+                    {alertSeverityLabel(alert.severity)}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-semibold text-[#102A43]">{alert.title}</span>
+                    <span className="mt-0.5 block text-[11px] text-[#627D98] line-clamp-1">
+                      {alert.formatted_message || alert.message}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[10px] text-[#829AB1]">
+                    {new Date(alert.last_seen_at || alert.first_seen_at).toLocaleString(undefined, {
+                      day: "2-digit",
+                      month: "short",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="rounded-[8px] border border-dashed border-[#F0D2A8] bg-white px-3 py-4 text-center text-xs text-[#627D98]">
+              Super-critical and critical alerts will appear here automatically.
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      {!isOwnRevenueDashboard && activeKpi !== "all" && activeKpi !== "alerts" ? (
         <section className="rounded-[12px] border border-[#D9E1EA] bg-white overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF0] px-4 py-3">
             <div>
@@ -1589,6 +1789,131 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                   Showing first 40 of {displayedApplications.length} matches.
                 </p>
               ) : null}
+            </div>
+          )}
+        </section>
+      ) : null}
+
+      {!isOwnRevenueDashboard && activeKpi === "alerts" ? (
+        <section className="rounded-[12px] border border-[#D9E1EA] bg-white overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF0] px-4 py-3">
+            <div>
+              <h2 className="text-sm font-heading font-semibold text-[#102A43]">Alerts · dashboard view</h2>
+              <p className="text-xs text-[#627D98] mt-0.5">
+                Showing {filteredDashboardAlerts.length} of {adminAlerts.length}
+                {" · "}
+                click the Alerts KPI again to return to overview
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveKpi("all");
+                setAlertSeverityFilter("critical_plus");
+                setAlertStatusFilter("open");
+              }}
+              className="inline-flex items-center gap-1 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#486581] hover:bg-[#F5F7FA]"
+            >
+              <X className="h-3.5 w-3.5" />
+              Clear filter
+            </button>
+          </div>
+
+          <div className="space-y-2 border-b border-[#E5EAF0] bg-[#FFFBF5] px-4 py-3">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#829AB1]">Severity</p>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: "critical_plus" as const, label: "Critical & super critical" },
+                  { id: "super_critical" as const, label: "Super critical" },
+                  { id: "critical" as const, label: "Critical" },
+                  { id: "priority" as const, label: "Critical & above" },
+                  { id: "high" as const, label: "High" },
+                  { id: "all" as const, label: "All severities" },
+                ] as const
+              ).map((option) => {
+                const active = alertSeverityFilter === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => setAlertSeverityFilter(option.id)}
+                    aria-pressed={active}
+                    className={`rounded-[8px] border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      active
+                        ? "border-[#F0A04B] bg-[#FFE8CC] text-[#9C4F17] shadow-sm ring-1 ring-[#F0A04B]/40"
+                        : "border-[#F0D2A8] bg-white text-[#486581] hover:border-[#E8B86D] hover:bg-[#FFFBF5]"
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#829AB1] pt-1">Status</p>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: "open" as const, label: "Open" },
+                  { id: "acknowledged" as const, label: "Acknowledged" },
+                  { id: "all" as const, label: "All statuses" },
+                ] as const
+              ).map((option) => {
+                const active = alertStatusFilter === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => setAlertStatusFilter(option.id)}
+                    aria-pressed={active}
+                    className={`rounded-[8px] border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      active
+                        ? "border-[#009877] bg-[#ECFDF5] text-[#047857] shadow-sm ring-1 ring-[#009877]/30"
+                        : "border-[#D9E1EA] bg-white text-[#486581] hover:border-[#009877]/40 hover:bg-[#F5F7FA]"
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {filteredDashboardAlerts.length === 0 ? (
+            <div className="px-4 py-8 text-center text-sm text-[#627D98]">No alerts match the selected filters.</div>
+          ) : (
+            <div className="divide-y divide-[#E5EAF0]">
+              {filteredDashboardAlerts.map((alert) => (
+                <div key={alert.id} className="flex flex-wrap items-start gap-3 px-4 py-3">
+                  <span
+                    className={`inline-flex shrink-0 rounded-[8px] border px-2 py-0.5 text-[11px] font-semibold ${alertSeverityTone(alert.severity)}`}
+                  >
+                    {alertSeverityLabel(alert.severity)}
+                  </span>
+                  <span
+                    className={`inline-flex shrink-0 rounded-[8px] border px-2 py-0.5 text-[11px] font-semibold capitalize ${alertStatusTone(alert.status)}`}
+                  >
+                    {alert.status.replace(/_/g, " ")}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-semibold text-[#102A43]">{alert.title}</p>
+                    <p className="mt-0.5 text-xs text-[#627D98] line-clamp-2">
+                      {alert.formatted_message || alert.message}
+                    </p>
+                    <p className="mt-1 text-[11px] text-[#829AB1]">
+                      {alert.alert_type_label || alert.alert_type.replace(/_/g, " ")}
+                      {alert.source_reference ? ` · ${alert.source_reference}` : ""}
+                      {alert.occurrences > 1 ? ` · ${alert.occurrences}×` : ""}
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right text-[11px] text-[#829AB1]">
+                    <p>Last seen</p>
+                    <p className="font-semibold text-[#486581]">
+                      {new Date(alert.last_seen_at || alert.first_seen_at).toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </section>
@@ -1882,14 +2207,12 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                 ) : null}
                 <button
                   type="button"
-                  onClick={() => openAdminInDash("/admin/alerts", "Alerts")}
+                  onClick={() => toggleKpi("alerts")}
                   className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#F0D2A8] bg-[#FFF8F1] px-2.5 py-1.5 font-semibold text-[#9C4F17] hover:bg-[#FFF1E0]"
                 >
                   <AlertTriangle className="h-3.5 w-3.5" />
-                  Alerts {Number(alertsSummary?.open || 0)}
-                  {Number(alertsSummary?.critical || 0) > 0
-                    ? ` · ${alertsSummary?.critical} critical`
-                    : ""}
+                  Critical {criticalSuperCriticalCount}
+                  {superCriticalAlertCount > 0 ? ` · ${superCriticalAlertCount} super` : ""}
                 </button>
                 <button
                   type="button"

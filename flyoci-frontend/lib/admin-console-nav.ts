@@ -2,6 +2,7 @@
 export const ADMIN_ROUTE_MODULE_KEY: Record<string, string> = {
   "/admin": "dashboard",
   "/admin/my-cases": "kanban",
+  "/admin/all-cases": "kanban",
   "/admin/workload": "workload",
   "/admin/team-performance": "team_performance",
   "/admin/staff": "staff",

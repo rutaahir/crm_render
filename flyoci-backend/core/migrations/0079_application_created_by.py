@@ -28,7 +28,7 @@ class Migration(migrations.Migration):
                 # users.id is BIGINT in MySQL while Django AutoField would emit INT — force BIGINT.
                 migrations.RunSQL(
                     sql=[
-                        "ALTER TABLE `applications` ADD COLUMN `created_by_id` bigint NULL",
+                        "ALTER TABLE `applications` ADD COLUMN `created_by_id` int NULL",
                         "ALTER TABLE `applications` ADD CONSTRAINT `applications_created_by_id_fk` "
                         "FOREIGN KEY (`created_by_id`) REFERENCES `users` (`id`)",
                         "CREATE INDEX `applications_created_by_id_idx` ON `applications` (`created_by_id`)",

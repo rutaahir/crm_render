@@ -28,8 +28,11 @@ import { WorkloadView } from "@/components/console/workload/WorkloadView";
 import { subscribeOpenAdminCase } from "@/lib/admin-open-case";
 import {
   getAdminInternalMessagesFeed,
+  formatTaskCompletionAttribution,
   getTaskEffectiveStatus,
   hasMyActiveCasesAccess,
+  isMeaningfulCompletedTask,
+  isStaffOwnTaskCompletion,
   listAdminTasks,
   listOwnStaffLeave,
   peerReassignAdminTask,
@@ -40,6 +43,7 @@ import {
 import { WorkloadCalendarTab } from "@/components/console/workload/WorkloadCalendarTab";
 import { ExpressBadge } from "@/components/console/ExpressBadge";
 import { compareExpressFirst, taskIsExpress } from "@/lib/kanban";
+import { useAdminEmbedQuery } from "@/lib/admin-embed-query";
 
 const filterFieldClass =
   "mt-1 w-full rounded-[8px] border border-[#D9E1EA] px-2.5 py-1.5 text-sm text-[#102A43] bg-white";
@@ -93,6 +97,11 @@ function taskStatus(task: AdminTaskItem) {
 
 function isPendingTask(task: AdminTaskItem) {
   return PENDING_STATUSES.has(taskStatus(task));
+}
+
+function isClosedTask(task: AdminTaskItem) {
+  const status = taskStatus(task);
+  return status === "completed" || status === "cancelled";
 }
 
 function caseKey(task: AdminTaskItem): string {
@@ -184,17 +193,18 @@ function formatCaseStatus(task: AdminTaskItem): string {
 }
 
 /** What this staff member should do on the case right now. */
-function formatYourAction(task: AdminTaskItem): string {
+function formatYourAction(task: AdminTaskItem, staffId?: number | null): string {
   const status = taskStatus(task);
+  if (status === "completed" || status === "cancelled") {
+    return formatTaskCompletionAttribution(task, staffId);
+  }
+
   const taskType = String(task.task_type || "").trim().toLowerCase();
   const description = String(task.description || "").toLowerCase();
   const kanban = String(task.application_kanban_stage || "")
     .trim()
     .toUpperCase()
     .replace(/\s+/g, "_");
-
-  if (status === "completed") return "Completed";
-  if (status === "cancelled") return "Cancelled";
 
   if (description.includes("[auto_task:payment-await-docs:") || (taskType === "other" && kanban === "DOCUMENT_UPLOAD_PENDING")) {
     return "Wait for customer upload";
@@ -346,13 +356,25 @@ const SECTION_META: Record<
     icon: PauseCircle,
   },
   done: {
-    title: "Done",
+    title: "Completed on your cases",
     icon: CheckCircle2,
   },
 };
 
+const MY_CASES_KPI_PARAMS = new Set<KpiFilterKey>([
+  "all",
+  "overdue",
+  "today",
+  "soon",
+  "waiting",
+  "pending",
+  "completed",
+  "express",
+]);
+
 function MyActiveCasesContent() {
   const searchParams = useSearchParams();
+  const embedQuery = useAdminEmbedQuery();
   const { adminUser } = useAdminAuth();
   const {
     selectedCase,
@@ -481,43 +503,72 @@ function MyActiveCasesContent() {
     if (adminUser) void load();
   }, [adminUser]);
 
-  /** One primary task per case — stops the same file appearing in Waiting and Done. */
-  const caseTasks = useMemo(() => dedupeTasksByCase(tasks), [tasks]);
+  /** Active queue: one open task per case. Completed work is listed separately. */
+  const openCaseTasks = useMemo(
+    () => dedupeTasksByCase(tasks.filter((task) => isPendingTask(task))),
+    [tasks],
+  );
+
+  const completedWorkTasks = useMemo(
+    () =>
+      tasks
+        .filter(
+          (task) =>
+            isMeaningfulCompletedTask(task) &&
+            staffIdsMatch(task.assigned_staff, adminUser?.id),
+        )
+        .sort(
+          (a, b) =>
+            taskTimestamp(b, "completed") - taskTimestamp(a, "completed") ||
+            taskTimestamp(b, "updated") - taskTimestamp(a, "updated") ||
+            b.id - a.id,
+        ),
+    [tasks, adminUser?.id],
+  );
+
+  const completedByYouCount = useMemo(
+    () => completedWorkTasks.filter((task) => isStaffOwnTaskCompletion(task, adminUser?.id)).length,
+    [completedWorkTasks, adminUser?.id],
+  );
 
   const counts = useMemo(() => {
     let overdue = 0;
     let today = 0;
     let soon = 0;
     let waiting = 0;
-    let pending = 0;
-    let completed = 0;
-    for (const task of caseTasks) {
+    for (const task of openCaseTasks) {
       const bucket = getQueueBucket(task);
-      if (bucket === "done") {
-        if (taskStatus(task) === "completed" || taskStatus(task) === "cancelled") completed += 1;
-        continue;
-      }
-      pending += 1;
       if (bucket === "overdue") overdue += 1;
       else if (bucket === "today") today += 1;
       else if (bucket === "soon") soon += 1;
       else if (bucket === "waiting") waiting += 1;
     }
-    const express = caseTasks.filter((task) => taskIsExpress(task) && isPendingTask(task)).length;
-    return { overdue, today, soon, waiting, pending, completed, express, all: caseTasks.length };
-  }, [caseTasks]);
+    const pending = openCaseTasks.length;
+    const completed = completedWorkTasks.filter((task) => taskStatus(task) === "completed").length;
+    const express = openCaseTasks.filter((task) => taskIsExpress(task)).length;
+    return {
+      overdue,
+      today,
+      soon,
+      waiting,
+      pending,
+      completed,
+      express,
+      all: openCaseTasks.length + completedWorkTasks.length,
+    };
+  }, [openCaseTasks, completedWorkTasks]);
 
   const taskTypeOptions = useMemo(() => {
     const types = new Set<string>();
-    for (const task of caseTasks) {
+    for (const task of tasks) {
       if (task.task_type) types.add(String(task.task_type).toLowerCase());
     }
     return Array.from(types).sort();
-  }, [caseTasks]);
+  }, [tasks]);
 
   const serviceFilterOptions = useMemo(() => {
     const countsMap = new Map<string, number>();
-    for (const task of caseTasks) {
+    for (const task of [...openCaseTasks, ...completedWorkTasks]) {
       const name = String(task.service_name || "").trim();
       if (!name) continue;
       countsMap.set(name, (countsMap.get(name) || 0) + 1);
@@ -525,30 +576,50 @@ function MyActiveCasesContent() {
     return Array.from(countsMap.entries())
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [caseTasks]);
+  }, [openCaseTasks, completedWorkTasks]);
 
-  const filteredTasks = useMemo(() => {
-    let list = [...caseTasks];
-    const query = searchQuery.trim().toLowerCase();
+  const applySharedTaskFilters = (
+    list: AdminTaskItem[],
+    options?: { useCompletedDate?: boolean },
+  ) => {
+    let result = [...list];
 
-    if (query) {
-      list = list.filter(
-        (t) =>
-          String(t.application_reference || "").toLowerCase().includes(query) ||
-          String(t.customer_name || "").toLowerCase().includes(query) ||
-          String(t.service_name || "").toLowerCase().includes(query) ||
-          String(t.task_type || "").toLowerCase().includes(query) ||
-          formatCaseStatus(t).toLowerCase().includes(query) ||
-          formatYourAction(t).toLowerCase().includes(query),
-      );
-      list.sort(sortQueue);
-      return list;
+    if (serviceFilter === "express") {
+      result = result.filter((t) => taskIsExpress(t));
+    } else if (serviceFilter !== "all") {
+      result = result.filter((t) => String(t.service_name || "").trim() === serviceFilter);
     }
 
+    if (priorityFilter !== "all") {
+      result = result.filter((t) => String(t.priority || "").toLowerCase() === priorityFilter);
+    }
+
+    if (taskTypeFilter !== "all") {
+      result = result.filter((t) => String(t.task_type || "").toLowerCase() === taskTypeFilter);
+    }
+
+    if (dateFrom || dateTo) {
+      const fromMs = dateFrom ? new Date(dateFrom).setHours(0, 0, 0, 0) : null;
+      const toMs = dateTo ? new Date(dateTo).setHours(23, 59, 59, 999) : null;
+      result = result.filter((t) => {
+        const ts =
+          taskTimestamp(t, options?.useCompletedDate ? "completed" : "updated") ||
+          taskTimestamp(t, "created");
+        if (!ts) return false;
+        if (fromMs != null && ts < fromMs) return false;
+        if (toMs != null && ts > toMs) return false;
+        return true;
+      });
+    }
+
+    return result;
+  };
+
+  const filteredOpenTasks = useMemo(() => {
+    let list = [...openCaseTasks];
+
     if (kpiFilter === "pending") {
-      list = list.filter((t) => isPendingTask(t));
-    } else if (kpiFilter === "completed") {
-      list = list.filter((t) => !isPendingTask(t));
+      // openCaseTasks are already pending-only
     } else if (kpiFilter === "overdue") {
       list = list.filter((t) => getQueueBucket(t) === "overdue");
     } else if (kpiFilter === "today") {
@@ -558,40 +629,80 @@ function MyActiveCasesContent() {
     } else if (kpiFilter === "waiting") {
       list = list.filter((t) => getQueueBucket(t) === "waiting");
     } else if (kpiFilter === "express") {
-      list = list.filter((t) => taskIsExpress(t) && isPendingTask(t));
-    }
-
-    if (serviceFilter === "express") {
       list = list.filter((t) => taskIsExpress(t));
-    } else if (serviceFilter !== "all") {
-      list = list.filter((t) => String(t.service_name || "").trim() === serviceFilter);
+    } else if (kpiFilter === "completed") {
+      return [];
     }
 
-    if (priorityFilter !== "all") {
-      list = list.filter((t) => String(t.priority || "").toLowerCase() === priorityFilter);
-    }
-
-    if (taskTypeFilter !== "all") {
-      list = list.filter((t) => String(t.task_type || "").toLowerCase() === taskTypeFilter);
-    }
-
-    if (dateFrom || dateTo) {
-      const fromMs = dateFrom ? new Date(dateFrom).setHours(0, 0, 0, 0) : null;
-      const toMs = dateTo ? new Date(dateTo).setHours(23, 59, 59, 999) : null;
-      const useCompletedDate = kpiFilter === "completed";
-      list = list.filter((t) => {
-        const ts =
-          taskTimestamp(t, useCompletedDate ? "completed" : "updated") || taskTimestamp(t, "created");
-        if (!ts) return false;
-        if (fromMs != null && ts < fromMs) return false;
-        if (toMs != null && ts > toMs) return false;
-        return true;
-      });
-    }
-
+    list = applySharedTaskFilters(list);
     list.sort(sortQueue);
     return list;
-  }, [caseTasks, kpiFilter, serviceFilter, dateFrom, dateTo, priorityFilter, taskTypeFilter, searchQuery]);
+  }, [
+    openCaseTasks,
+    kpiFilter,
+    serviceFilter,
+    dateFrom,
+    dateTo,
+    priorityFilter,
+    taskTypeFilter,
+  ]);
+
+  const filteredCompletedTasks = useMemo(() => {
+    if (kpiFilter !== "all" && kpiFilter !== "completed") return [];
+
+    let list = applySharedTaskFilters(completedWorkTasks, { useCompletedDate: true });
+    list.sort(
+      (a, b) =>
+        taskTimestamp(b, "completed") - taskTimestamp(a, "completed") ||
+        taskTimestamp(b, "updated") - taskTimestamp(a, "updated") ||
+        b.id - a.id,
+    );
+    return list;
+  }, [
+    completedWorkTasks,
+    kpiFilter,
+    serviceFilter,
+    dateFrom,
+    dateTo,
+    priorityFilter,
+    taskTypeFilter,
+  ]);
+
+  const filteredTasks = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+
+    if (query) {
+      const list = tasks.filter(
+        (t) =>
+          String(t.application_reference || "").toLowerCase().includes(query) ||
+          String(t.customer_name || "").toLowerCase().includes(query) ||
+          String(t.service_name || "").toLowerCase().includes(query) ||
+          String(t.task_type || "").toLowerCase().includes(query) ||
+          formatCaseStatus(t).toLowerCase().includes(query) ||
+          formatYourAction(t, adminUser?.id).toLowerCase().includes(query),
+      );
+      list.sort((a, b) => {
+        if (isClosedTask(a) !== isClosedTask(b)) {
+          return isClosedTask(a) ? 1 : -1;
+        }
+        if (isClosedTask(a) && isClosedTask(b)) {
+          return taskTimestamp(b, "completed") - taskTimestamp(a, "completed");
+        }
+        return sortQueue(a, b);
+      });
+      return list;
+    }
+
+    if (kpiFilter === "completed") {
+      return filteredCompletedTasks;
+    }
+
+    if (kpiFilter === "all") {
+      return [...filteredOpenTasks, ...filteredCompletedTasks];
+    }
+
+    return filteredOpenTasks;
+  }, [tasks, searchQuery, kpiFilter, filteredOpenTasks, filteredCompletedTasks]);
 
   const groupedTasks = useMemo(() => {
     const groups: Record<UrgencyKey, AdminTaskItem[]> = {
@@ -602,11 +713,31 @@ function MyActiveCasesContent() {
       waiting: [],
       done: [],
     };
-    for (const task of filteredTasks) {
+
+    if (searchQuery.trim()) {
+      for (const task of filteredTasks) {
+        if (isClosedTask(task)) {
+          groups.done.push(task);
+        } else {
+          groups[getQueueBucket(task)].push(task);
+        }
+      }
+      groups.done.sort(
+        (a, b) =>
+          taskTimestamp(b, "completed") - taskTimestamp(a, "completed") ||
+          taskTimestamp(b, "updated") - taskTimestamp(a, "updated"),
+      );
+      return groups;
+    }
+
+    for (const task of filteredOpenTasks) {
       groups[getQueueBucket(task)].push(task);
     }
+    for (const task of filteredCompletedTasks) {
+      groups.done.push(task);
+    }
     return groups;
-  }, [filteredTasks]);
+  }, [filteredTasks, filteredOpenTasks, filteredCompletedTasks, searchQuery]);
 
   const openCase = (task: AdminTaskItem) => {
     if (!task.application) {
@@ -620,13 +751,28 @@ function MyActiveCasesContent() {
   };
 
   useEffect(() => {
+    const embedParams = new URLSearchParams(embedQuery);
+    const kpiParam = String(searchParams.get("kpi") || embedParams.get("kpi") || "")
+      .trim()
+      .toLowerCase();
+    if (kpiParam && MY_CASES_KPI_PARAMS.has(kpiParam as KpiFilterKey)) {
+      setKpiFilter(kpiParam as KpiFilterKey);
+      setPageTab("cases");
+      setServiceFilter("all");
+    }
+  }, [searchParams, embedQuery]);
+
+  useEffect(() => {
     if (openedFromUrlRef.current) return;
-    const applicationId = Number(searchParams.get("applicationId") || 0);
+    const embedParams = new URLSearchParams(embedQuery);
+    const applicationId = Number(
+      searchParams.get("applicationId") || embedParams.get("applicationId") || 0,
+    );
     if (!applicationId || !isStaff) return;
     openedFromUrlRef.current = true;
     setPageTab("cases");
     void openCaseByApplicationId(applicationId);
-  }, [searchParams, isStaff, openCaseByApplicationId]);
+  }, [searchParams, embedQuery, isStaff, openCaseByApplicationId]);
 
   useEffect(() => {
     if (!isStaff) return;
@@ -695,7 +841,7 @@ function MyActiveCasesContent() {
     },
     {
       key: "completed",
-      label: "Done",
+      label: "Completed",
       value: counts.completed,
       tone: "text-[#006F57]",
       activeTone: "border-[#009877] bg-[#009877]/10 ring-[#009877]/20",
@@ -729,9 +875,13 @@ function MyActiveCasesContent() {
             pageTab === "cases"
               ? loading
                 ? "Loading…"
-                : counts.overdue > 0
-                  ? `${counts.overdue} overdue · ${filteredTasks.length} shown`
-                  : `${filteredTasks.length} in queue`
+                : kpiFilter === "completed"
+                  ? completedByYouCount > 0
+                    ? `${completedByYouCount} by you · ${Math.max(0, counts.completed - completedByYouCount)} by admin/ops`
+                    : `${counts.completed} on your cases`
+                  : counts.overdue > 0
+                    ? `${counts.overdue} overdue · ${filteredTasks.length} shown`
+                    : `${filteredTasks.length} in queue`
               : CASES_PAGE_TABS.find((t) => t.id === pageTab)?.label,
           syncKey: `${pageTab}|${searchQuery}|${dateFrom}|${dateTo}|${priorityFilter}|${taskTypeFilter}|${kpiFilter}|${serviceFilter}|${loading}|${filteredTasks.length}|${taskTypeOptions.join(",")}|${counts.overdue}`,
           actions:
@@ -1055,7 +1205,7 @@ function MyActiveCasesContent() {
                       <th className="px-3 py-2 font-semibold">Customer</th>
                       <th className="px-3 py-2 font-semibold">Service</th>
                       <th className="px-3 py-2 font-semibold">Case status</th>
-                      <th className="px-3 py-2 font-semibold">Your action</th>
+                      <th className="px-3 py-2 font-semibold">Action / completed by</th>
                       <th className="px-3 py-2 font-semibold">Priority</th>
                       <th className="px-3 py-2 font-semibold text-right">Open</th>
                     </tr>
@@ -1112,10 +1262,10 @@ function MyActiveCasesContent() {
                             const isBusy = reassignLoadingId === task.id;
                             const selectedStaffId = taskSelections[task.id] || "";
                             const caseStatus = formatCaseStatus(task);
-                            const yourAction = formatYourAction(task);
+                            const yourAction = formatYourAction(task, adminUser?.id);
                             return (
                               <tr
-                                key={caseKey(task)}
+                                key={`${sectionKey}-${task.id}`}
                                 className={`border-b border-[#EEF2F6] hover:bg-[#F8FAFC] ${
                                   isDone ? "opacity-70" : ""
                                 } ${taskIsExpress(task) && !isDone ? "bg-[#FFF7ED]" : ""}`}

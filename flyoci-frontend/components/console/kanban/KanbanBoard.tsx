@@ -17,6 +17,7 @@ import {
   normalizeServiceCategory,
   resolvePipelinePaymentStatus,
   stageAfterPayment,
+  isPipelineCaseCompleted,
   type PipelineCase,
 } from "@/lib/kanban";
 import { useAdminAuth } from "@/context/AdminAuthContext";
@@ -68,6 +69,8 @@ interface KanbanBoardProps {
   dateFrom?: string;
   /** YYYY-MM-DD inclusive upper bound; empty = no upper bound */
   dateTo?: string;
+  /** open = not completed (default); completed; all */
+  caseStatusFilter?: "open" | "completed" | "all";
   searchQuery?: string;
   viewMode?: KanbanViewMode;
 }
@@ -457,6 +460,7 @@ export function KanbanBoard({
   ageingFilter = "Any",
   dateFrom = "",
   dateTo = "",
+  caseStatusFilter = "open",
   searchQuery = "",
   viewMode = "pipeline",
 }: KanbanBoardProps) {
@@ -757,6 +761,12 @@ export function KanbanBoard({
     const ageDays = ageInDays(item.createdAt);
     const byAgeing = ageingFilter === "Any" || (ageingFilter === "3d+" && ageDays >= 3) || (ageingFilter === "5d+" && ageDays >= 5) || (ageingFilter === "7d+" && ageDays >= 7);
     const byDateRange = matchesDateRange(item.applicationDate || item.createdAt, dateFrom, dateTo);
+    const completed = isPipelineCaseCompleted({
+      stage: item.stage,
+      application_status: item.applicationStatus,
+    });
+    const byCaseStatus =
+      caseStatusFilter === "all" || (caseStatusFilter === "completed" ? completed : !completed);
 
     const status = String(item.applicationStatus || "").toLowerCase();
     const stage = item.stage;
@@ -803,8 +813,8 @@ export function KanbanBoard({
       }
     })();
 
-    if (q) return bySearch;
-    return bySearch && byService && byStaff && byAgeing && byDateRange && byQuickFilter;
+    if (q) return bySearch && byCaseStatus;
+    return bySearch && byService && byStaff && byAgeing && byDateRange && byQuickFilter && byCaseStatus;
   });
 
   const prioritizedCases = useMemo(
@@ -949,16 +959,27 @@ export function KanbanBoard({
           const previousStage = selectedCase.stage;
           moveCase(caseId, nextStage);
           setSelectedCase((prev) => (prev ? { ...prev, stage: nextStage } : prev));
-          setSelectedCaseDetails((prev) => (prev ? { ...prev, stage: nextStage } : prev));
 
           try {
-            await updateAdminApplicationStage(selectedCase.applicationId, nextStage, {
-              correctionCause: nextStage === "DOCUMENTS_REQUIRED" ? "customer_error" : undefined,
-            });
+            if (previousStage !== nextStage) {
+              await updateAdminApplicationStage(selectedCase.applicationId, nextStage, {
+                correctionCause: nextStage === "DOCUMENTS_REQUIRED" ? "customer_error" : undefined,
+              });
+            }
+            const updated = await getAdminApplicationDetails(selectedCase.applicationId);
+            setSelectedCaseDetails(updated);
+            setSelectedCase((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    stage: nextStage,
+                    assignedTo: updated.assigned_staff ? String(updated.assigned_staff) : null,
+                  }
+                : prev,
+            );
           } catch (error) {
             moveCase(caseId, previousStage);
             setSelectedCase((prev) => (prev ? { ...prev, stage: previousStage } : prev));
-            setSelectedCaseDetails((prev) => (prev ? { ...prev, stage: previousStage } : prev));
             toast.error(error instanceof Error ? error.message : "Failed to update stage after audit result.");
           }
         }}

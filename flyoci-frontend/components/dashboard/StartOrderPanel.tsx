@@ -35,6 +35,7 @@ import {
   formatGbpAmount,
   setStoredPricingCountrySlug,
 } from "@/lib/service-country-pricing";
+import { isPipelineCaseCompleted } from "@/lib/kanban";
 
 export type StartOrderServiceOption = {
   id: string;
@@ -126,26 +127,28 @@ function normalizeApplicantName(name: string): string {
     .replace(/\s+/g, " ");
 }
 
-function normalizeApplyingFrom(value: string): string {
+function samePersonSameServiceMessage(applicantName: string, serviceName: string): string {
+  const name = applicantName.trim() || "This applicant";
+  return `${name} is already applying for ${serviceName}. The same person cannot apply twice for the same service.`;
+}
+
+function existingCaseSameServiceMessage(applicantName: string, serviceName: string, reference: string): string {
+  const name = applicantName.trim() || "This applicant";
+  return `${name} already has an open ${serviceName} application (${reference}). Continue that case instead of starting a new one.`;
+}
+
+function parseApplicantNotes(notes?: string | null): { name: string } {
+  const text = String(notes || "");
+  return {
+    name: (text.match(/Applicant:\s*([^|]+)/i)?.[1] || "").trim(),
+  };
+}
+
+function normalizeServiceKey(value?: string | null): string {
   return String(value || "")
     .trim()
     .toLowerCase()
-    .replace(/\s+/g, " ");
-}
-
-function sameApplyingCountry(a: string, b: string): boolean {
-  const left = normalizeApplyingFrom(a);
-  const right = normalizeApplyingFrom(b);
-  return Boolean(left) && left === right;
-}
-
-function samePersonSameServiceMessage(applicantName: string, serviceName: string, country?: string): string {
-  const name = applicantName.trim() || "This applicant";
-  const from = country?.trim();
-  if (from) {
-    return `${name} is already applying for ${serviceName} from ${from}. The same person cannot apply twice for the same service from the same country.`;
-  }
-  return `${name} is already applying for ${serviceName}. The same person cannot apply twice for the same service.`;
+    .replace(/[\s-]+/g, "_");
 }
 
 function isValidEmail(value: string): boolean {
@@ -185,6 +188,7 @@ export function StartOrderPanel({
     [primaryApplicant.id]: selectedServiceId ? [selectedServiceId] : [],
   }));
   const [touched, setTouched] = useState({ name: false, email: false, mobile: false });
+  const [extrasAttempted, setExtrasAttempted] = useState(false);
   const [otpTarget, setOtpTarget] = useState<{
     applicantId: string;
     email: string;
@@ -311,16 +315,11 @@ export function StartOrderPanel({
   );
 
   useEffect(() => {
-    if (!showExistingApplications) {
-      setExistingApps([]);
-      setExistingAppsLoading(false);
-      return;
-    }
     let cancelled = false;
-    setExistingAppsLoading(true);
+    setExistingAppsLoading(showExistingApplications);
     listCustomerApplications()
       .then((rows) => {
-        if (!cancelled) setExistingApps(rows.slice(0, 8));
+        if (!cancelled) setExistingApps(rows);
       })
       .catch(() => {
         if (!cancelled) setExistingApps([]);
@@ -613,17 +612,14 @@ export function StartOrderPanel({
     serviceId: string,
     selectedByApplicant: Record<string, string[]> = applicantServices,
     nameOverride?: string,
-    countryOverride?: string,
   ) => {
     const current = allApplicants.find((row) => row.id === applicantId);
     const nameKey = normalizeApplicantName(nameOverride ?? current?.fullName ?? "");
     if (!nameKey) return null;
-    const applyingFrom = countryOverride ?? current?.applyingFrom ?? "";
     const other = allApplicants.find(
       (row) =>
         row.id !== applicantId &&
         normalizeApplicantName(row.fullName) === nameKey &&
-        sameApplyingCountry(row.applyingFrom, applyingFrom) &&
         otherApplicantHasService(row.id, serviceId, selectedByApplicant),
     );
     if (!other) return null;
@@ -631,8 +627,40 @@ export function StartOrderPanel({
     return {
       serviceName,
       name: (nameOverride ?? current?.fullName ?? "").trim(),
-      country: (applyingFrom || other.applyingFrom || "").trim(),
     };
+  };
+
+  const catalogMatchesExistingApp = (app: CustomerApplicationSummary, serviceId: string) => {
+    const option = serviceById.get(serviceId);
+    if (!option) return false;
+    if (option.catalogId != null && Number(app.service) === Number(option.catalogId)) return true;
+    const appType = normalizeServiceKey(app.service_type);
+    const optionType = normalizeServiceKey(option.serviceType || option.journeyId || option.id);
+    if (appType && optionType && (appType === optionType || appType.replace(/-/g, "_") === optionType)) {
+      return true;
+    }
+    const appName = normalizeApplicantName(app.service_name || "");
+    const optionName = normalizeApplicantName(option.name);
+    return Boolean(appName && optionName && appName === optionName);
+  };
+
+  const findExistingOpenDuplicate = (applicant: StartOrderApplicant, serviceId: string) => {
+    const option = serviceById.get(serviceId);
+    const nameKey = normalizeApplicantName(applicant.fullName);
+    if (!nameKey) return null;
+    for (const app of existingApps) {
+      if (isPipelineCaseCompleted(app)) continue;
+      if (!catalogMatchesExistingApp(app, serviceId)) continue;
+      const parsed = parseApplicantNotes(app.notes);
+      const existingName = normalizeApplicantName(parsed.name || app.customer_name || "");
+      if (existingName !== nameKey) continue;
+      return {
+        name: applicant.fullName.trim() || parsed.name || app.customer_name || "This applicant",
+        serviceName: option?.name || app.service_name || "this service",
+        reference: app.reference_number,
+      };
+    }
+    return null;
   };
 
   const findAnySameNameSameService = () => {
@@ -643,7 +671,6 @@ export function StartOrderPanel({
           return {
             name: applicant.fullName.trim() || duplicate.name,
             serviceName: duplicate.serviceName,
-            country: duplicate.country,
           };
         }
       }
@@ -657,8 +684,16 @@ export function StartOrderPanel({
     if (!exists) {
       const duplicate = findSameNameSameService(applicantId, serviceId);
       if (duplicate) {
-        toast.error(samePersonSameServiceMessage(duplicate.name, duplicate.serviceName, duplicate.country));
+        toast.error(samePersonSameServiceMessage(duplicate.name, duplicate.serviceName));
         return;
+      }
+      const applicant = allApplicants.find((row) => row.id === applicantId);
+      if (applicant) {
+        const existing = findExistingOpenDuplicate(applicant, serviceId);
+        if (existing) {
+          toast.error(existingCaseSameServiceMessage(existing.name, existing.serviceName, existing.reference));
+          return;
+        }
       }
     }
     setActiveApplicantId(applicantId);
@@ -801,25 +836,34 @@ export function StartOrderPanel({
   const renderApplicantFields = (
     applicant: StartOrderApplicant,
     opts: { isPrimary: boolean; indexLabel: string },
-  ) => (
+  ) => {
+    const extraNameError = extrasAttempted && !opts.isPrimary && !applicant.fullName.trim();
+    const extraEmailError =
+      extrasAttempted &&
+      !opts.isPrimary &&
+      (!applicant.email.trim() || !isValidEmail(applicant.email.trim()));
+    const showNameError = (opts.isPrimary && nameError) || extraNameError;
+    const showEmailError = (opts.isPrimary && emailError) || extraEmailError;
+
+    return (
     <div className="grid gap-3 sm:grid-cols-2">
       <div>
         <label className={checkoutLabelClass}>
-          Name of Applicant {opts.isPrimary ? <span className="text-[#E11D48]">*</span> : null}
+          Name of Applicant <span className="text-[#E11D48]">*</span>
         </label>
         <input
           type="text"
           value={applicant.fullName}
           disabled={apiLoading}
           placeholder="As on passport"
-          className={`${checkoutFieldClass} ${opts.isPrimary && nameError ? "border-[#E11D48]" : ""}`}
+          className={`${checkoutFieldClass} ${showNameError ? "border-[#E11D48]" : ""}`}
           onBlur={() => {
             if (opts.isPrimary) setTouched((t) => ({ ...t, name: true }));
             const selected = applicantServices[applicant.id] || [];
             for (const serviceId of selected) {
               const duplicate = findSameNameSameService(applicant.id, serviceId);
               if (duplicate) {
-                toast.error(samePersonSameServiceMessage(duplicate.name, duplicate.serviceName, duplicate.country));
+                toast.error(samePersonSameServiceMessage(duplicate.name, duplicate.serviceName));
                 break;
               }
             }
@@ -830,7 +874,7 @@ export function StartOrderPanel({
               : onUpdateApplicant(applicant.id, { fullName: e.target.value })
           }
         />
-        {opts.isPrimary && nameError ? (
+        {showNameError ? (
           <p className="mt-1 text-[12px] font-medium text-[#E11D48]">Name is required</p>
         ) : null}
       </div>
@@ -893,20 +937,20 @@ export function StartOrderPanel({
       </div>
       <div>
         <label className={checkoutLabelClass}>
-          Email Address {opts.isPrimary ? <span className="text-[#E11D48]">*</span> : null}
+          Email Address <span className="text-[#E11D48]">*</span>
         </label>
         <input
           type="email"
           value={applicant.email}
           disabled={apiLoading}
           placeholder="you@email.com"
-          className={`${checkoutFieldClass} ${opts.isPrimary && emailError ? "border-[#E11D48]" : ""}`}
+          className={`${checkoutFieldClass} ${showEmailError ? "border-[#E11D48]" : ""}`}
           onBlur={() => {
             if (opts.isPrimary) setTouched((t) => ({ ...t, email: true }));
           }}
           onChange={(e) => patchEmailField(opts.isPrimary, applicant.id, e.target.value)}
         />
-        {opts.isPrimary && emailError ? (
+        {showEmailError ? (
           <p className="mt-1 text-[12px] font-medium text-[#E11D48]">Valid email is required</p>
         ) : (
           renderEmailStatus(applicant, opts.isPrimary)
@@ -927,22 +971,6 @@ export function StartOrderPanel({
             if (slug) setStoredPricingCountrySlug(slug);
             if (opts.isPrimary) onPrimaryChange({ applyingFrom, countryCode });
             else onUpdateApplicant(applicant.id, { applyingFrom, countryCode });
-            const selected = applicantServices[applicant.id] || [];
-            for (const serviceId of selected) {
-              const duplicate = findSameNameSameService(
-                applicant.id,
-                serviceId,
-                applicantServices,
-                undefined,
-                applyingFrom,
-              );
-              if (duplicate) {
-                toast.error(
-                  samePersonSameServiceMessage(duplicate.name, duplicate.serviceName, duplicate.country),
-                );
-                break;
-              }
-            }
           }}
         >
           {!applicant.applyingFrom ? (
@@ -958,7 +986,8 @@ export function StartOrderPanel({
         </select>
       </div>
     </div>
-  );
+    );
+  };
 
   const renderServiceTile = (
     applicantId: string,
@@ -1131,7 +1160,7 @@ export function StartOrderPanel({
                   <p className="mt-2 text-[12px] text-[#829AB1]">Loading…</p>
                 ) : (
                   <ul className="mt-3 space-y-2">
-                    {existingApps.map((app) => (
+                    {existingApps.slice(0, 8).map((app) => (
                       <li
                         key={app.id}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E4EDF8] bg-white px-3 py-2"
@@ -1196,15 +1225,34 @@ export function StartOrderPanel({
                 disabled={apiLoading || primarySelectedServices.length === 0}
                 onClick={() => {
                   setTouched({ name: true, email: true, mobile: true });
-                  if (!primaryApplicant.fullName.trim() || !primaryApplicant.email.trim()) return;
+                  setExtrasAttempted(true);
+                  if (!primaryApplicant.fullName.trim()) {
+                    toast.error("Enter Applicant 1's name.");
+                    return;
+                  }
+                  if (!primaryApplicant.email.trim() || !isValidEmail(primaryApplicant.email.trim())) {
+                    toast.error("Enter a valid email for Applicant 1.");
+                    return;
+                  }
                   if (!isValidMobile10(primaryApplicant.mobile)) {
                     toast.error("Enter a valid 10-digit mobile number.");
                     return;
                   }
                   const incomplete = extraApplicants.find(
-                    (row) => !row.fullName.trim() || !row.email.trim(),
+                    (row) =>
+                      !row.fullName.trim() || !row.email.trim() || !isValidEmail(row.email.trim()),
                   );
-                  if (incomplete) return;
+                  if (incomplete) {
+                    const applicantNumber =
+                      extraApplicants.findIndex((row) => row.id === incomplete.id) + 2;
+                    const label = incomplete.fullName.trim() || `Applicant ${applicantNumber}`;
+                    if (!incomplete.fullName.trim()) {
+                      toast.error(`Enter a name for Applicant ${applicantNumber}.`);
+                    } else {
+                      toast.error(`Enter a valid email for ${label} before continuing.`);
+                    }
+                    return;
+                  }
                   const badMobile = extraApplicants.find(
                     (row) => row.mobile.trim() && !isValidMobile10(row.mobile),
                   );
@@ -1215,7 +1263,14 @@ export function StartOrderPanel({
                   const withoutServices = allApplicants.find(
                     (row) => !(applicantServices[row.id] || []).length,
                   );
-                  if (withoutServices) return;
+                  if (withoutServices) {
+                    const applicantNumber =
+                      allApplicants.findIndex((row) => row.id === withoutServices.id) + 1;
+                    toast.error(
+                      `${withoutServices.fullName.trim() || `Applicant ${applicantNumber}`} needs at least one service selected.`,
+                    );
+                    return;
+                  }
                   const unverified = allApplicants.find((row) => applicantNeedsEmailOtp(row, accountEmail));
                   if (unverified) {
                     toast.error(`Verify ${unverified.email || "applicant email"} before continuing.`);
@@ -1224,10 +1279,24 @@ export function StartOrderPanel({
                   const duplicateService = findAnySameNameSameService();
                   if (duplicateService) {
                     toast.error(
-                      samePersonSameServiceMessage(
-                        duplicateService.name,
-                        duplicateService.serviceName,
-                        duplicateService.country,
+                      samePersonSameServiceMessage(duplicateService.name, duplicateService.serviceName),
+                    );
+                    return;
+                  }
+                  let existingDuplicate: ReturnType<typeof findExistingOpenDuplicate> = null;
+                  for (const applicant of allApplicants) {
+                    for (const serviceId of applicantServices[applicant.id] || []) {
+                      existingDuplicate = findExistingOpenDuplicate(applicant, serviceId);
+                      if (existingDuplicate) break;
+                    }
+                    if (existingDuplicate) break;
+                  }
+                  if (existingDuplicate) {
+                    toast.error(
+                      existingCaseSameServiceMessage(
+                        existingDuplicate.name,
+                        existingDuplicate.serviceName,
+                        existingDuplicate.reference,
                       ),
                     );
                     return;

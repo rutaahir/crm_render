@@ -388,6 +388,7 @@ export interface AdminApplication {
   current_stage?: string;
   customer_name?: string;
   assigned_staff?: string | number | null;
+  assigned_staff_id?: number | null;
   application_status?: string;
   application_date?: string | null;
   submission_date?: string | null;
@@ -569,6 +570,8 @@ export interface AdminTaskItem {
   updated_at?: string | null;
   completed_at?: string | null;
   completion_notes?: string | null;
+  completed_by?: number | null;
+  completed_by_name?: string | null;
 }
 
 const PENDING_TASK_STATUSES = new Set(["new", "in_progress", "blocked"]);
@@ -614,6 +617,64 @@ export function isTaskPending(task: AdminTaskItem): boolean {
 
 export function isTaskCompleted(task: AdminTaskItem): boolean {
   return getTaskEffectiveStatus(task) === "completed";
+}
+
+/** Internal: old duplicate review task closed when a newer one was created. Hidden from all UI lists. */
+export function isSupersededTask(task: AdminTaskItem): boolean {
+  const notes = String(task.completion_notes || "").toLowerCase();
+  return notes.includes("superseded") || notes.includes("replaced by a newer") || notes.includes("replaced by a consolidated");
+}
+
+export function filterVisibleTasks(tasks: AdminTaskItem[]): AdminTaskItem[] {
+  return tasks.filter((task) => !isSupersededTask(task));
+}
+
+/** Countable completed work — excludes duplicate review tasks replaced by a newer one. */
+export function isMeaningfulCompletedTask(task: AdminTaskItem): boolean {
+  return isTaskCompleted(task) && !isSupersededTask(task);
+}
+
+/** Staff-facing: only tasks this staff member personally marked complete. */
+export function isStaffOwnTaskCompletion(task: AdminTaskItem, staffId?: number | null): boolean {
+  if (!staffId) return false;
+  if (!isMeaningfulCompletedTask(task)) return false;
+  const completedBy = Number(task.completed_by ?? 0);
+  return Number.isFinite(completedBy) && completedBy > 0 && completedBy === Number(staffId);
+}
+
+/** Who finished a completed task — for staff assigned work completed by admin/ops. */
+export function formatTaskCompletionAttribution(
+  task: AdminTaskItem,
+  viewerStaffId?: number | null,
+): string {
+  const status = getTaskEffectiveStatus(task);
+  if (status === "cancelled") return "Cancelled";
+
+  if (status !== "completed") {
+    return formatTaskStatusLabel(status);
+  }
+
+  const completedBy = Number(task.completed_by ?? 0);
+  const completedByName = String(task.completed_by_name || "").trim();
+  if (completedBy > 0 && viewerStaffId && completedBy === Number(viewerStaffId)) {
+    return "Completed by you";
+  }
+  if (completedByName) {
+    return `Completed by ${completedByName}`;
+  }
+  if (completedBy > 0) {
+    return "Completed by team";
+  }
+
+  const notes = String(task.completion_notes || "").toLowerCase();
+  if (notes.includes("auto-completed")) {
+    return "Closed automatically";
+  }
+  return "Completed";
+}
+
+export function formatTaskDisplayStatus(task: AdminTaskItem): string {
+  return formatTaskStatusLabel(getTaskEffectiveStatus(task));
 }
 
 export function isTaskClosedOut(task: AdminTaskItem): boolean {
@@ -2302,7 +2363,21 @@ export const listAdminTasks = async (params?: { limit?: number; status?: string;
   const suffix = query.toString() ? `?${query.toString()}` : "";
   const response = await adminAuthenticatedFetch(`/tasks/${suffix}`, { method: "GET" });
   const payload = await parseApiResponse<AdminTaskItem[]>(response);
-  return payload.data || [];
+  return filterVisibleTasks(payload.data || []);
+};
+
+export const listAllCases = async (params?: { limit?: number; status?: string }) => {
+  const query = new URLSearchParams();
+  if (typeof params?.limit === "number") {
+    query.set("limit", String(params.limit));
+  }
+  if (params?.status) {
+    query.set("status", params.status);
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  const response = await adminAuthenticatedFetch(`/tasks/all-cases/${suffix}`, { method: "GET" });
+  const payload = await parseApiResponse<AdminTaskItem[]>(response);
+  return filterVisibleTasks(payload.data || []);
 };
 
 export type TaskReassignRequestItem = {
