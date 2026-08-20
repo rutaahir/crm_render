@@ -131,7 +131,7 @@ export function FloatingQuickMenu() {
                     <Mail className="h-4 w-4" />
                   </span>
                   <span className="min-w-0">
-                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#829ab1]">
+                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#2a445c]">
                       Email
                     </span>
                     <span className="block truncate text-sm font-semibold text-[#1c69dd]">
@@ -148,7 +148,7 @@ export function FloatingQuickMenu() {
                     <Phone className="h-4 w-4" />
                   </span>
                   <span className="min-w-0">
-                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#829ab1]">
+                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#2a445c]">
                       Phone
                     </span>
                     <span className="block text-sm font-semibold text-[#1c69dd]">
@@ -167,7 +167,7 @@ export function FloatingQuickMenu() {
                     <MessageCircle className="h-4 w-4" />
                   </span>
                   <span className="min-w-0">
-                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#829ab1]">
+                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-[#2a445c]">
                       WhatsApp
                     </span>
                     <span className="block text-sm font-semibold text-[#334e68]">

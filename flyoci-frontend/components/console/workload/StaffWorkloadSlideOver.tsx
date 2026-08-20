@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { ChevronLeft } from "lucide-react";
 import {
   formatTaskStatusLabel,
+  formatTaskTypeLabel,
   getTaskEffectiveStatus,
   isTaskCompleted,
   isTaskPending,
@@ -54,9 +55,7 @@ function formatDateTime(value?: string | null) {
 }
 
 function formatTaskName(task: AdminTaskItem) {
-  return String(task.task_type || "task")
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (char) => char.toUpperCase());
+  return formatTaskTypeLabel(task);
 }
 
 function staffActivitySummary(task: AdminTaskItem) {

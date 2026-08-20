@@ -52,11 +52,11 @@ export function HowItWorksSection() {
           {STEPS.map((step, index) => (
             <FadeInUp key={step.title} delay={0.08 + index * 0.08}>
               <div className={`${home.card} p-5`}>
-                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-accent">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#163a5c]">
                   Step {index + 1}
                 </p>
                 <h3 className="mt-1.5 font-heading text-base font-bold text-dark">{step.title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-textMuted">{step.description}</p>
+                <p className="mt-2 text-sm font-semibold leading-relaxed text-[#0d1f2d]">{step.description}</p>
               </div>
             </FadeInUp>
           ))}
@@ -68,7 +68,7 @@ export function HowItWorksSection() {
               <p className="font-heading text-sm font-semibold text-dark">
                 Optional early assessment: {assessmentLabel}
               </p>
-              <p className="mt-1 text-sm text-textMuted">
+              <p className="mt-1 text-sm font-semibold text-[#0d1f2d]">
                 Available when configured — credited against eligible OCI services if you proceed within 30 days.
               </p>
             </div>

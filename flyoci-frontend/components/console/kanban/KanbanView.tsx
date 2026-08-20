@@ -125,6 +125,10 @@ const getAgeDays = (createdAt?: string) => {
 
 const isClosedStage = (stage: KanbanStage) => stage === "SUBMITTED" || stage === "DELIVERED";
 
+const LIVE_STAGES: KanbanStage[] = KANBAN_COLUMNS.map((column) => column.id).filter(
+  (stage) => !isClosedStage(stage),
+);
+
 const simplifyNote = (value?: string) => {
   const clean = String(value || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";

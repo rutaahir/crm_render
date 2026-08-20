@@ -120,7 +120,7 @@ function ServiceCard({ tile }: { tile: ServiceTile }) {
                 <Icon className="h-5 w-5" />
               </div>
             </motion.div>
-            <span className="rounded-full bg-[#ecf6ff] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider text-accent">
+            <span className="rounded-full bg-[#eef3f7] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider text-[#163a5c]">
               Service
             </span>
           </div>
@@ -128,7 +128,7 @@ function ServiceCard({ tile }: { tile: ServiceTile }) {
           <h3 className="relative mt-4 font-heading text-[15px] font-bold leading-snug text-dark transition-colors group-hover:text-primary">
             {tile.title}
           </h3>
-          <p className="relative mt-2 text-[13px] leading-relaxed text-textMuted">{tile.subtitle}</p>
+          <p className="relative mt-2 text-[13px] font-semibold leading-relaxed text-[#0d1f2d]">{tile.subtitle}</p>
 
           <div className="relative mt-5 flex items-center gap-2 text-[13px] font-semibold text-primary">
             <span>Explore</span>
@@ -179,7 +179,7 @@ export default function WhatWeDo() {
               <span className="mt-1 block text-primary">in one calm, guided place</span>
             </h2>
 
-            <p className="mt-5 max-w-xl font-body text-[15px] leading-relaxed text-textMuted sm:text-base">
+            <p className="mt-5 max-w-xl font-body text-[15px] font-semibold leading-relaxed text-[#0d1f2d] sm:text-base">
               FlyOCI is a specialist online service for UK and US residents of Indian origin. We&apos;re a{" "}
               <strong className="font-semibold text-dark">private, independent service</strong> — not a
               government website. OCI, e-Visa, passport renewal and apostille — all under one roof.

@@ -95,7 +95,7 @@ export function CategoryServicesSection() {
                 <h3 className="font-heading text-xl font-bold leading-snug text-dark sm:text-[1.35rem]">
                   {group.title}
                 </h3>
-                <p className="mt-2.5 line-clamp-3 text-sm leading-relaxed text-textMuted">
+                <p className="mt-2.5 line-clamp-3 text-sm font-semibold leading-relaxed text-[#0d1f2d]">
                   {group.description}
                 </p>
 
@@ -104,7 +104,7 @@ export function CategoryServicesSection() {
                     <Link
                       key={String(service.id)}
                       href={service.href}
-                      className="rounded-lg border border-[#e8f0f8] bg-[#f7fbff] px-3 py-1.5 text-xs font-semibold text-textMuted transition-colors hover:border-primary/40 hover:bg-[#ecf6ff] hover:text-primary"
+                      className="rounded-lg border border-[#e8f0f8] bg-[#f7fbff] px-3 py-1.5 text-xs font-semibold text-[#2a445c] transition-colors hover:border-[#163a5c]/40 hover:bg-[#ecf6ff] hover:text-[#163a5c]"
                     >
                       {service.name}
                     </Link>

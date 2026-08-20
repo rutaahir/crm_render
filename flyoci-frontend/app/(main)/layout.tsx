@@ -6,6 +6,7 @@ import { AdminSessionRedirectGuard } from "@/components/console/AdminSessionRedi
 import { PageVisitTracker } from "@/components/PageVisitTracker";
 import { SiteJsonLd } from "@/components/seo/SiteJsonLd";
 import { SiteFloatingMenu } from "@/components/SiteFloatingMenu";
+import { HomeFixedEarthBackground } from "@/components/home/HomeFixedEarthBackground";
 
 export default function MainLayout({
   children,
@@ -13,14 +14,17 @@ export default function MainLayout({
   children: React.ReactNode;
 }) {
   return (
-    <div className="min-h-[100svh] flex flex-col">
+    <div className="relative min-h-[100svh] flex flex-col">
+      <HomeFixedEarthBackground />
       <SiteJsonLd />
       <AdminSessionRedirectGuard />
       <PageVisitTracker />
-      <Navbar />
-      <PageTransition>{children}</PageTransition>
-      <Footer />
-      <SiteFloatingMenu />
+      <div className="relative z-10 flex min-h-[100svh] flex-1 flex-col">
+        <Navbar />
+        <PageTransition>{children}</PageTransition>
+        <Footer />
+        <SiteFloatingMenu />
+      </div>
       {/* <CookieBanner /> */}
     </div>
   );

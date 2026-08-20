@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FlyOCI hero concepts — review only</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --primary: #33a1fd;
+      --accent: #0f7ee8;
+      --dark: #0d1f2d;
+      --muted: #64748b;
+      --page: #f6fbff;
+      --saffron: #c9893a;
+      --p: 0;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; font-family: Roboto, "Segoe UI", sans-serif; background: var(--page); color: var(--dark); overflow: hidden; }
+    button { font-family: inherit; }
+
+    .app { height: 100%; display: flex; flex-direction: column; }
+    .bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 14px 22px; background: rgba(255,255,255,0.86); border-bottom: 1px solid rgba(51,161,253,0.16);
+      z-index: 20;
+    }
+    .brand { font-size: 13px; font-weight: 500; letter-spacing: 0.04em; }
+    .brand span { display: block; font-size: 11px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tabs button {
+      border: 1px solid rgba(51,161,253,0.18); background: #fff; color: var(--dark);
+      border-radius: 999px; padding: 7px 12px; font-size: 12px; font-weight: 500; cursor: pointer;
+    }
+    .tabs button.on { background: var(--dark); color: #fff; border-color: var(--dark); }
+    .stage { position: relative; flex: 1; overflow: hidden; }
+    .concept { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+    .concept.on { opacity: 1; pointer-events: auto; }
+
+    .copy {
+      position: absolute; left: 7%; top: 50%; transform: translateY(-52%); width: min(460px, 40vw); z-index: 5;
+    }
+    .eye { font-size: 11px; font-weight: 500; letter-spacing: 0.16em; text-transform: uppercase; color: var(--accent); }
+    h1 { margin-top: 10px; font-size: clamp(28px, 3.4vw, 44px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.15; }
+    .lede { margin-top: 14px; font-size: 15px; line-height: 1.55; color: var(--muted); font-weight: 400; max-width: 400px; }
+    .cta { display: flex; gap: 10px; margin-top: 22px; }
+    .cta b, .cta i {
+      display: inline-flex; align-items: center; border-radius: 12px; padding: 12px 18px; font-size: 14px; font-style: normal; font-weight: 500;
+    }
+    .cta b { background: linear-gradient(135deg, #33a1fd, #0f7ee8); color: #fff; box-shadow: 0 10px 26px rgba(51,161,253,0.26); }
+    .cta i { border: 1px solid rgba(51,161,253,0.22); background: rgba(255,255,255,0.7); }
+
+    .dock {
+      display: flex; align-items: center; gap: 14px; padding: 10px 22px;
+      background: #fff; border-top: 1px solid rgba(51,161,253,0.16); font-size: 12px; color: var(--muted);
+    }
+    .play { width: 34px; height: 34px; border: 0; border-radius: 50%; background: var(--dark); color: #fff; cursor: pointer; }
+    .track { flex: 1; height: 3px; background: #e8f0f8; border-radius: 99px; overflow: hidden; }
+    .fill { height: 100%; width: 0; background: var(--accent); }
+    .why { max-width: 420px; text-align: right; }
+
+    /* 1 FILE */
+    .c1 { background: radial-gradient(900px 500px at 78% 40%, rgba(51,161,253,0.12), transparent 60%), linear-gradient(145deg, #f2f8ff, #fff 55%, #f7fbff); }
+    .desk {
+      position: absolute; right: 4%; top: 50%; width: 520px; height: 420px;
+      transform: translateY(-50%); perspective: 1400px;
+    }
+    .sheet {
+      position: absolute; border-radius: 6px; box-shadow: 0 18px 40px rgba(13,31,45,0.12);
+      transform-origin: 50% 100%;
+    }
+    .photo { width: 118px; height: 148px; left: 40px; top: 80px; background: linear-gradient(#d8c4a8, #c4ad90); }
+    .photo::after { content: ""; position: absolute; inset: 12px 12px 28px; background: #b08968; border-radius: 2px; }
+    .birth { width: 210px; height: 148px; left: 90px; top: 40px; background: #f7f1e3; border: 1px solid #e6dcc6; padding: 16px; font-size: 9px; letter-spacing: 0.12em; color: #8a7a62; text-transform: uppercase; }
+    .pass {
+      width: 168px; height: 230px; padding: 22px 16px; color: #e8d7a8; display: flex; flex-direction: column; justify-content: space-between;
+    }
+    .uk { left: 200px; top: 70px; background: linear-gradient(160deg, #1b2a44, #0f1a2c); }
+    .us { left: 280px; top: 90px; background: linear-gradient(160deg, #17324d, #0c1c2e); }
+    .oci {
+      left: 248px; top: 78px; width: 176px; height: 242px; background: linear-gradient(160deg, #1a2744, #10182b);
+      color: #e4c48a; padding: 28px 18px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center;
+      opacity: 0;
+    }
+    .pass small, .oci small { letter-spacing: 0.18em; font-size: 8px; text-transform: uppercase; }
+    .pass strong, .oci strong { font-size: 16px; letter-spacing: 0.16em; font-weight: 500; }
+    .thread { position: absolute; inset: 0; pointer-events: none; }
+    .thread path { fill: none; stroke: var(--saffron); stroke-width: 1.6; stroke-linecap: round; stroke-dasharray: 620; stroke-dashoffset: 620; }
+    .bound { position: absolute; left: 232px; top: 70px; width: 14px; height: 250px; border-radius: 3px; background: var(--saffron); opacity: 0; }
+
+    /* 2 DOORWAYS */
+    .c2 { display: grid; grid-template-columns: 1fr 1fr; }
+    .door { position: relative; overflow: hidden; }
+    .west { background: linear-gradient(#c9d6e4, #e8eef4 55%, #d5dde6); }
+    .east { background: linear-gradient(#f3e4c8, #f7efe0 50%, #e7d3b0); }
+    .copy-c2 { left: 50%; top: auto; bottom: 8%; transform: translateX(-50%); width: min(560px, 80vw); text-align: center; }
+    .copy-c2 h1, .copy-c2 .lede { margin-left: auto; margin-right: auto; }
+    .facade { position: absolute; inset: 12% 18% 0; }
+    .west .facade { border-left: 18px solid #eef3f7; border-right: 18px solid #eef3f7; background: linear-gradient(#dfe7ee, #cfd8e2); }
+    .west .opening {
+      position: absolute; left: 28%; right: 28%; top: 18%; bottom: 0;
+      background: linear-gradient(#2a3b4d, #1a2733); box-shadow: inset 0 0 0 8px #f4f7fa;
+    }
+    .west .fan { position: absolute; left: 28%; right: 28%; top: 8%; height: 11%; border-radius: 80px 80px 0 0; background: #f4f7fa; }
+    .east .facade { background: linear-gradient(#e2c9a2, #d7b68a); clip-path: polygon(8% 100%, 8% 22%, 50% 4%, 92% 22%, 92% 100%); }
+    .east .opening {
+      position: absolute; left: 30%; right: 30%; top: 26%; bottom: 0;
+      background: radial-gradient(circle at 50% 30%, #f6dcb0, #c9893a 70%);
+      clip-path: polygon(0 12%, 50% 0, 100% 12%, 100% 100%, 0 100%);
+    }
+    .place { position: absolute; left: 50%; bottom: 18%; transform: translateX(-50%); font-size: 12px; letter-spacing: 0.18em; text-transform: uppercase; }
+    .west .place { color: #3d5166; }
+    .east .place { color: #7a4e22; }
+    .seam {
+      position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: #fff; transform: translateX(-50%);
+      box-shadow: 0 0 0 8px rgba(255,255,255,0.35); z-index: 4;
+    }
+    .oci-card {
+      position: absolute; left: 50%; top: 42%; width: 168px; padding: 18px 16px; border-radius: 14px;
+      background: #fff; box-shadow: 0 18px 50px rgba(13,31,45,0.16); transform: translate(-50%, -50%) scale(0.4);
+      opacity: 0; z-index: 6; text-align: center;
+    }
+    .oci-card b { display: block; font-size: 11px; letter-spacing: 0.16em; color: var(--accent); }
+    .oci-card strong { display: block; margin-top: 6px; font-size: 20px; }
+
+    /* 3 NAME */
+    .c3 { background: #f7fbff; display: flex; align-items: center; justify-content: center; }
+    .match { width: min(820px, 88vw); }
+    .match .eye { margin-bottom: 28px; }
+    .cols { display: grid; grid-template-columns: 1fr auto 1fr; gap: 28px; align-items: end; }
+    .col label { display: block; font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
+    .name { font-size: clamp(36px, 5vw, 56px); font-weight: 700; letter-spacing: -0.04em; }
+    .wrong { color: #b4533a; box-shadow: inset 0 -3px 0 rgba(180,83,58,0.35); }
+    .fix { display: inline-block; width: 0; overflow: hidden; color: var(--dark); }
+    .rule { width: 0; height: 1px; background: var(--accent); align-self: center; margin-bottom: 18px; }
+    .verdict {
+      margin-top: 36px; display: flex; align-items: center; gap: 12px; opacity: 0;
+    }
+    .stamp {
+      border: 1.5px solid #0f8a62; color: #0f8a62; border-radius: 4px; padding: 6px 10px;
+      font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; transform: rotate(-8deg);
+    }
+
+    /* 4 INDIA TYPE */
+    .c4 { background: linear-gradient(180deg, #f8fbff, #eef5fc); overflow: hidden; }
+    .giant {
+      position: absolute; right: -8%; top: 46%; transform: translateY(-50%);
+      font-size: min(28vw, 280px); font-weight: 700; letter-spacing: -0.07em; line-height: 0.78;
+      color: transparent; -webkit-text-stroke: 1.5px rgba(15,126,232,0.35);
+      background: linear-gradient(90deg, #d7e8f7 0%, #f4efe6 35%, #e7d3b0 52%, #d7e8f7 100%);
+      background-size: 220% 100%;
+      -webkit-background-clip: text; background-clip: text;
+    }
+    .cities { position: absolute; inset: 0; }
+    .city {
+      position: absolute; font-size: 13px; font-weight: 500; color: var(--dark); white-space: nowrap;
+      padding: 6px 10px; background: #fff; border: 1px solid rgba(51,161,253,0.2); border-radius: 999px;
+      box-shadow: 0 8px 22px rgba(51,161,253,0.08); opacity: 0;
+    }
+    .serial { position: absolute; right: 12%; bottom: 16%; font-size: 13px; letter-spacing: 0.2em; color: var(--muted); opacity: 0; }
+
+    /* 5 ENGRAVED */
+    .c5 { background: radial-gradient(circle at 15% 10%, rgba(51,161,253,0.16), transparent 36%), linear-gradient(145deg, #f2f8ff, #fff 55%, #f7fbff); }
+    .engraving { position: absolute; right: -6%; top: 50%; width: 58vw; height: 120%; transform: translateY(-50%); opacity: 0.9; }
+    .hero-grid {
+      position: relative; z-index: 2; height: 100%;
+      display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 48px; align-items: center;
+      max-width: 1320px; margin: 0 auto; padding: 0 48px;
+    }
+    .picker { background: rgba(255,255,255,0.78); border: 1px solid rgba(51,161,253,0.18); border-radius: 16px; padding: 22px; box-shadow: 0 10px 36px rgba(51,161,253,0.1); }
+    .picker em { display: block; font-style: normal; font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--accent); }
+    .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
+    .opt { border: 1px solid #e8f0f8; background: #fff; border-radius: 12px; padding: 12px; font-size: 13px; font-weight: 500; }
+    .opt.on { border-color: var(--primary); background: #ecf6ff; }
+    .dot { fill: var(--accent); }
+    .route { fill: none; stroke: var(--accent); stroke-width: 1.1; stroke-dasharray: 4 5; opacity: 0.55; }
+    .india-fill { fill: url(#hatch); }
+    .india-line { fill: none; stroke: #1c4f86; stroke-width: 1.1; }
+
+    @media (max-width: 900px) {
+      .copy { left: 24px; width: auto; right: 24px; top: 18%; transform: none; }
+      .desk { right: -80px; transform: translateY(-30%) scale(0.72); }
+      .hero-grid { grid-template-columns: 1fr; padding: 80px 20px 20px; }
+      .c2 { grid-template-columns: 1fr; }
+      .why { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="bar">
+      <div class="brand">FlyOCI hero concepts<span>Prototype only · live homepage unchanged</span></div>
+      <div class="tabs" id="tabs">
+        <button data-id="1" class="on">1 · Family file</button>
+        <button data-id="2">2 · Doorways</button>
+        <button data-id="3">3 · Name match</button>
+        <button data-id="4">4 · Giant INDIA</button>
+        <button data-id="5">5 · Engraved map</button>
+      </div>
+    </header>
+
+    <div class="stage" id="stage">
+      <!-- 1 -->
+      <section class="concept c1 on" data-id="1">
+        <div class="copy">
+          <p class="eye">Document-first</p>
+          <h1>Your family’s papers, prepared for India.</h1>
+          <p class="lede">UK and US documents do not sit as pins on a map. They are gathered, checked, and bound into one application.</p>
+          <div class="cta"><b>Start application</b><i>See how it works</i></div>
+        </div>
+        <div class="desk" id="desk">
+          <div class="sheet photo"></div>
+          <div class="sheet birth">Certificate of birth<br /><br />Patel · London</div>
+          <div class="sheet pass uk"><small>United Kingdom</small><strong>PASSPORT</strong></div>
+          <div class="sheet pass us"><small>United States</small><strong>PASSPORT</strong></div>
+          <div class="sheet oci" id="ociSheet"><small>Republic of India</small><strong>OCI</strong><small>Overseas Citizen</small></div>
+          <div class="bound" id="bound"></div>
+          <svg class="thread" viewBox="0 0 520 420" id="threadSvg">
+            <path id="threadPath" d="M90 160 C 160 40, 300 40, 360 150 S 300 300, 180 280 S 80 220, 200 180" />
+          </svg>
+        </div>
+      </section>
+
+      <!-- 2 -->
+      <section class="concept c2" data-id="2">
+        <div class="door west">
+          <div class="fan"></div>
+          <div class="facade"><div class="opening"></div></div>
+          <p class="place">London · New York</p>
+        </div>
+        <div class="door east">
+          <div class="facade"><div class="opening"></div></div>
+          <p class="place">India</p>
+        </div>
+        <div class="seam" id="seam"></div>
+        <div class="oci-card" id="ociCard"><b>The crossing</b><strong>OCI</strong><span style="display:block;margin-top:8px;font-size:12px;color:#64748b">Not a globe. A threshold.</span></div>
+        <div class="copy copy-c2">
+          <p class="eye">Two worlds, one door</p>
+          <h1>From a quiet street, into India.</h1>
+          <p class="lede">Cool light of home. Warm light of arrival. The seam between them is the work FlyOCI does.</p>
+        </div>
+      </section>
+
+      <!-- 3 -->
+      <section class="concept c3" data-id="3">
+        <div class="match">
+          <p class="eye">The thing that actually delays families</p>
+          <div class="cols">
+            <div class="col">
+              <label>Passport</label>
+              <div class="name">Priya Sharma</div>
+            </div>
+            <div class="rule" id="rule"></div>
+            <div class="col" style="text-align:right">
+              <label>Birth certificate</label>
+              <div class="name">Priya S<span class="fix" id="fix">h</span>arma</div>
+            </div>
+          </div>
+          <div class="verdict" id="verdict">
+            <span class="stamp">Reviewed</span>
+            <span>Name mismatch caught before filing. This is why people come to FlyOCI.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4 -->
+      <section class="concept c4" data-id="4">
+        <div class="copy">
+          <p class="eye">The destination, not a toy globe</p>
+          <h1>The world, written into India.</h1>
+          <p class="lede">Origin cities drift into a single cropped word. India is the object — large enough to leave the frame.</p>
+        </div>
+        <div class="giant" id="giant">INDIA</div>
+        <div class="cities">
+          <div class="city" data-city>London</div>
+          <div class="city" data-city>New York</div>
+          <div class="city" data-city>Toronto</div>
+          <div class="city" data-city>Dubai</div>
+        </div>
+        <div class="serial" id="serial">OCI · INA 2941 8820</div>
+      </section>
+
+      <!-- 5 -->
+      <section class="concept c5" data-id="5">
+        <svg class="engraving" viewBox="0 0 800 700" aria-hidden="true">
+          <defs>
+            <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(28)">
+              <line x1="0" y1="0" x2="0" y2="6" stroke="#8fb6dc" stroke-width="1" />
+            </pattern>
+          </defs>
+          <path class="india-fill" d="M392 48c28 14 48 42 36 78 38 8 72 42 58 86 42 12 62 48 46 86 28 22 34 62 8 88-8 42-36 78-62 110-22 28-48 36-68 14-18 22-46 18-62-6-32 8-62-22-48-52-40-14-52-58-18-78-18-32 6-64 34-70-8-36 18-70 46-78 16-32 42-42 62-28z" />
+          <path class="india-fill" d="M530 298c38-10 72 6 84 32-8 22-40 20-70 16z" />
+          <path class="india-line" d="M392 48c28 14 48 42 36 78 38 8 72 42 58 86 42 12 62 48 46 86 28 22 34 62 8 88-8 42-36 78-62 110-22 28-48 36-68 14-18 22-46 18-62-6-32 8-62-22-48-52-40-14-52-58-18-78-18-32 6-64 34-70-8-36 18-70 46-78 16-32 42-42 62-28z" />
+          <path id="r1" class="route" d="M120 160 C 220 120, 320 180, 430 250" />
+          <path id="r2" class="route" d="M80 320 C 200 280, 320 260, 430 268" />
+          <path id="r3" class="route" d="M160 520 C 260 420, 360 340, 440 300" />
+          <circle class="dot" cx="120" cy="160" r="4" />
+          <circle class="dot" cx="80" cy="320" r="4" />
+          <circle class="dot" cx="160" cy="520" r="4" />
+          <circle class="dot" cx="448" cy="268" r="5" fill="#c9893a" />
+          <text x="132" y="150" font-size="11" fill="#0d1f2d" font-family="Roboto">UK</text>
+          <text x="92" y="310" font-size="11" fill="#0d1f2d" font-family="Roboto">US</text>
+          <text x="172" y="512" font-size="11" fill="#0d1f2d" font-family="Roboto">CA</text>
+        </svg>
+        <div class="hero-grid">
+          <div>
+            <p style="font-size:clamp(40px,6vw,60px);font-weight:700;letter-spacing:-0.03em">FlyOCI</p>
+            <p style="margin-top:12px;color:var(--accent);font-weight:500">Trusted support for Indian-origin families</p>
+            <h1 style="font-size:clamp(22px,2.4vw,34px);max-width:560px">Hassle-free OCI, Indian e-Visa and Passport services <span style="color:var(--primary)">done for you with clarity and speed</span></h1>
+            <p class="lede">Same layout as today. The art sits behind it — a banknote map, not a spinning globe.</p>
+            <div class="cta"><b>Start application</b><i>See how it works</i></div>
+            <div style="display:flex;gap:8px;margin-top:22px;flex-wrap:wrap">
+              <span class="opt">OCI</span><span class="opt">e-Visa</span><span class="opt">Passport</span><span class="opt">Apostille</span>
+            </div>
+          </div>
+          <div class="picker">
+            <em>Choose your path</em>
+            <p style="margin-top:6px;font-weight:500">What do you need help with?</p>
+            <div class="opts">
+              <div class="opt on">OCI<br /><span style="color:#7f92a6;font-size:11px;font-weight:400">New card, renewal, or update</span></div>
+              <div class="opt">Passport</div>
+              <div class="opt">e-Visa</div>
+              <div class="opt">Apostille</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="dock">
+      <button class="play" id="play">❚❚</button>
+      <div class="track"><div class="fill" id="fill"></div></div>
+      <div id="meta">Concept 1 of 5</div>
+      <div class="why" id="why">Papers bind into one OCI file. Unique to a document business, not a travel site.</div>
+    </div>
+  </div>
+
+  <script>
+    const WHYS = {
+      1: "Papers bind into one OCI file. Unique to a document business, not a travel site.",
+      2: "A London/NY doorway meeting an Indian threshold. Editorial, not SaaS.",
+      3: "Your real differentiator: catching the mismatch before VFS does.",
+      4: "India overflows the frame — the cropped-object idea, without a stock globe.",
+      5: "Keeps your converting picker. Atmosphere only, in your existing blue system."
+    };
+    const DURATION = { 1: 12000, 2: 11000, 3: 10000, 4: 12000, 5: 14000 };
+
+    const state = { id: "1", playing: true, t: 0, last: performance.now() };
+    const stage = document.getElementById("stage");
+    const fill = document.getElementById("fill");
+    const meta = document.getElementById("meta");
+    const why = document.getElementById("why");
+    const play = document.getElementById("play");
+    const thread = document.getElementById("threadPath");
+    const cities = [...document.querySelectorAll("[data-city]")];
+
+    document.getElementById("tabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      state.id = btn.dataset.id;
+      state.t = 0;
+      document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b === btn));
+      document.querySelectorAll(".concept").forEach((c) => c.classList.toggle("on", c.dataset.id === state.id));
+      why.textContent = WHYS[state.id];
+    });
+
+    play.addEventListener("click", () => {
+      state.playing = !state.playing;
+      play.textContent = state.playing ? "❚❚" : "▶";
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space") { e.preventDefault(); play.click(); }
+      if ("12345".includes(e.key)) document.querySelector(`[data-id="${e.key}"]`).click();
+    });
+
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const sm = (t) => t * t * (3 - 2 * t);
+    const rng = (t, a, b) => sm(clamp((t - a) / (b - a), 0, 1));
+
+    function tick(now) {
+      const dt = Math.min(0.05, (now - state.last) / 1000);
+      state.last = now;
+      if (state.playing) {
+        state.t += (dt * 1000) / DURATION[state.id];
+        if (state.t > 1) state.t = 0;
+      }
+      const t = state.t;
+      stage.style.setProperty("--p", t);
+      fill.style.width = (t * 100).toFixed(1) + "%";
+      meta.textContent = `Concept ${state.id} of 5 · ${(t * DURATION[state.id] / 1000).toFixed(1)}s`;
+
+      if (state.id === "1") {
+        const g = rng(t, 0.08, 0.55);
+        thread.style.strokeDashoffset = String(620 * (1 - g));
+        document.querySelector(".photo").style.transform = `translate(${lerp(0, 90, rng(t,0.45,0.75))}px, ${lerp(0, 40, rng(t,0.45,0.75))}px) rotate(${lerp(-18, -4, t)}deg)`;
+        document.querySelector(".birth").style.transform = `translate(${lerp(0, 70, rng(t,0.45,0.75))}px, ${lerp(0, 50, rng(t,0.45,0.75))}px) rotate(${lerp(8, 2, t)}deg)`;
+        document.querySelector(".uk").style.transform = `translate(${lerp(0, 20, rng(t,0.5,0.8))}px,0) rotate(${lerp(-14, -6, t)}deg)`;
+        document.querySelector(".us").style.transform = `translate(${lerp(0, -20, rng(t,0.5,0.8))}px,0) rotate(${lerp(12, 5, t)}deg)`;
+        const showOci = rng(t, 0.62, 0.82);
+        document.getElementById("ociSheet").style.opacity = showOci;
+        document.getElementById("bound").style.opacity = rng(t, 0.7, 0.9);
+        document.getElementById("ociSheet").style.transform = `rotate(${lerp(8, -2, showOci)}deg)`;
+      }
+
+      if (state.id === "2") {
+        const grow = rng(t, 0.15, 0.55);
+        document.getElementById("seam").style.width = lerp(2, 72, grow) + "px";
+        const card = rng(t, 0.45, 0.75);
+        const oc = document.getElementById("ociCard");
+        oc.style.opacity = card;
+        oc.style.transform = `translate(-50%, -50%) scale(${lerp(0.4, 1, card)})`;
+      }
+
+      if (state.id === "3") {
+        const fix = document.getElementById("fix");
+        const insert = rng(t, 0.38, 0.58);
+        fix.style.width = (insert * 22) + "px";
+        fix.style.color = insert < 0.2 ? "#b4533a" : "#0d1f2d";
+        document.getElementById("rule").style.width = (rng(t, 0.12, 0.4) * 72) + "px";
+        document.getElementById("verdict").style.opacity = rng(t, 0.62, 0.8);
+      }
+
+      if (state.id === "4") {
+        document.getElementById("giant").style.backgroundPosition = (t * 80) + "% 0";
+        const paths = [
+          { x: 22, y: 28, dx: 48, dy: 8 },
+          { x: 18, y: 58, dx: 52, dy: -6 },
+          { x: 30, y: 72, dx: 40, dy: -18 },
+          { x: 12, y: 44, dx: 55, dy: 4 },
+        ];
+        cities.forEach((el, i) => {
+          const a = rng(t, 0.08 + i * 0.08, 0.22 + i * 0.08);
+          const p = paths[i];
+          el.style.opacity = a;
+          el.style.left = lerp(p.x, p.dx, rng(t, 0.2, 0.85)) + "%";
+          el.style.top = lerp(p.y, p.dy + 42, rng(t, 0.2, 0.85)) + "%";
+        });
+        document.getElementById("serial").style.opacity = rng(t, 0.7, 0.9);
+      }
+
+      if (state.id === "5") {
+        document.querySelectorAll(".route").forEach((r, i) => {
+          const len = 420;
+          r.style.strokeDasharray = String(len);
+          r.style.strokeDashoffset = String(len * (1 - rng(t, 0.1 + i * 0.12, 0.45 + i * 0.12)));
+        });
+      }
+
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>

@@ -131,7 +131,7 @@ export function OriginCountriesSection({
             <div className="w-full max-w-md shrink-0">
               <label className="relative block">
                 <span className="sr-only">Search countries</span>
-                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#829AB1]" />
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#2a445c]" />
                 <input
                   type="search"
                   value={query}
@@ -143,14 +143,14 @@ export function OriginCountriesSection({
                   <button
                     type="button"
                     onClick={() => setQuery("")}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-1 text-[#829AB1] transition hover:bg-[#F0F6FC] hover:text-[#486581]"
+                    className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-1 text-[#2a445c] transition hover:bg-[#F0F6FC] hover:text-[#163a5c]"
                     aria-label="Clear search"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
                 ) : null}
               </label>
-              <p className="mt-2 text-xs font-medium text-[#829AB1]">
+              <p className="mt-2 text-xs font-medium text-[#2a445c]">
                 {query.trim()
                   ? `${filtered.length} of ${countries.length} countries`
                   : `${countries.length} countries available`}
@@ -191,11 +191,11 @@ export function OriginCountriesSection({
                       <h3 className="font-heading text-[16px] font-bold leading-snug text-dark transition group-hover:text-accent sm:text-[17px]">
                         {country.name}
                       </h3>
-                      <p className="text-[13px] font-medium leading-snug text-textMuted">
+                      <p className="text-[13px] font-medium leading-snug text-[#2a445c]">
                         {country.service_label}
                       </p>
                       {country.secondary_label ? (
-                        <p className="mt-0.5 text-[12px] font-medium leading-snug text-[#7f92a6]">
+                        <p className="mt-0.5 text-[12px] font-medium leading-snug text-[#2a445c]">
                           {country.secondary_label}
                         </p>
                       ) : null}
@@ -211,13 +211,13 @@ export function OriginCountriesSection({
         ) : (
           <div className="mt-10 rounded-2xl border border-dashed border-[#C5D8EA] bg-white/70 px-6 py-12 text-center">
             <p className="font-heading text-base font-semibold text-[#102A43]">No countries match</p>
-            <p className="mt-1 text-sm text-[#627D98]">
+            <p className="mt-1 text-sm text-[#2a445c]">
               Try another name or clear the search to see all options.
             </p>
             <button
               type="button"
               onClick={() => setQuery("")}
-              className="mt-4 inline-flex items-center justify-center rounded-xl border border-[#D9E1EA] bg-white px-4 py-2 text-sm font-semibold text-[#486581] transition hover:border-primary/40 hover:text-primary"
+              className="mt-4 inline-flex items-center justify-center rounded-xl border border-[#D9E1EA] bg-white px-4 py-2 text-sm font-semibold text-[#163a5c] transition hover:border-[#163a5c]/40 hover:text-[#071422]"
             >
               Clear search
             </button>

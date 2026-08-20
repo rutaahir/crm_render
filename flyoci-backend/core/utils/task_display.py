@@ -3,6 +3,41 @@
 from __future__ import annotations
 
 import re
+from typing import Any
+
+TASK_TYPE_LABEL_MAP = {
+    "audit": "Assessment",
+    "document_review": "Document Review",
+    "form_filling": "Form Filling",
+    "form_review": "Form Review",
+    "submission": "Submission",
+    "delivery_follow_up": "Delivery Follow-up",
+    "other": "Other",
+}
+
+
+def resolve_task_type_label(task: Any) -> str:
+    """Return a staff-facing task name, never a generic 'Other' for known auto-tasks."""
+    description = str(getattr(task, "description", "") or "").lower()
+    if "[auto_task:payment-await-docs:" in description:
+        return "Document Upload Pending"
+    if "[auto_task:correction-reminder:" in description:
+        return "Correction Follow-up"
+    if "[auto_task:correction-escalation:" in description:
+        return "Correction Escalation"
+    if "[auto_task:payment-processing:" in description:
+        return "Form Filling"
+
+    key = str(getattr(task, "task_type", "") or "").strip().lower()
+    if key in TASK_TYPE_LABEL_MAP and key != "other":
+        return TASK_TYPE_LABEL_MAP[key]
+    if key and key != "other":
+        return key.replace("_", " ").title()
+    notes = str(getattr(task, "completion_notes", "") or "").lower()
+    if "document upload" in description or "uploads documents" in notes or "documents received" in notes:
+        return "Document Upload Pending"
+    return TASK_TYPE_LABEL_MAP.get(key, "Task") if key else "Task"
+
 
 _INTERNAL_MARKER_RE = re.compile(
     r"\[(?:auto[_.-]?task|review[_.-]?task)[^\]]*\]\s*",

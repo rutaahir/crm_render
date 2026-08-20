@@ -213,16 +213,6 @@ STAGE_TASK_TYPES: dict[str, tuple[str, ...]] = {
 	"SUBMITTED": ("delivery_follow_up",),
 }
 
-ALLOWED_LINE_STAFF_TRANSITIONS: dict[str, frozenset[str]] = {
-	"ASSESSMENT_PENDING": frozenset(
-		{"ASSESSMENT_COMPLETED", "DOCUMENTS_REQUIRED", "DOCUMENT_UPLOAD_PENDING", "PAYMENT_PENDING"}
-	),
-	"FORM_FILLING": frozenset({"REVIEW_PENDING"}),
-	"REVIEW_PENDING": frozenset({"READY_FOR_SUBMISSION", "FORM_FILLING"}),
-	"READY_FOR_SUBMISSION": frozenset({"SUBMITTED"}),
-	"SUBMITTED": frozenset({"DELIVERED"}),
-}
-
 
 def get_newest_open_task(application_id: int):
 	from core.models import Task
@@ -272,8 +262,7 @@ def staff_can_advance_kanban_stage(
 	to_stage: str,
 ) -> tuple[bool, str]:
 	"""
-	Line staff may only complete the current assigned step, and only to the next
-	allowed stage. Admin / ops can always move the case.
+	Line staff may complete the current assigned step. Admin / ops can always move the case.
 	"""
 	if staff_is_case_manager(user):
 		return True, ""
@@ -285,11 +274,8 @@ def staff_can_advance_kanban_stage(
 	if current == target or not target:
 		return True, ""
 
-	allowed = ALLOWED_LINE_STAFF_TRANSITIONS.get(current)
-	if not allowed or target not in allowed:
-		return False, "Only admin or ops can move the case to that stage."
-
-	task = get_open_task_for_kanban_stage(getattr(application, "id", None), current)
+	application_id = getattr(application, "id", None)
+	task = get_open_task_for_kanban_stage(application_id, current) or get_newest_open_task(application_id)
 	if task is None:
 		return False, "This step has no assigned task yet. Ask admin or ops to assign it first."
 	if not task.assigned_staff_id:

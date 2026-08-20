@@ -224,7 +224,7 @@ export function Footer({ compact = false }: { compact?: boolean }) {
   }, [useCompact]);
 
   return (
-    <footer className="bg-[#0B1B2B] text-white">
+    <footer className="relative z-10 bg-[#0B1B2B] text-white">
       <div className={`w-full px-5 sm:px-8 lg:px-10 xl:px-12 ${useCompact ? "py-6 sm:py-7" : "py-10 sm:py-12"}`}>
         <div className={`grid gap-6 sm:grid-cols-2 lg:grid-cols-4 ${useCompact ? "lg:gap-6" : "lg:gap-8 gap-8"}`}>
           <div className="sm:col-span-2 lg:col-span-1">

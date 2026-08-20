@@ -32,7 +32,7 @@ from core.models import (
 )
 from core.encryption import decrypt_text_aes256
 from core.utils.customer_name import resolve_application_customer_name
-from core.utils.task_display import format_task_description_for_display
+from core.utils.task_display import format_task_description_for_display, resolve_task_type_label
 
 
 class RegisterSerializer(serializers.Serializer):
@@ -1047,6 +1047,7 @@ class TaskSerializer(serializers.ModelSerializer):
     assigned_staff_id = serializers.IntegerField(source='assigned_staff.id', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
     customer_name = serializers.SerializerMethodField()
+    task_label = serializers.SerializerMethodField()
     is_express = serializers.SerializerMethodField()
     fee_plan_code = serializers.CharField(source="application.fee_plan_code", read_only=True)
 
@@ -1065,6 +1066,7 @@ class TaskSerializer(serializers.ModelSerializer):
             'assigned_staff_name',
             'created_by',
             'task_type',
+            'task_label',
             'description',
             'status',
             'priority',
@@ -1088,6 +1090,9 @@ class TaskSerializer(serializers.ModelSerializer):
     def get_customer_name(self, obj):
         return resolve_application_customer_name(getattr(obj, "application", None))
 
+    def get_task_label(self, obj):
+        return resolve_task_type_label(obj)
+
     def get_is_express(self, obj):
         from core.services.task_routing_service import application_is_express
 
@@ -1106,6 +1111,7 @@ class TaskListSerializer(serializers.ModelSerializer):
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
     service_name = serializers.SerializerMethodField()
     customer_name = serializers.SerializerMethodField()
+    task_label = serializers.SerializerMethodField()
     effective_status = serializers.SerializerMethodField()
     application_stage = serializers.CharField(source='application.current_stage', read_only=True)
     application_status = serializers.CharField(source='application.application_status', read_only=True)
@@ -1125,6 +1131,7 @@ class TaskListSerializer(serializers.ModelSerializer):
             'assigned_staff_role',
             'customer_name',
             'task_type',
+            'task_label',
             'description',
             'status',
             'effective_status',
@@ -1157,6 +1164,9 @@ class TaskListSerializer(serializers.ModelSerializer):
 
     def get_customer_name(self, obj):
         return resolve_application_customer_name(getattr(obj, "application", None))
+
+    def get_task_label(self, obj):
+        return resolve_task_type_label(obj)
 
     def get_is_express(self, obj):
         from core.services.task_routing_service import application_is_express

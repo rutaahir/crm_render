@@ -556,6 +556,7 @@ export interface AdminTaskItem {
   customer_name?: string;
   service_name?: string | null;
   task_type: string;
+  task_label?: string | null;
   description?: string | null;
   status: string;
   effective_status?: string;
@@ -675,6 +676,50 @@ export function formatTaskCompletionAttribution(
 
 export function formatTaskDisplayStatus(task: AdminTaskItem): string {
   return formatTaskStatusLabel(getTaskEffectiveStatus(task));
+}
+
+export const TASK_TYPE_LABELS: Record<string, string> = {
+  audit: "Assessment",
+  document_review: "Document Review",
+  form_filling: "Form Filling",
+  form_review: "Form Review",
+  submission: "Submission",
+  delivery_follow_up: "Delivery Follow-up",
+  other: "Other",
+};
+
+/** Staff-facing task name. Avoids generic "Other" for known auto-tasks. */
+export function formatTaskTypeLabel(task: AdminTaskItem | string): string {
+  if (typeof task === "string") {
+    const key = String(task || "").toLowerCase();
+    return TASK_TYPE_LABELS[key] || key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  const apiLabel = String(task.task_label || "").trim();
+  if (apiLabel && apiLabel.toLowerCase() !== "other") {
+    return apiLabel;
+  }
+  const kanban = String(task.application_kanban_stage || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+  const description = String(task.description || "").toLowerCase();
+  const notes = String(task.completion_notes || "").toLowerCase();
+  const key = String(task.task_type || "").toLowerCase();
+  if (
+    kanban === "DOCUMENT_UPLOAD_PENDING" ||
+    description.includes("[auto_task:payment-await-docs:") ||
+    description.includes("document upload") ||
+    notes.includes("uploads documents") ||
+    notes.includes("documents received")
+  ) {
+    return "Document Upload Pending";
+  }
+  if (kanban === "FORM_FILLING" && key === "form_filling") return "Form Filling";
+  if (kanban === "REVIEW_PENDING" || key === "document_review") return "Document Review";
+  if (key && key !== "other") {
+    return TASK_TYPE_LABELS[key] || key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  return TASK_TYPE_LABELS[key] || "Task";
 }
 
 export function isTaskClosedOut(task: AdminTaskItem): boolean {

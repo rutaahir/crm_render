@@ -42,11 +42,11 @@ function HomeFeeCard({ service, auditFee }: { service: CatalogService; auditFee:
       <h3 className="text-base font-heading font-bold leading-snug text-dark sm:text-lg">
         {service.name}
       </h3>
-      <p className="mt-1 line-clamp-2 text-xs text-textMuted sm:text-sm">{service.description}</p>
+      <p className="mt-1 line-clamp-2 text-xs font-semibold text-[#0d1f2d] sm:text-sm">{service.description}</p>
 
       <div className="mt-3 border-t border-gray-200 pt-3" />
 
-      <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">Our Fee</p>
+      <p className="text-[12px] font-bold uppercase tracking-wide text-[#0d1f2d]">Our Fee</p>
       <p className="mt-1 text-xl font-heading font-bold tabular-nums text-dark sm:text-2xl">
         {price}
       </p>
@@ -60,19 +60,19 @@ function HomeFeeCard({ service, auditFee }: { service: CatalogService; auditFee:
         </>
       ) : service.governmentFee > 0 ? (
         <>
-          <span className="mt-2.5 inline-flex w-fit rounded-full bg-gray-100 px-3 py-1 text-xs text-gray-400">
+          <span className="mt-2.5 inline-flex w-fit rounded-full bg-gray-100 px-3 py-1 text-xs font-medium text-[#2a445c]">
             No credit
           </span>
-          <p className="mt-1.5 text-xs text-gray-400">
+          <p className="mt-1.5 text-xs font-medium text-[#2a445c]">
             Includes government fee of approx. {formatGbp(service.governmentFee)}
           </p>
         </>
       ) : service.isQuoteBased ? (
         <>
-          <span className="mt-2.5 inline-flex w-fit rounded-full bg-gray-100 px-3 py-1 text-xs text-gray-400">
+          <span className="mt-2.5 inline-flex w-fit rounded-full bg-gray-100 px-3 py-1 text-xs font-medium text-[#2a445c]">
             Quote-based
           </span>
-          <p className="mt-1.5 text-xs text-gray-400">
+          <p className="mt-1.5 text-xs font-medium text-[#2a445c]">
             {service.detailNotes[0] || "Share your case for an exact quote"}
           </p>
         </>
@@ -125,7 +125,7 @@ export function ServiceFees() {
           <h2 className="mb-3 font-heading text-[clamp(1.75rem,3.2vw,2.4rem)] font-bold tracking-[-0.02em] text-dark">
             {settings.pricing_title}
           </h2>
-          <p className="mx-auto max-w-2xl font-body text-[15px] text-textMuted sm:text-base">
+          <p className="mx-auto max-w-2xl font-body text-[15px] font-semibold text-[#0d1f2d] sm:text-base">
             {settings.pricing_subtitle}
           </p>
           {fromFallback && !loading ? (
@@ -152,7 +152,7 @@ export function ServiceFees() {
         )}
 
         <ScrollReveal delay={0.15} className="mt-6 text-center">
-          <p className="text-xs text-textMuted">
+          <p className="inline-block rounded-lg bg-white/90 px-3 py-1.5 text-sm font-semibold text-[#0d1f2d] shadow-sm">
             All prices are per applicant and exclude courier/postage where applicable.
           </p>
           <div className="mt-8">

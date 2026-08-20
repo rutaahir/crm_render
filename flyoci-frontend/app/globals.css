@@ -45,6 +45,68 @@ body {
 		linear-gradient(180deg, #ffffff 0%, #f8fbff 48%, #ffffff 100%);
 }
 
+/* Homepage: keep the Earth graphic still; content scrolls over it. */
+html.home-earth-fixed,
+html.home-earth-fixed body {
+	background: #f4fbff;
+	--text-heading: #071422;
+	--text-body: #1e3348;
+	--text-muted: #2f4a61;
+}
+
+html.home-earth-fixed section {
+	background-color: transparent !important;
+	background-image: none !important;
+}
+
+html.home-earth-fixed h1,
+html.home-earth-fixed h2,
+html.home-earth-fixed h3,
+html.home-earth-fixed h4 {
+	color: #071422;
+	text-shadow:
+		0 1px 0 rgba(255, 255, 255, 0.95),
+		0 6px 22px rgba(255, 255, 255, 0.9);
+}
+
+html.home-earth-fixed h1 span,
+html.home-earth-fixed h2 span {
+	color: #071422;
+	text-shadow: 0 1px 12px rgba(255, 255, 255, 0.75);
+}
+
+html.home-earth-fixed .text-primary,
+html.home-earth-fixed .text-accent {
+	color: #0d1f2d;
+}
+
+html.home-earth-fixed .text-dark,
+html.home-earth-fixed .text-textPrimary {
+	color: #071422;
+}
+
+html.home-earth-fixed .text-textMuted,
+html.home-earth-fixed .text-muted,
+html.home-earth-fixed .text-gray-400,
+html.home-earth-fixed .text-gray-500,
+html.home-earth-fixed .text-gray-700,
+html.home-earth-fixed .text-slate-400,
+html.home-earth-fixed .text-slate-500,
+html.home-earth-fixed .text-slate-600,
+html.home-earth-fixed [class*="text-[#7f92a6]"],
+html.home-earth-fixed [class*="text-[#829AB1]"],
+html.home-earth-fixed [class*="text-[#829ab1]"],
+html.home-earth-fixed [class*="text-[#627d98]"],
+html.home-earth-fixed [class*="text-[#627D98]"],
+html.home-earth-fixed [class*="text-[#486581]"],
+html.home-earth-fixed [class*="text-[#9AABB8]"],
+html.home-earth-fixed [class*="text-[#2a445c]"],
+html.home-earth-fixed [class*="text-[#2f4a61]"],
+html.home-earth-fixed [class*="text-[#3d556c]"],
+html.home-earth-fixed [class*="text-[#163a5c]"] {
+	color: #0d1f2d !important;
+}
+
 h1,
 h2,
 h3,

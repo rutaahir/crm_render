@@ -3635,11 +3635,7 @@ def _deny_if_staff_lacks_task_access(user, task):
 
 
 def _current_kanban_for_app(app) -> str:
-	persisted = ApplicationListCreateAPIView.normalize_persisted_kanban_stage(
-		getattr(app, "kanban_stage", "") or ""
-	)
-	if persisted:
-		return persisted
+	"""Use the resolved pipeline stage (same as the staff UI), not a stale persisted column."""
 	return ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 
 

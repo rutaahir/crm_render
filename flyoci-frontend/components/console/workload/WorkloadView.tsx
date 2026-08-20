@@ -28,6 +28,8 @@ import {
   formatTaskCompletionAttribution,
   formatTaskDisplayStatus,
   formatTaskStatusLabel,
+  formatTaskTypeLabel,
+  TASK_TYPE_LABELS,
   isMeaningfulCompletedTask,
   taskStatusBadgeClass,
   listAdminTasks,
@@ -52,35 +54,6 @@ type TaskSortKey = "created" | "deadline" | "application" | "customer" | "task" 
 type SortDir = "asc" | "desc";
 /** Staff My Cases: open work by default; closed/cancelled via filter. */
 type MyTasksStatusFilter = "open" | "completed" | "cancelled" | "all";
-
-const TASK_TYPE_LABELS: Record<string, string> = {
-  audit: "Assessment",
-  document_review: "Document Review",
-  form_filling: "Form Filling",
-  form_review: "Form Review",
-  submission: "Submission",
-  delivery_follow_up: "Delivery Follow-up",
-  other: "Other",
-};
-
-function formatTaskTypeLabel(task: AdminTaskItem | string) {
-  if (typeof task === "string") {
-    const key = String(task || "").toLowerCase();
-    return TASK_TYPE_LABELS[key] || key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-  }
-  const kanban = String(task.application_kanban_stage || "")
-    .trim()
-    .toUpperCase()
-    .replace(/\s+/g, "_");
-  const description = String(task.description || "").toLowerCase();
-  const key = String(task.task_type || "").toLowerCase();
-  if (kanban === "DOCUMENT_UPLOAD_PENDING" || description.includes("[auto_task:payment-await-docs:")) {
-    return "Document Upload Pending";
-  }
-  if (kanban === "FORM_FILLING" && key === "form_filling") return "Form Filling";
-  if (kanban === "REVIEW_PENDING" || key === "document_review") return "Document Review";
-  return TASK_TYPE_LABELS[key] || key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-}
 
 function taskCreatedTs(task: AdminTaskItem): number {
   const raw =
@@ -1640,7 +1613,7 @@ export function WorkloadView({
                             </span>
                           </td>
                           <td className="px-3 py-2 text-[#486581]">{task.customer_name || "—"}</td>
-                          <td className="hidden md:table-cell px-3 py-2 capitalize text-[#486581]">{task.task_type.replace(/_/g, " ")}</td>
+                          <td className="hidden md:table-cell px-3 py-2 text-[#486581]">{formatTaskTypeLabel(task)}</td>
                           <td className="px-3 py-2">
                             <span
                               className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${taskStatusBadgeClass(effectiveStatus)}`}

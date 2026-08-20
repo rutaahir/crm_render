@@ -126,13 +126,13 @@ function TrustCard({ feature, index }: { feature: TrustFeature; index: number })
           <div className="flex items-start justify-between gap-3">
             <motion.div
               whileHover={reduceMotion ? undefined : { scale: 1.12, rotate: 5 }}
-              className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#ecf6ff]"
+              className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#ecf6ff]"
             >
               <div style={{ color: accent }}>
-                <Icon className="h-5 w-5" />
+                <Icon className="h-3.5 w-3.5" />
               </div>
             </motion.div>
-            <span className="rounded-full border border-border bg-[#f7fbff] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider text-textMuted">
+            <span className="rounded-full border border-border bg-[#f7fbff] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider text-[#163a5c]">
               Trusted
             </span>
           </div>
@@ -140,11 +140,11 @@ function TrustCard({ feature, index }: { feature: TrustFeature; index: number })
           <h3 className="mt-4 font-heading text-lg font-bold text-dark transition-colors group-hover:text-primary">
             {feature.title}
           </h3>
-          <p className="mt-2 text-sm leading-relaxed text-textMuted">{feature.description}</p>
+          <p className="mt-2 text-sm font-semibold leading-relaxed text-[#0d1f2d]">{feature.description}</p>
 
           <ul className="mt-4 space-y-2">
             {feature.points.map((point) => (
-              <li key={point} className="flex items-start gap-2.5 text-[13px] text-textMuted">
+              <li key={point} className="flex items-start gap-2.5 text-[13px] font-semibold text-[#0d1f2d]">
                 <BadgeCheck className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
                 <span>{point}</span>
               </li>

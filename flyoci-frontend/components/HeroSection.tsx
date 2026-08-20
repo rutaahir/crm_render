@@ -153,44 +153,30 @@ export default function HeroSection() {
         style={reduceMotion ? undefined : { y: contentY, opacity: contentOpacity }}
         className={`${home.container} relative z-10 grid grid-cols-1 items-center gap-10 will-change-transform lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)] lg:gap-14`}
       >
-        <div className="relative text-center lg:text-left">
-          <div
-            className="pointer-events-none absolute -inset-4 rounded-[2.5rem] bg-[radial-gradient(ellipse_at_center,rgba(255,255,255,0.42),transparent_72%)] sm:-inset-8"
-            aria-hidden
-          />
+        <div className="relative rounded-[1.75rem] border border-white/70 bg-white/78 p-5 text-center shadow-[0_18px_50px_rgba(15,42,67,0.10)] backdrop-blur-xl sm:p-7 lg:text-left">
           <motion.p
             initial={reduceMotion ? false : { opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-            className="relative font-heading text-[clamp(2.5rem,6vw,3.75rem)] font-bold leading-none tracking-[-0.03em] text-dark"
+            className="relative inline-flex items-center rounded-full border border-[#d5e0ea] bg-white px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#163a5c]"
           >
-            FlyOCI
-          </motion.p>
-
-          <motion.p
-            initial={reduceMotion ? false : { opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.4, delay: 0.05 }}
-            className="relative mt-4 text-[15px] font-medium text-primary sm:text-base"
-          >
-            Trusted support for Indian-origin families
+            Trusted OCI &amp; Visa Services
           </motion.p>
 
           <motion.h1
             initial={reduceMotion ? false : { opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.5, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
-            className="relative mt-3 max-w-2xl font-heading text-[clamp(1.55rem,3vw,2.35rem)] font-bold leading-[1.28] tracking-[-0.02em] text-dark mx-auto lg:mx-0"
+            className="relative mt-4 max-w-2xl font-heading text-[clamp(1.85rem,3.6vw,2.85rem)] font-bold leading-[1.18] tracking-[-0.03em] text-[#071422] mx-auto lg:mx-0"
           >
-            Hassle-free OCI, Indian e-Visa and Passport services{" "}
-            <span className="text-primary">done for you with clarity and speed</span>
+            Hassle-free OCI, Passport &amp; Visa services done for you with clarity and speed
           </motion.h1>
 
           <motion.p
             initial={reduceMotion ? false : { opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.45, delay: 0.14, ease: [0.22, 1, 0.36, 1] }}
-            className="relative mt-4 max-w-xl text-[15px] font-normal leading-relaxed text-textMuted mx-auto lg:mx-0 sm:text-base"
+            className="relative mt-4 max-w-xl text-[15px] font-semibold leading-relaxed text-[#0d1f2d] mx-auto lg:mx-0 sm:text-base"
           >
             For UK and US residents of Indian origin. We handle forms, documents and appointments so
             you avoid delays, stress and back-and-forth.
@@ -204,20 +190,20 @@ export default function HeroSection() {
           >
             <Link
               href="/dashboard/document-audit?start=1"
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-6 py-3.5 text-[15px] font-normal text-white shadow-btn transition hover:bg-accent hover:shadow-btn-hover"
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-6 py-3.5 text-[15px] font-bold text-white shadow-btn transition hover:bg-accent hover:shadow-btn-hover"
             >
               Start application
               <ArrowRight className="h-4 w-4" />
             </Link>
             <Link
               href="/how-it-works"
-              className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/80 bg-white/55 px-5 py-3 text-sm font-normal text-dark backdrop-blur-md transition hover:border-primary/40 hover:bg-white/80"
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#d7e6f5] bg-white px-5 py-3 text-sm font-semibold text-[#071422] shadow-sm transition hover:border-primary/40 hover:bg-[#f7fbff]"
             >
               See how it works
             </Link>
           </motion.div>
 
-          <p className="relative mt-5 text-[12px] font-normal text-[#7f92a6]">
+          <p className="relative mt-5 text-[12px] font-semibold text-[#0d1f2d]">
             Independent service · Not affiliated with government or VFS
           </p>
 
@@ -236,9 +222,9 @@ export default function HeroSection() {
                 >
                   <Link
                     href={chip.href}
-                    className="inline-flex items-center gap-2 rounded-full border border-white/80 bg-white/55 px-3.5 py-2 text-[12px] font-semibold text-dark shadow-[0_8px_24px_rgba(18,84,150,0.08)] backdrop-blur-md transition hover:border-primary/30 hover:bg-white/80"
+                    className="inline-flex items-center gap-2 rounded-full border border-white/80 bg-white/92 px-3.5 py-2 text-[12px] font-semibold text-[#071422] shadow-[0_8px_24px_rgba(18,84,150,0.10)] backdrop-blur-md transition hover:border-primary/30 hover:bg-white"
                   >
-                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#ecf6ff] text-primary">
+                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#eef3f7] text-[#163a5c]">
                       <Icon className="h-3.5 w-3.5" />
                     </span>
                     {chip.label}
@@ -256,12 +242,12 @@ export default function HeroSection() {
           style={{ transformPerspective: 1200 }}
           className="mx-auto w-full max-w-md lg:mx-0 lg:max-w-none"
         >
-          <div className={`${home.card} border-white/80 bg-white/70 p-5 backdrop-blur-xl`}>
-            <p className="text-[11px] font-normal uppercase tracking-[0.16em] text-accent">Choose your path</p>
-            <p className="mt-1.5 text-[15px] font-normal text-dark">What do you need help with?</p>
+          <div className={`${home.card} border-white/90 bg-white/95 p-5 shadow-[0_22px_56px_rgba(15,42,67,0.14)]`}>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#163a5c]">Choose your path</p>
+            <p className="mt-1.5 text-[16px] font-bold text-[#071422]">What do you need help with?</p>
 
             {loading && !serviceGroups.length ? (
-              <p className="mt-4 text-sm font-normal text-[#7f92a6]">Loading services…</p>
+              <p className="mt-4 text-sm font-medium text-[#2a445c]">Loading services…</p>
             ) : (
               <>
                 <div className="mt-4 grid grid-cols-2 gap-2">
@@ -300,7 +286,7 @@ export default function HeroSection() {
                                 {group.label}
                               </span>
                               {selected ? (
-                                <span className="mt-0.5 block text-[11px] text-[#7f92a6]">
+                                <span className="mt-0.5 block text-[11px] font-medium text-[#2a445c]">
                                   {group.blurb}
                                 </span>
                               ) : null}
@@ -327,7 +313,7 @@ export default function HeroSection() {
                                     className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
                                       isOptSelected
                                         ? "border-primary bg-white text-primary shadow-sm"
-                                        : "border-[#e8f0f8] bg-white text-[#627d98] hover:border-primary/40 hover:text-primary"
+                                        : "border-[#e8f0f8] bg-white text-[#2a445c] hover:border-[#163a5c]/40 hover:text-[#163a5c]"
                                     }`}
                                   >
                                     {opt.label}
@@ -342,7 +328,7 @@ export default function HeroSection() {
                                   <ArrowRight className="h-4 w-4" />
                                 </span>
                               </Link>
-                              <p className="text-xs text-[#829AB1]">
+                              <p className="text-xs font-medium text-[#2a445c]">
                                 {groupSelectedLabel}
                                 {group.options.find((o) => o.label === groupSelectedLabel)?.price
                                   ? ` · ${group.options.find((o) => o.label === groupSelectedLabel)?.price}`
