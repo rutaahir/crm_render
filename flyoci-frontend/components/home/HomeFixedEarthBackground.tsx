@@ -27,7 +27,7 @@ export function HomeFixedEarthBackground() {
         fill
         priority
         sizes="100vw"
-        className="scale-[1.02] object-cover object-[center_top] blur-[0.9px]"
+        className="scale-[1.04] object-cover object-[center_top] blur-[3px]"
       />
       <div className="absolute inset-0 bg-gradient-to-b from-white/82 via-white/35 to-white/55" />
     </div>
