@@ -2084,12 +2084,12 @@ export function SlideOverPanel({
             <div className="px-5 pb-3 space-y-4">
               {activeTab === "overview" && (
                 <>
-                  <div className="bg-white rounded-[12px] border border-[#E5EAF0] p-4 space-y-3">
-                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Case Details</h3>
+                  <div className="bg-white rounded-[12px] border border-[#E5EAF0] p-3">
+                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Case Details</h3>
                     {detailsLoading && <p className="text-sm text-[#486581]">Loading full details...</p>}
                     {!detailsLoading && detailsError && <p className="text-sm text-[#B42318]">{detailsError}</p>}
                     {!detailsLoading && !detailsError && (
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                         {[
                           ["Reference", details?.reference_number || caseData.id],
                           ["Customer", details?.customer_name || caseData.customer],
@@ -2108,7 +2108,7 @@ export function SlideOverPanel({
                         ].map(([label, value]) => (
                           <div
                             key={label}
-                            className={`rounded-lg border p-2.5 ${
+                            className={`min-w-0 rounded-md border px-2.5 py-1.5 ${
                               label === "Fee plan" && value === "Express"
                                 ? "border-[#C2410C]/40 bg-[#FFF7ED]"
                                 : "border-[#E5EAF0] bg-[#F8FAFC]"
@@ -2116,7 +2116,8 @@ export function SlideOverPanel({
                           >
                             <p className="text-[10px] font-semibold text-[#9AA5B4] uppercase tracking-wide">{label}</p>
                             <p
-                              className={`text-sm font-medium mt-0.5 ${
+                              title={String(value || "")}
+                              className={`truncate text-sm font-medium ${
                                 label === "Fee plan" && value === "Express" ? "text-[#C2410C] font-bold" : "text-[#102A43]"
                               }`}
                             >
@@ -2163,46 +2164,70 @@ export function SlideOverPanel({
 
               {activeTab === "messages" && (
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                  <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
+                  <div className="bg-white p-4 rounded-xl border border-blue-200 flex flex-col min-h-[320px]">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Messages</h3>
                       <p className="text-[10px] text-[#627D98]">Customer ↔ FlyOCI</p>
                     </div>
-                    {customerMessageTimeline.length > 0 ? (
-                      customerMessageTimeline.map((message, index) => (
-                        <div
-                          key={`${message.createdAt}-${message.sender}-${message.message.slice(0, 24)}-${index}`}
-                          className={cn(
-                            "rounded-lg border p-3",
-                            message.sender === "customer"
-                              ? "border-[#B7D7F7] bg-[#EFF7FF]"
-                              : "border-[#D9E1EA] bg-[#F8FAFC]",
-                          )}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <p className="text-xs font-semibold text-[#102A43]">{message.subject}</p>
-                              <p className="text-[10px] text-[#627D98] mt-1">
-                                {message.createdAt ? new Date(message.createdAt).toLocaleString() : "Date unknown"}
-                              </p>
+
+                    <div className="mt-3 flex-1 max-h-[min(48vh,380px)] space-y-3 overflow-y-auto pr-0.5">
+                      {customerMessageTimeline.length > 0 ? (
+                        customerMessageTimeline.map((message, index) => (
+                          <div
+                            key={`${message.createdAt}-${message.sender}-${message.message.slice(0, 24)}-${index}`}
+                            className={cn(
+                              "rounded-lg border p-3",
+                              message.sender === "customer"
+                                ? "border-[#B7D7F7] bg-[#EFF7FF]"
+                                : "border-[#D9E1EA] bg-[#F8FAFC]",
+                            )}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <p className="text-xs font-semibold text-[#102A43]">{message.subject}</p>
+                                <p className="text-[10px] text-[#627D98] mt-1">
+                                  {message.createdAt ? new Date(message.createdAt).toLocaleString() : "Date unknown"}
+                                </p>
+                              </div>
+                              <span
+                                className={cn(
+                                  "text-[10px] font-semibold px-2 py-0.5 rounded-full border",
+                                  message.sender === "customer"
+                                    ? "bg-white text-[#0B69B7] border-[#B7D7F7]"
+                                    : "bg-white text-[#486581] border-[#D9E1EA]",
+                                )}
+                              >
+                                {message.sender === "customer" ? "Customer" : "FlyOCI"}
+                              </span>
                             </div>
-                            <span
-                              className={cn(
-                                "text-[10px] font-semibold px-2 py-0.5 rounded-full border",
-                                message.sender === "customer"
-                                  ? "bg-white text-[#0B69B7] border-[#B7D7F7]"
-                                  : "bg-white text-[#486581] border-[#D9E1EA]",
-                              )}
-                            >
-                              {message.sender === "customer" ? "Customer" : "FlyOCI"}
-                            </span>
+                            <p className="mt-2 text-sm text-[#334E68] whitespace-pre-wrap">{message.message}</p>
                           </div>
-                          <p className="mt-2 text-sm text-[#334E68] whitespace-pre-wrap">{message.message}</p>
-                        </div>
-                      ))
-                    ) : (
-                      <p className="text-sm text-[#9AA5B4]">No messages yet.</p>
-                    )}
+                        ))
+                      ) : (
+                        <p className="text-sm text-[#9AA5B4] text-center py-6">No messages yet.</p>
+                      )}
+                    </div>
+
+                    <div className="mt-3 space-y-2 border-t border-[#E5EAF0] pt-3">
+                      <p className="text-[11px] font-semibold text-[#486581] uppercase tracking-wide">Reply to customer</p>
+                      <textarea
+                        value={staffMessage}
+                        onChange={(event) => setStaffMessage(event.target.value)}
+                        placeholder="Type your reply to the customer…"
+                        className="w-full min-h-[72px] rounded-[10px] border border-[#D9E1EA] px-3 py-2 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleSendMessage();
+                        }}
+                        disabled={isSendingCustomerMessage || !staffMessage.trim() || !details?.reference_number}
+                        className="inline-flex items-center gap-1.5 rounded-[10px] bg-[#0B69B7] text-white px-3 py-2 text-xs font-semibold hover:bg-[#095a9c] disabled:opacity-50"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        {isSendingCustomerMessage ? "Sending…" : "Send to customer"}
+                      </button>
+                    </div>
                   </div>
 
                   <div className="bg-white p-4 rounded-xl border border-[#D9E1EA] flex flex-col min-h-[320px]">

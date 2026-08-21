@@ -6,6 +6,7 @@ from rest_framework import status
 from rest_framework.views import APIView
 
 from core.auth import StaffJWTAuthentication, StaffRolePermission
+from core.document_requirements_api import find_service_by_type, load_active_requirements_for_service
 from core.models import DocumentRequirement, Service, ServiceQuestion
 from core.views import api_error, api_success
 
@@ -105,11 +106,7 @@ OPTIONLESS_QUESTION_TYPES = {"text", "date"}
 
 
 def _find_service_by_type(service_type: str) -> Service | None:
-    key = (service_type or "").strip().lower().replace("-", "_")
-    service = Service.objects.filter(service_type=key).order_by("id").first()
-    if not service:
-        service = Service.objects.filter(service_type=key.replace("_", "-")).order_by("id").first()
-    return service
+    return find_service_by_type(service_type)
 
 
 def _requirement_payload(row: DocumentRequirement) -> dict:
@@ -186,10 +183,11 @@ class PublicServiceResolveChecklistAPIView(APIView):
         questions = list(
             ServiceQuestion.objects.filter(service=service, is_active=True).order_by("display_order", "id")
         )
-        requirements = list(
-            DocumentRequirement.objects.filter(service=service, is_active=True).order_by("display_order", "id")
-        )
+        requirements = load_active_requirements_for_service(service)
         matched = [row for row in requirements if row.matches_answers(answers)]
+        # Resume / pay-first often has no answers yet — never return an empty catalog.
+        if not matched:
+            matched = requirements
 
         return api_success(
             "Checklist resolved successfully.",

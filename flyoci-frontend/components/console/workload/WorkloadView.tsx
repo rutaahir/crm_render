@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowDown, ArrowUp, ArrowUpDown, RefreshCw, Shuffle, UserCog } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowDown, ArrowUp, ArrowUpDown, History, RefreshCw, Shuffle, UserCog, X } from "lucide-react";
 import toast from "react-hot-toast";
 import { useAdminAuth } from "@/context/AdminAuthContext";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
@@ -30,6 +31,7 @@ import {
   formatTaskStatusLabel,
   formatTaskTypeLabel,
   TASK_TYPE_LABELS,
+  collapseCompletedTasksByCase,
   isMeaningfulCompletedTask,
   taskStatusBadgeClass,
   listAdminTasks,
@@ -50,7 +52,7 @@ const filterFieldClass =
 
 type KpiFilterKey = "all" | "assigned" | "pending" | "completed" | "unassigned";
 type WorkloadTab = "overview" | "calendar" | "notes" | "reassigns";
-type TaskSortKey = "created" | "deadline" | "application" | "customer" | "task" | "status" | "assignee";
+type TaskSortKey = "created" | "deadline" | "application" | "customer" | "service" | "task" | "status" | "assignee";
 type SortDir = "asc" | "desc";
 /** Staff My Cases: open work by default; closed/cancelled via filter. */
 type MyTasksStatusFilter = "open" | "completed" | "cancelled" | "all";
@@ -70,6 +72,34 @@ function taskDeadlineTs(task: AdminTaskItem): number {
   const ts = new Date(task.deadline).getTime();
   return Number.isFinite(ts) ? ts : Number.POSITIVE_INFINITY;
 }
+
+function taskActivityTs(task: AdminTaskItem): number {
+  const raw = task.updated_at || task.created_at || task.completed_at || null;
+  if (!raw) return taskCreatedTs(task);
+  const ts = new Date(raw).getTime();
+  return Number.isFinite(ts) ? ts : taskCreatedTs(task);
+}
+
+function caseGroupKey(task: AdminTaskItem): string {
+  if (task.application) return `app:${task.application}`;
+  return `ref:${task.application_reference || task.id}`;
+}
+
+function pickCurrentCaseTask(tasks: AdminTaskItem[]): AdminTaskItem {
+  const pending = tasks.filter((task) => isTaskPending(task));
+  const pool = pending.length ? pending : tasks;
+  return [...pool].sort((left, right) => {
+    const delta = taskActivityTs(right) - taskActivityTs(left);
+    if (delta !== 0) return delta;
+    return (Number(right.id) || 0) - (Number(left.id) || 0);
+  })[0];
+}
+
+type WorkloadCaseRow = {
+  key: string;
+  current: AdminTaskItem;
+  history: AdminTaskItem[];
+};
 
 function SortableTh({
   label,
@@ -213,6 +243,7 @@ export function WorkloadView({
   const [onLeaveToday, setOnLeaveToday] = useState(false);
   const [pendingReassigns, setPendingReassigns] = useState<TaskReassignRequestItem[]>([]);
   const [reassignBusyId, setReassignBusyId] = useState<number | null>(null);
+  const [historyCaseKey, setHistoryCaseKey] = useState<string | null>(null);
 
   const handleTaskSort = (key: TaskSortKey) => {
     if (taskSortKey === key) {
@@ -250,6 +281,11 @@ export function WorkloadView({
         break;
       case "customer":
         cmp = String(a.customer_name || "").localeCompare(String(b.customer_name || ""), undefined, {
+          sensitivity: "base",
+        });
+        break;
+      case "service":
+        cmp = String(a.service_name || "").localeCompare(String(b.service_name || ""), undefined, {
           sensitivity: "base",
         });
         break;
@@ -541,7 +577,8 @@ export function WorkloadView({
         (task) =>
           String(task.assigned_staff_name || "").toLowerCase().includes(query) ||
           String(task.application_reference || "").toLowerCase().includes(query) ||
-          String(task.customer_name || "").toLowerCase().includes(query),
+          String(task.customer_name || "").toLowerCase().includes(query) ||
+          String(task.service_name || "").toLowerCase().includes(query),
       );
       tasks.sort((a, b) => compareTasks(a, b, taskSortKey, taskSortDir));
       return tasks;
@@ -593,6 +630,40 @@ export function WorkloadView({
     taskSortKey,
   ]);
 
+  const caseRows = useMemo((): WorkloadCaseRow[] => {
+    const keysInView = new Set(filteredTasks.map((task) => caseGroupKey(task)));
+    const historyByKey = new Map<string, AdminTaskItem[]>();
+    for (const task of taskItems) {
+      const key = caseGroupKey(task);
+      if (!keysInView.has(key)) continue;
+      const bucket = historyByKey.get(key);
+      if (bucket) bucket.push(task);
+      else historyByKey.set(key, [task]);
+    }
+
+    const rows: WorkloadCaseRow[] = [];
+    for (const [key, history] of historyByKey.entries()) {
+      const sortedHistory = [...history].sort((left, right) => {
+        const delta = taskActivityTs(right) - taskActivityTs(left);
+        if (delta !== 0) return delta;
+        return (Number(right.id) || 0) - (Number(left.id) || 0);
+      });
+      rows.push({
+        key,
+        current: pickCurrentCaseTask(sortedHistory),
+        history: sortedHistory,
+      });
+    }
+
+    rows.sort((left, right) => compareTasks(left.current, right.current, taskSortKey, taskSortDir));
+    return rows;
+  }, [filteredTasks, taskItems, taskSortKey, taskSortDir]);
+
+  const historyCaseRow = useMemo(
+    () => (historyCaseKey ? caseRows.find((row) => row.key === historyCaseKey) ?? null : null),
+    [caseRows, historyCaseKey],
+  );
+
   const myOpenTaskCount = useMemo(() => {
     const selfId = adminUser?.id;
     return taskItems.filter(
@@ -612,12 +683,13 @@ export function WorkloadView({
           String(task.application_reference || "").toLowerCase().includes(query) ||
           String(task.customer_name || "").toLowerCase().includes(query) ||
           String(task.assigned_staff_name || "").toLowerCase().includes(query) ||
+          String(task.service_name || "").toLowerCase().includes(query) ||
           String(task.task_type || "").toLowerCase().includes(query),
       );
     } else if (myTasksStatusFilter === "open") {
       tasks = tasks.filter((task) => isTaskPending(task));
     } else if (myTasksStatusFilter === "completed") {
-      tasks = tasks.filter((task) => isTaskCompleted(task));
+      tasks = collapseCompletedTasksByCase(tasks, selfId);
     } else if (myTasksStatusFilter === "cancelled") {
       tasks = tasks.filter((task) => getTaskEffectiveStatus(task) === "cancelled");
     }
@@ -726,7 +798,7 @@ export function WorkloadView({
         const selfId = Number(adminUser?.id || 0);
         const now = new Date();
         const [taskPayload, ownLeave] = await Promise.all([
-          selfId ? listAdminTasks({ limit: 200, assignedStaffId: selfId }) : Promise.resolve([]),
+          selfId ? listAdminTasks({ limit: 200, assignedStaffId: selfId, view: "full" }) : Promise.resolve([]),
           listOwnStaffLeave({ month: now.getMonth() + 1, year: now.getFullYear() }).catch(() => null),
         ]);
         // Keep only tasks still assigned to this staffer (drops peer-reassigned rows).
@@ -749,7 +821,7 @@ export function WorkloadView({
 
       const [payload, taskPayload, messageFeed] = await Promise.all([
         getAdminDashboardOverview(),
-        listAdminTasks({ limit: 500 }),
+        listAdminTasks({ limit: 500, view: "full" }),
         getAdminInternalMessagesFeed(40),
       ]);
       setDashboardData(payload);
@@ -1046,6 +1118,7 @@ export function WorkloadView({
                   <option value="deadline:desc">Deadline latest</option>
                   <option value="application:asc">Application A–Z</option>
                   <option value="application:desc">Application Z–A</option>
+                  <option value="service:asc">Service A–Z</option>
                   <option value="status:asc">Status A–Z</option>
                   <option value="assignee:asc">Assignee A–Z</option>
                 </select>
@@ -1141,6 +1214,13 @@ export function WorkloadView({
                       onSort={handleTaskSort}
                     />
                     <SortableTh
+                      label="Service"
+                      sortKey="service"
+                      activeKey={taskSortKey}
+                      dir={taskSortDir}
+                      onSort={handleTaskSort}
+                    />
+                    <SortableTh
                       label="Task"
                       sortKey="task"
                       activeKey={taskSortKey}
@@ -1162,7 +1242,7 @@ export function WorkloadView({
                 <tbody className="divide-y divide-[#E5EAF0]">
                   {myTasks.length === 0 ? (
                     <tr>
-                      <td colSpan={onLeaveToday ? 4 : 3} className="px-3 py-6 text-center text-[#627D98]">
+                      <td colSpan={onLeaveToday ? 5 : 4} className="px-3 py-6 text-center text-[#627D98]">
                         {myTasksStatusFilter === "open"
                           ? "No open tasks assigned to you."
                           : "No tasks match this filter."}
@@ -1192,6 +1272,7 @@ export function WorkloadView({
                               {task.application_reference || `#${task.id}`}
                             </span>
                           </td>
+                          <td className="px-3 py-2 text-[#486581]">{task.service_name || "—"}</td>
                           <td className="px-3 py-2 capitalize text-[#486581]">
                             {formatTaskTypeLabel(task)}
                           </td>
@@ -1278,6 +1359,75 @@ export function WorkloadView({
         allTasks={selectedStaffAllTasks}
         internalNotes={selectedStaffNotes}
       />
+      {historyCaseRow && typeof document !== "undefined"
+        ? createPortal(
+            <div className="fixed inset-0 z-[210] flex font-body">
+              <button
+                type="button"
+                aria-label="Close task history"
+                className="flex-1 bg-[#102A43]/40"
+                onClick={() => setHistoryCaseKey(null)}
+              />
+              <aside className="ml-auto w-full max-w-full sm:max-w-[560px] shrink-0 h-[100dvh] bg-white shadow-2xl flex flex-col border-l border-[#D9E1EA]">
+                <div className="shrink-0 border-b border-[#E5EAF0] px-4 py-3 flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#627D98]">Case history</p>
+                    <p className="font-heading font-semibold text-[#102A43] truncate">
+                      {historyCaseRow.current.application_reference || `Case ${historyCaseRow.current.application}`}
+                    </p>
+                    <p className="text-sm text-[#486581] truncate">{historyCaseRow.current.customer_name || "—"}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryCaseKey(null)}
+                    className="rounded-[8px] border border-[#D9E1EA] p-1.5 text-[#486581] hover:bg-[#F8FAFC]"
+                    aria-label="Close"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                  {historyCaseRow.history.map((task) => {
+                    const status = getTaskEffectiveStatus(task);
+                    const createdAt = getTaskCreatedAt(task);
+                    return (
+                      <button
+                        key={task.id}
+                        type="button"
+                        onClick={() => {
+                          setHistoryCaseKey(null);
+                          openCaseFromTask(task);
+                        }}
+                        className="w-full rounded-[10px] border border-[#D9E1EA] bg-[#F8FAFC] px-3 py-2.5 text-left hover:border-[#33A1FD]/50 hover:bg-white"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-sm font-semibold text-[#102A43]">{formatTaskTypeLabel(task)}</p>
+                          <span
+                            className={`shrink-0 inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${taskStatusBadgeClass(status)}`}
+                          >
+                            {formatTaskDisplayStatus(task)}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-[#486581]">
+                          {status === "completed" && task.completed_by_name
+                            ? task.completed_by_name
+                            : assigneeLabel(task)}
+                          {createdAt ? ` · ${formatDateOnly(createdAt)} ${formatTimeOnly(createdAt)}` : ""}
+                        </p>
+                        {isMeaningfulCompletedTask(task) ? (
+                          <p className="mt-0.5 text-[11px] text-[#627D98]">
+                            {formatTaskCompletionAttribution(task, adminUser?.id)}
+                          </p>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </aside>
+            </div>,
+            document.body,
+          )
+        : null}
 
       <div className="bg-white rounded-[12px] border border-[#D9E1EA] p-3">
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
@@ -1483,14 +1633,15 @@ export function WorkloadView({
         <div className="space-y-3">
           {hasFilters ? (
             <p className="text-xs text-[#627D98]">
-              Showing {filteredStaffRows.length} staff · {filteredTasks.length} tasks
+              Showing {filteredStaffRows.length} staff · {caseRows.length} cases
             </p>
           ) : null}
 
           <div className="bg-white rounded-[12px] border border-[#D9E1EA] overflow-hidden">
             <div className="px-4 py-3 border-b border-[#E5EAF0]">
-              <h2 className="text-sm font-heading font-semibold text-[#102A43]">Tasks</h2>
+              <h2 className="text-sm font-heading font-semibold text-[#102A43]">Cases</h2>
               <p className="text-[11px] text-[#627D98]">
+                One row per case, showing the current task. Use History to open every task log for that case.
                 Newest first by default. Click a column header to sort, or use Sort in filters.
                 Tasks are auto-assigned as they appear (routing rules first, then least-loaded staff).
                 Case processors, reviewers, and support agents only see cases assigned to them —
@@ -1510,6 +1661,7 @@ export function WorkloadView({
                     <SortableTh label="Created" sortKey="created" activeKey={taskSortKey} dir={taskSortDir} onSort={handleTaskSort} />
                     <SortableTh label="Application" sortKey="application" activeKey={taskSortKey} dir={taskSortDir} onSort={handleTaskSort} />
                     <SortableTh label="Customer" sortKey="customer" activeKey={taskSortKey} dir={taskSortDir} onSort={handleTaskSort} />
+                    <SortableTh label="Service" sortKey="service" activeKey={taskSortKey} dir={taskSortDir} onSort={handleTaskSort} />
                     <th className="hidden md:table-cell px-3 py-2 text-left font-medium">
                       <button
                         type="button"
@@ -1567,17 +1719,19 @@ export function WorkloadView({
                       </button>
                     </th>
                     <th className="px-3 py-2 text-left font-medium">Assign</th>
+                    <th className="px-3 py-2 text-left font-medium">History</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5EAF0]">
-                  {filteredTasks.length === 0 ? (
+                  {caseRows.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="px-3 py-6 text-center text-[#627D98]">
-                        No tasks match filters.
+                      <td colSpan={11} className="px-3 py-6 text-center text-[#627D98]">
+                        No cases match filters.
                       </td>
                     </tr>
                   ) : (
-                    filteredTasks.map((task) => {
+                    caseRows.map((row) => {
+                      const task = row.current;
                       const isBusy = taskActionLoading === task.id;
                       const selectedStaffId = taskSelectionValue(task);
                       const assignedToSelf = staffIdsMatch(task.assigned_staff, adminUser?.id);
@@ -1587,7 +1741,7 @@ export function WorkloadView({
                       const createdAt = getTaskCreatedAt(task);
                       return (
                         <tr
-                          key={task.id}
+                          key={row.key}
                           role="button"
                           tabIndex={0}
                           onClick={() => openCaseFromTask(task)}
@@ -1613,6 +1767,7 @@ export function WorkloadView({
                             </span>
                           </td>
                           <td className="px-3 py-2 text-[#486581]">{task.customer_name || "—"}</td>
+                          <td className="px-3 py-2 text-[#486581]">{task.service_name || "—"}</td>
                           <td className="hidden md:table-cell px-3 py-2 text-[#486581]">{formatTaskTypeLabel(task)}</td>
                           <td className="px-3 py-2">
                             <span
@@ -1670,6 +1825,21 @@ export function WorkloadView({
                                 </button>
                               </div>
                             )}
+                          </td>
+                          <td
+                            className="px-3 py-2"
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setHistoryCaseKey(row.key)}
+                              className="inline-flex items-center gap-1 rounded-[8px] border border-[#D9E1EA] bg-white px-2 py-1 text-xs font-semibold text-[#0B69B7] hover:border-[#33A1FD]/50 hover:bg-[#EFF7FF]"
+                              title="View all task logs for this case"
+                            >
+                              <History className="h-3.5 w-3.5" />
+                              {row.history.length}
+                            </button>
                           </td>
                         </tr>
                       );

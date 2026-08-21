@@ -12,6 +12,22 @@ export const PAGE_SEO = {
       "apostille UK",
       "Indian passport renewal help",
       "FlyOCI reviews",
+      "OCI Card Application",
+      "OCI Renewal Application",
+      "OCI Update",
+      "Indian Passport Renewal",
+      "Indian e-Visa",
+      "Marriage certificate Apostille",
+      "Birth certificate Apostille",
+      "Death certificate Apostille",
+      "PAN Card",
+      "How It Works",
+      "Track Application",
+      "OCI London",
+      "OCI New York",
+      "OCI Houston",
+      "NRI services UK",
+      "NRI services USA",
     ],
   },
   services: {
@@ -219,6 +235,45 @@ export const PAGE_SEO = {
       "Additional FlyOCI services including PAN card and other India documentation support.",
     keywords: ["PAN card service", "other FlyOCI services"],
   },
+  apostilleMarriage: {
+    path: "/services/apostille-marriage",
+    title: "Marriage Certificate Apostille UK & US",
+    description:
+      "Apostille a marriage certificate with FlyOCI. Document checks and catalog fees for OCI, visa and overseas use.",
+    keywords: ["marriage certificate apostille", "apostille marriage certificate UK"],
+  },
+  apostilleBirth: {
+    path: "/services/apostille-birth",
+    title: "Birth Certificate Apostille UK & US",
+    description:
+      "Apostille a birth certificate with FlyOCI for OCI, children and overseas filings.",
+    keywords: ["birth certificate apostille", "apostille birth certificate UK"],
+  },
+  apostilleDeath: {
+    path: "/services/apostille-death",
+    title: "Death Certificate Apostille UK & US",
+    description:
+      "Apostille a death certificate with FlyOCI for legal and overseas paperwork.",
+    keywords: ["death certificate apostille"],
+  },
+  ukPassportRenewal: {
+    path: "/services/uk-passport-renewal",
+    title: "UK Passport Renewal Support",
+    description: "UK passport renewal guidance from FlyOCI with document checks for UK and US-based applicants.",
+    keywords: ["UK passport renewal"],
+  },
+  moroccoTurkeyEvisa: {
+    path: "/services/morocco-turkey-evisa",
+    title: "Morocco & Turkey e-Visa Help",
+    description: "Morocco or Turkey e-Visa support — forms, passport scans and photo checks.",
+    keywords: ["Morocco e-Visa", "Turkey e-Visa"],
+  },
+  panCard: {
+    path: "/services/pan-card",
+    title: "PAN Card Application for NRIs",
+    description: "NRI PAN card application support from FlyOCI for UK and US residents.",
+    keywords: ["PAN card NRI", "PAN card application UK"],
+  },
 } satisfies Record<string, PageSeoConfig>;
 
 export const PUBLIC_SITEMAP_PATHS: Array<{ path: string; changeFrequency?: "weekly" | "monthly" | "yearly"; priority?: number }> = [
@@ -235,6 +290,12 @@ export const PUBLIC_SITEMAP_PATHS: Array<{ path: string; changeFrequency?: "week
   { path: "/services/indian-evisa", priority: 0.9, changeFrequency: "weekly" },
   { path: "/services/passport-renewal", priority: 0.85, changeFrequency: "weekly" },
   { path: "/apostille-services", priority: 0.9, changeFrequency: "weekly" },
+  { path: "/services/apostille-marriage", priority: 0.85, changeFrequency: "weekly" },
+  { path: "/services/apostille-birth", priority: 0.85, changeFrequency: "weekly" },
+  { path: "/services/apostille-death", priority: 0.85, changeFrequency: "weekly" },
+  { path: "/services/uk-passport-renewal", priority: 0.75, changeFrequency: "weekly" },
+  { path: "/services/morocco-turkey-evisa", priority: 0.75, changeFrequency: "weekly" },
+  { path: "/services/pan-card", priority: 0.75, changeFrequency: "weekly" },
   { path: "/apostille-faq", priority: 0.8, changeFrequency: "monthly" },
   { path: "/apostille-pre-check", priority: 0.85, changeFrequency: "weekly" },
   { path: "/track-apostille", priority: 0.7, changeFrequency: "monthly" },

@@ -12,7 +12,7 @@ import {
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { usePublicPricing } from "@/hooks/usePublicPricing";
-import { formatGbp, type CatalogService } from "@/lib/public-pricing";
+import { formatGbp, hrefForServiceType, type CatalogService } from "@/lib/public-pricing";
 import { home } from "@/components/home/homeTheme";
 
 type ServiceKey = string;
@@ -32,9 +32,9 @@ const BLURB_BY_CATEGORY: Record<string, string> = {
   other: "Extra travel & document help",
 };
 
-function startHrefForService(service: CatalogService): string {
+function landingHrefForService(service: CatalogService): string {
   if (service.serviceType === "document_audit") return "/services";
-  return `/dashboard/document-audit?start=1&service=${encodeURIComponent(service.serviceType)}`;
+  return hrefForServiceType(service.serviceType);
 }
 
 function priceLabel(service: CatalogService): string {
@@ -82,7 +82,7 @@ export default function HeroSection() {
       const existing = byCategory.get(key);
       const option = {
         label: service.name,
-        href: startHrefForService(service),
+        href: landingHrefForService(service),
         price: priceLabel(service),
         serviceType: service.serviceType,
       };

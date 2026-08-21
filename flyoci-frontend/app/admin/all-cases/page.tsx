@@ -31,6 +31,8 @@ function formatWhen(value?: string | null) {
 }
 
 function formatTaskType(task: AdminTaskItem) {
+  const label = String(task.task_label || "").trim();
+  if (label) return label;
   return String(task.task_type || "")
     .replace(/_/g, " ")
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
@@ -53,7 +55,7 @@ function pickPrimaryTaskForCase(caseTasks: AdminTaskItem[]): AdminTaskItem {
       return bTs - aTs;
     })[0];
   }
-  return [...caseTasks].sort((a, b) => b.id - a.id)[0];
+  return [...caseTasks].sort((a, b) => Number(b.id || 0) - Number(a.id || 0))[0];
 }
 
 function dedupeTasksByCase(list: AdminTaskItem[]): AdminTaskItem[] {
@@ -111,8 +113,9 @@ export default function AdminAllCasesPage() {
         task.application_reference,
         task.customer_name,
         task.service_name,
-        task.assigned_staff_name,
+        task.assigned_staff_name || (task.assigned_staff ? "" : "unassigned"),
         task.task_type,
+        task.task_label,
         task.status,
       ]
         .map((part) => String(part || "").toLowerCase())
@@ -121,9 +124,11 @@ export default function AdminAllCasesPage() {
     });
   }, [searchQuery, tasks]);
 
+  const isCaseManager = adminUser?.role === "admin" || adminUser?.role === "ops_manager";
   const canOpenTask = useCallback(
-    (task: AdminTaskItem) => staffIdsMatch(task.assigned_staff, adminUser?.id),
-    [adminUser?.id],
+    (task: AdminTaskItem) =>
+      isCaseManager || staffIdsMatch(task.assigned_staff, adminUser?.id),
+    [adminUser?.id, isCaseManager],
   );
 
   const handleOpenCase = (task: AdminTaskItem) => {
@@ -143,7 +148,7 @@ export default function AdminAllCasesPage() {
 
   useSetAdminPageChrome({
     title: "All cases",
-    subtitle: "Every case · assignee visible · open only your assigned cases",
+    subtitle: "Every case, including unassigned · admin/ops can open any case",
     icon: ClipboardList,
     search: {
       value: searchQuery,
@@ -222,10 +227,11 @@ export default function AdminAllCasesPage() {
               ) : (
                 filteredTasks.map((task) => {
                   const mine = canOpenTask(task);
+                  const assigned = Boolean(task.assigned_staff);
                   const assignee = task.assigned_staff_name?.trim() || "Unassigned";
                   return (
                     <tr
-                      key={task.id}
+                      key={caseKey(task)}
                       className={`border-b border-[#EEF2F6] hover:bg-[#F8FAFC] ${
                         taskIsExpress(task) ? "bg-[#FFF7ED]/60" : ""
                       }`}
@@ -233,7 +239,7 @@ export default function AdminAllCasesPage() {
                       <td className="max-w-[140px] truncate px-3 py-2 font-medium text-[#102A43]">
                         <span className="inline-flex max-w-full items-center gap-1.5 truncate">
                           {taskIsExpress(task) ? <ExpressBadge compact /> : null}
-                          <span className="truncate">{task.application_reference || `Task #${task.id}`}</span>
+                          <span className="truncate">{task.application_reference || `Case #${task.application || task.id}`}</span>
                         </span>
                       </td>
                       <td className="max-w-[140px] truncate px-3 py-2 text-[#486581]">{task.customer_name || "—"}</td>
@@ -243,7 +249,17 @@ export default function AdminAllCasesPage() {
                         {formatTaskStatusLabel(getTaskEffectiveStatus(task))}
                       </td>
                       <td className="max-w-[160px] truncate px-3 py-2">
-                        <span className={mine ? "font-semibold text-[#009877]" : "text-[#486581]"}>{assignee}</span>
+                        <span
+                          className={
+                            !assigned
+                              ? "font-semibold text-[#9C4F17]"
+                              : mine
+                                ? "font-semibold text-[#009877]"
+                                : "text-[#486581]"
+                          }
+                        >
+                          {assignee}
+                        </span>
                       </td>
                       <td className="whitespace-nowrap px-3 py-2 text-[#829AB1]">
                         {formatWhen(task.updated_at || task.created_at)}

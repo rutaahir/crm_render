@@ -12,6 +12,7 @@ interface AuthContextType {
   register: (credentials: RegisterCredentials) => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
+  acceptSession: (profile: UserProfile) => void;
   clearError: () => void;
 }
 
@@ -127,13 +128,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to refresh user';
       if (isSessionExpiredError(errorMessage)) {
+        const cachedUser = authService.getCachedUser();
+        if (cachedUser && authService.isLoggedIn()) {
+          setUser(cachedUser);
+          return;
+        }
         authService.clearLocalSession();
         setError('Session expired. Please log in again.');
+        setUser(null);
       } else {
+        const cachedUser = authService.getCachedUser();
+        if (cachedUser) {
+          setUser(cachedUser);
+          return;
+        }
         setError(errorMessage);
+        setUser(null);
       }
-      setUser(null);
     }
+  };
+
+  const acceptSession = (profile: UserProfile) => {
+    setUser(profile);
+    setError(null);
+    setLoading(false);
   };
 
   const clearError = () => setError(null);
@@ -149,6 +167,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         register,
         logout,
         refreshUser,
+        acceptSession,
         clearError,
       }}
     >

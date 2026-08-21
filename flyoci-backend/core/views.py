@@ -1096,6 +1096,12 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 	if not is_paid:
 		return
 
+	_complete_open_tasks_matching(
+		application,
+		reason="Auto-completed: customer paid the service fee.",
+		description_contains="[auto_task:assessment-await-payment:",
+	)
+
 	# Do not spawn Form Filling work on cases that already moved past that stage.
 	current_stage = (getattr(application, "current_stage", "") or "").strip().lower()
 	application_status = (getattr(application, "application_status", "") or "").strip().lower()
@@ -1173,8 +1179,11 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 			_notify_express_case_paid(application)
 		return
 
-	# Docs present but document review still open → stay in Review Pending (no Form Filling yet).
-	if has_open_review:
+	# Docs present but document review still open.
+	assessment_done = (getattr(application, "audit_result", "") or "").strip().lower() == "green" or bool(
+		getattr(application, "audit_skipped", False)
+	)
+	if has_open_review and not assessment_done:
 		_complete_open_tasks_matching(
 			application,
 			reason="Auto-completed: form filling waits until document review is finished.",
@@ -1183,6 +1192,19 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 		if is_express:
 			_notify_express_case_paid(application)
 		return
+
+	if has_open_review and assessment_done:
+		from core.services.task_completion_service import (
+			_staff_who_completed_assessment,
+			complete_pending_tasks,
+		)
+
+		complete_pending_tasks(
+			application,
+			reason="Completed: assessment submitted.",
+			task_types=["document_review", "audit"],
+			actor=_staff_who_completed_assessment(application),
+		)
 
 	# Docs ready and review clear → Form Filling work.
 	_complete_open_tasks_matching(
@@ -1196,7 +1218,7 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 
 	_create_auto_case_task(
 		application=application,
-		unique_key=f"payment-processing:{application.id}:{payment_marker}",
+		unique_key=f"payment-processing:{application.id}",
 		assignee=assignee,
 		deadline=processing_deadline,
 		action_required=(
@@ -2366,6 +2388,56 @@ def _append_audit_log(app: Application, action: str, actor: str, metadata: dict 
 	app.audit_logs = current_logs
 
 
+def _record_customer_application_message(
+	app: Application,
+	*,
+	actor: str,
+	message_body: str,
+	subject: str = "",
+	merge_into_notes: bool = True,
+) -> str | None:
+	"""Persist a customer note into the shared Messages thread (and optionally application.notes)."""
+	body = str(message_body or "").strip()
+	if not body:
+		return None
+
+	# Avoid duplicate consecutive identical customer notes (e.g. double-submit / draft restore).
+	existing_logs = app.audit_logs if isinstance(getattr(app, "audit_logs", []), list) else []
+	for log in reversed(existing_logs):
+		if not isinstance(log, dict):
+			continue
+		if str(log.get("action") or "").strip().lower() != "application_message":
+			continue
+		metadata = log.get("metadata") if isinstance(log.get("metadata"), dict) else {}
+		if str(metadata.get("sender") or "").strip().lower() != "customer":
+			continue
+		existing_body = str(metadata.get("message_body") or metadata.get("description") or "").strip()
+		if existing_body == body:
+			return str(metadata.get("message_id") or "") or None
+		break
+
+	message_id = str(uuid4())
+	_append_audit_log(
+		app,
+		action="application_message",
+		actor=actor,
+		metadata={
+			"message_id": message_id,
+			"thread_id": f"application-{app.id}",
+			"sender": "customer",
+			"message_body": body,
+			"subject": str(subject or "").strip() or "Customer message",
+			"is_read": False,
+			"read_by_staff_ids": [],
+		},
+	)
+	if merge_into_notes:
+		from core.utils.customer_name import merge_notes_preserving_applicant
+
+		app.notes = merge_notes_preserving_applicant(app.notes, body)
+	return message_id
+
+
 def _normalize_flagged_documents(app: Application) -> list[dict]:
 	payload: list[dict] = []
 	for item in (app.flagged_documents or []):
@@ -2518,7 +2590,16 @@ def _resolve_unified_status(app: Application) -> str:
 	is_evisa_case = service_type.startswith("evisa") or "evisa" in service_type
 
 	if is_evisa_case:
-		has_documents = Document.objects.filter(application=app).exists()
+		has_documents = (
+			Document.objects.filter(application=app)
+			.exclude(file_path__isnull=True)
+			.exclude(file_path="")
+			.exists()
+		)
+		kanban = (getattr(app, "kanban_stage", "") or "").strip().upper()
+		is_paid = bool(getattr(app, "payment_confirmed", False)) or (
+			(getattr(app, "full_payment_status", "") or "").strip().lower() == "paid"
+		) or application_status == "paid"
 
 		if application_status == "reuploaded_pending_review":
 			return "reuploaded_pending_review"
@@ -2533,12 +2614,14 @@ def _resolve_unified_status(app: Application) -> str:
 			return "pending_email"
 		if current_stage in {"email_confirmed", "payment_pending"} or application_status == "payment_pending":
 			return "pending_payment"
+		if (not has_documents) and is_paid and current_stage != "submitted" and kanban not in {"SUBMITTED", "DELIVERED"}:
+			return "pending_docs"
 		if current_stage == "paid" and not has_documents:
 			return "pending_docs"
 		if current_stage in {"docs_received", "in_preparation", "submitted"} or (current_stage == "paid" and has_documents):
 			return "under_review"
 		if application_status in {"under_review", "submitted", "paid"}:
-			return "under_review"
+			return "under_review" if has_documents or current_stage == "submitted" else "pending_docs"
 		return "under_review"
 
 	if application_status == "rejected" or audit_result == "red":
@@ -6928,6 +7011,18 @@ class ApplicationListCreateAPIView(APIView):
 				return persisted
 			return "FORM_FILLING"
 
+		# Assessment paid, customer still has to upload — not Assessment Pending / Under Review.
+		if (
+			not has_uploaded_documents
+			and (
+				bool(getattr(app, "audit_fee_paid", False))
+				or application_status == "audit_pending"
+				or current_stage == "audit_pending"
+			)
+			and application_status not in {"rejected", "correction_requested"}
+		):
+			return "DOCUMENT_UPLOAD_PENDING"
+
 		# Passport renewal rule: unpaid cases go to payment pending even before documents.
 		if is_passport_case and not has_uploaded_documents:
 			return "PAYMENT_PENDING"
@@ -8163,47 +8258,62 @@ class AdminApplicationMessageAPIView(APIView):
 
 
 class ApplicationMessageSendAPIView(APIView):
-	authentication_classes = [StaffJWTAuthentication]
+	authentication_classes = [FlexibleApplicationJWTAuthentication]
 	permission_classes = [permissions.IsAuthenticated]
 
 	def post(self, request, application_id):
-		if not isinstance(getattr(request, "user", None), StaffUser):
-			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
-
-		application = Application.objects.filter(id=application_id).first()
-		if not application:
-			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-		denied = _deny_if_staff_lacks_application_access(request.user, application)
-		if denied:
-			return denied
-
 		message_body = str(request.data.get("message_body", "")).strip()
 		if not message_body:
 			return api_error("message_body is required.", error_code="VALIDATION_ERROR")
 
-		message_id = str(uuid4())
-		thread_id = str(request.data.get("thread_id") or f"application-{application.id}").strip()
-		_append_audit_log(
-			application,
-			action="application_message",
-			actor=f"staff:{request.user.username}",
-			metadata={
-				"message_id": message_id,
-				"thread_id": thread_id,
-				"sender": "team",
-				"message_body": message_body,
-				"is_read": False,
-				"read_by_staff_ids": [],
-			},
-		)
-		application.save(update_fields=["audit_logs", "updated_at"])
+		is_staff = isinstance(getattr(request, "user", None), StaffUser)
+		if is_staff:
+			application = Application.objects.filter(id=application_id).first()
+			if not application:
+				return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+			denied = _deny_if_staff_lacks_application_access(request.user, application)
+			if denied:
+				return denied
 
-		_log_staff_audit_action(
-			staff_user=request.user,
-			action="application_message_sent",
-			target=f"application_id:{application.id}|message_id:{message_id}",
-			ip_address=_get_client_ip(request),
-		)
+			message_id = str(uuid4())
+			thread_id = str(request.data.get("thread_id") or f"application-{application.id}").strip()
+			_append_audit_log(
+				application,
+				action="application_message",
+				actor=f"staff:{request.user.username}",
+				metadata={
+					"message_id": message_id,
+					"thread_id": thread_id,
+					"sender": "team",
+					"message_body": message_body,
+					"is_read": False,
+					"read_by_staff_ids": [],
+				},
+			)
+			application.save(update_fields=["audit_logs", "updated_at"])
+
+			_log_staff_audit_action(
+				staff_user=request.user,
+				action="application_message_sent",
+				target=f"application_id:{application.id}|message_id:{message_id}",
+				ip_address=_get_client_ip(request),
+			)
+		else:
+			core_user = get_or_create_core_user(request.user)
+			application = Application.objects.filter(customer_application_q(core_user), id=application_id).first()
+			if not application:
+				return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+			thread_id = str(request.data.get("thread_id") or f"application-{application.id}").strip()
+			message_id = _record_customer_application_message(
+				application,
+				actor=f"customer:{core_user.email or core_user.id}",
+				message_body=message_body,
+				subject=str(request.data.get("subject") or "").strip(),
+			)
+			if not message_id:
+				message_id = str(uuid4())
+			application.save(update_fields=["notes", "audit_logs", "updated_at"])
 
 		return api_success(
 			"Message sent successfully.",
@@ -8217,19 +8327,23 @@ class ApplicationMessageSendAPIView(APIView):
 
 
 class ApplicationMessagesListAPIView(APIView):
-	authentication_classes = [StaffJWTAuthentication]
+	authentication_classes = [FlexibleApplicationJWTAuthentication]
 	permission_classes = [permissions.IsAuthenticated]
 
 	def get(self, request, application_id):
-		if not isinstance(getattr(request, "user", None), StaffUser):
-			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
-
-		application = Application.objects.filter(id=application_id).first()
-		if not application:
-			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-		denied = _deny_if_staff_lacks_application_access(request.user, application)
-		if denied:
-			return denied
+		is_staff = isinstance(getattr(request, "user", None), StaffUser)
+		if is_staff:
+			application = Application.objects.filter(id=application_id).first()
+			if not application:
+				return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+			denied = _deny_if_staff_lacks_application_access(request.user, application)
+			if denied:
+				return denied
+		else:
+			core_user = get_or_create_core_user(request.user)
+			application = Application.objects.filter(customer_application_q(core_user), id=application_id).first()
+			if not application:
+				return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
 		audit_logs = application.audit_logs if isinstance(getattr(application, "audit_logs", []), list) else []
 		messages: list[dict] = []
@@ -8297,12 +8411,13 @@ class ApplicationMessagesListAPIView(APIView):
 			"unread_count": unread_count,
 		}
 
-		_log_staff_audit_action(
-			staff_user=request.user,
-			action="application_messages_listed",
-			target=f"application_id:{application.id}",
-			ip_address=_get_client_ip(request),
-		)
+		if is_staff:
+			_log_staff_audit_action(
+				staff_user=request.user,
+				action="application_messages_listed",
+				target=f"application_id:{application.id}",
+				ip_address=_get_client_ip(request),
+			)
 
 		return api_success("Application messages fetched successfully.", payload)
 
@@ -8832,22 +8947,11 @@ class AuditPaymentCreateOrderAPIView(APIView):
 			)
 
 		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
-		if customer_notes and customer_notes != (application.notes or ""):
-			from core.utils.customer_name import merge_notes_preserving_applicant
-
-			application.notes = merge_notes_preserving_applicant(application.notes, customer_notes)
-			_append_audit_log(
+		if customer_notes:
+			_record_customer_application_message(
 				application,
-				action="application_message",
 				actor=f"customer:{core_user.email or core_user.id}",
-				metadata={
-					"message_id": str(uuid4()),
-					"thread_id": f"application-{application.id}",
-					"sender": "customer",
-					"message_body": customer_notes,
-					"is_read": False,
-					"read_by_staff_ids": [],
-				},
+				message_body=customer_notes,
 			)
 			application.save(update_fields=["notes", "audit_logs", "updated_at"])
 
@@ -9014,22 +9118,11 @@ class AuditSkipAPIView(APIView):
 
 		application = _apply_audit_snapshot(application)
 		customer_notes = str(serializer.validated_data.get("notes", "")).strip()
-		if customer_notes and customer_notes != (application.notes or ""):
-			from core.utils.customer_name import merge_notes_preserving_applicant
-
-			application.notes = merge_notes_preserving_applicant(application.notes, customer_notes)
-			_append_audit_log(
+		if customer_notes:
+			_record_customer_application_message(
 				application,
-				action="application_message",
 				actor=f"customer:{core_user.email or core_user.id}",
-				metadata={
-					"message_id": str(uuid4()),
-					"thread_id": f"application-{application.id}",
-					"sender": "customer",
-					"message_body": customer_notes,
-					"is_read": False,
-					"read_by_staff_ids": [],
-				},
+				message_body=customer_notes,
 			)
 		application.audit_skipped = True
 		application.audit_skip_disclaimer_accepted = True
@@ -9223,6 +9316,26 @@ class AuditResultAdminAPIView(APIView):
 
 			if application.current_stage == "correction_requested":
 				_ensure_correction_reminder_tasks(application)
+
+			try:
+				from core.services.task_completion_service import (
+					auto_complete_tasks_after_audit,
+					sync_workload_tasks_for_stage,
+				)
+
+				auto_complete_tasks_after_audit(application, actor=request.user)
+				sync_workload_tasks_for_stage(
+					application,
+					stage_after=application.current_stage or "",
+					status_after=application.application_status or "",
+					kanban_stage=application.kanban_stage,
+					actor=request.user,
+				)
+			except Exception:
+				logger.exception(
+					"sync_workload_tasks_for_stage failed after audit result for %s",
+					application.reference_number,
+				)
 
 		audit_report.audit_status = "completed"
 		audit_report.overall_status = overall_status or {
@@ -9748,6 +9861,19 @@ class TaskListAPIView(APIView):
 		status_filter = request.query_params.get('status')
 		limit = int(request.query_params.get('limit', 50))
 
+		try:
+			from core.services.task_completion_service import (
+				backfill_form_filling_after_payment,
+				backfill_payment_pending_wait_tasks,
+				credit_auto_closed_reviews_to_assessment_staff,
+			)
+
+			backfill_payment_pending_wait_tasks()
+			backfill_form_filling_after_payment()
+			credit_auto_closed_reviews_to_assessment_staff()
+		except Exception:
+			logger.exception("backfill_payment_pending_wait_tasks failed on task list")
+
 		tasks = (
 			Task.objects
 			.select_related('application', 'application__user', 'application__service', 'assigned_staff')
@@ -9805,57 +9931,243 @@ class TaskListAPIView(APIView):
 			sync_obsolete_open_tasks(tasks=task_list)
 		except Exception:
 			logger.exception("sync_obsolete_open_tasks failed on task list")
+		view_mode = (request.query_params.get("view") or "").strip().lower()
+		# Line-staff My Cases / dashboard still send the old task list. Collapse there
+		# so one application cannot appear as many completed task rows.
+		is_line_staff = bool(
+			actor and normalize_staff_role(actor) not in STAFF_CASE_MANAGER_ROLES
+		)
+		if view_mode != "full" and (view_mode == "my_cases" or assigned_staff_id or is_line_staff):
+			from core.services.task_completion_service import collapse_tasks_one_per_case
+
+			staff_id = getattr(actor, "id", None) if actor else None
+			if assigned_staff_id:
+				try:
+					staff_id = int(assigned_staff_id)
+				except (TypeError, ValueError):
+					pass
+			task_list = collapse_tasks_one_per_case(task_list, staff_id)
 		serializer = TaskListSerializer(task_list, many=True)
 		return api_success("Tasks retrieved successfully.", serializer.data)
 
 
+_ALL_CASES_OPEN_TASK_STATUSES = frozenset({"new", "in_progress", "blocked"})
+_ALL_CASES_KANBAN_LABELS = {
+	"NEW_LEAD": "New lead",
+	"ASSESSMENT_PENDING": "Assessment pending",
+	"ASSESSMENT_COMPLETED": "Assessment completed",
+	"DOCUMENTS_REQUIRED": "Documents required",
+	"PAYMENT_PENDING": "Payment pending",
+	"DOCUMENT_UPLOAD_PENDING": "Document upload pending",
+	"FORM_FILLING": "Form filling",
+	"REVIEW_PENDING": "Form review",
+	"READY_FOR_SUBMISSION": "Submission",
+	"SUBMITTED": "Submitted",
+	"DELIVERED": "Delivered",
+}
+
+
+def _is_superseded_all_cases_task(task: Task) -> bool:
+	notes = (getattr(task, "completion_notes", "") or "").lower()
+	return (
+		"superseded" in notes
+		or "replaced by a newer" in notes
+		or "replaced by a consolidated" in notes
+	)
+
+
+def _is_system_closed_all_cases_task(task: Task) -> bool:
+	status = (getattr(task, "status", "") or "").strip().lower()
+	notes = (getattr(task, "completion_notes", "") or "").lower()
+	if status == "cancelled":
+		return True
+	if "auto-completed" in notes:
+		return True
+	return False
+
+
+def _staff_payload_for_all_cases(staff: StaffUser | None) -> dict:
+	if not staff:
+		return {
+			"assigned_staff": None,
+			"assigned_staff_name": None,
+			"assigned_staff_role": None,
+		}
+	name = (getattr(staff, "full_name", None) or getattr(staff, "username", None) or "").strip() or None
+	return {
+		"assigned_staff": staff.id,
+		"assigned_staff_name": name,
+		"assigned_staff_role": getattr(staff, "role", None),
+	}
+
+
+def _assignee_for_all_cases(application: Application) -> StaffUser | None:
+	"""Prefer a live open-task owner, else the most recent staff who owned any task on the case."""
+	tasks = [
+		task
+		for task in application.tasks.all()
+		if getattr(task, "assigned_staff_id", None) and not _is_superseded_all_cases_task(task)
+	]
+	open_assigned = [
+		task
+		for task in tasks
+		if (task.status or "").strip().lower() in _ALL_CASES_OPEN_TASK_STATUSES
+	]
+	chosen = (open_assigned or tasks)
+	if not chosen:
+		return None
+	staff = getattr(chosen[0], "assigned_staff", None)
+	if staff and getattr(staff, "is_active", True):
+		return staff
+	return None
+
+
+def _primary_task_for_all_cases(application: Application) -> Task | None:
+	tasks = [
+		task
+		for task in application.tasks.all()
+		if not _is_superseded_all_cases_task(task) and not _is_system_closed_all_cases_task(task)
+	]
+	open_tasks = [task for task in tasks if (task.status or "").strip().lower() in _ALL_CASES_OPEN_TASK_STATUSES]
+	if open_tasks:
+		return open_tasks[0]
+	return tasks[0] if tasks else None
+
+
+def _all_cases_row_without_task(application: Application) -> dict:
+	stage = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(application)
+	label = _ALL_CASES_KANBAN_LABELS.get(stage, str(stage or "New lead").replace("_", " ").title())
+	app_status = (application.application_status or "").strip().lower()
+	if stage in {"DELIVERED", "CLOSED"} or app_status in {"completed", "dispatched", "closed"}:
+		status_value = "completed"
+	elif stage == "SUBMITTED" or app_status == "submitted":
+		status_value = "in_progress"
+	elif stage in {"PAYMENT_PENDING", "DOCUMENT_UPLOAD_PENDING", "DOCUMENTS_REQUIRED"} or app_status in {
+		"payment_pending",
+		"correction_requested",
+	}:
+		status_value = "blocked"
+	elif stage in {
+		"ASSESSMENT_PENDING",
+		"ASSESSMENT_COMPLETED",
+		"FORM_FILLING",
+		"REVIEW_PENDING",
+		"READY_FOR_SUBMISSION",
+	}:
+		status_value = "in_progress"
+	else:
+		status_value = "new"
+	service = getattr(application, "service", None)
+	row = {
+		"id": 0,
+		"application": application.id,
+		"application_reference": application.reference_number or "",
+		"service_name": (getattr(service, "service_name", None) or getattr(application, "service_type", "") or ""),
+		"customer_name": _applicant_name(application),
+		"task_type": str(stage or "new_lead").lower(),
+		"task_label": label,
+		"description": "",
+		"status": status_value,
+		"effective_status": status_value,
+		"application_stage": application.current_stage,
+		"application_status": application.application_status,
+		"application_kanban_stage": stage,
+		"fee_plan_code": application.fee_plan_code,
+		"is_express": _application_is_express(application),
+		"priority": "medium",
+		"deadline": None,
+		"completion_notes": None,
+		"created_at": application.created_at.isoformat() if application.created_at else None,
+		"updated_at": application.updated_at.isoformat() if application.updated_at else None,
+		"completed_at": None,
+		"completed_by": None,
+		"completed_by_name": None,
+	}
+	row.update(_staff_payload_for_all_cases(_assignee_for_all_cases(application)))
+	return row
+
+
 class StaffAllCasesListAPIView(APIView):
-	"""Read-only directory of all cases for staff — assignee visible; task detail enforces open access."""
+	"""Read-only directory of every application, including cases with no staff assignee."""
 	authentication_classes = [StaffJWTAuthentication]
 	permission_classes = [permissions.IsAuthenticated, StaffRolePermission]
 	allowed_staff_roles = ['admin', 'ops_manager', 'case_processor', 'reviewer', 'support_agent']
 
 	def get(self, request):
 		limit = min(int(request.query_params.get('limit', 500)), 1000)
-		status_filter = request.query_params.get('status')
+		status_filter = (request.query_params.get('status') or "").strip().lower()
 
-		tasks = (
-			Task.objects
-			.select_related('application', 'application__user', 'application__service', 'assigned_staff')
-			.annotate(
-				priority_rank=PRIORITY_RANK,
-				express_rank=Case(
-					When(
-						Q(application__fee_plan_code__iexact="express")
-						| Q(application__fee_plan_code__istartswith="express")
-						| Q(application__fee_plan_code__iendswith="__express")
-						| Q(application__fee_plan_code__iexact="urgent")
-						| Q(application__fee_plan_code__istartswith="urgent"),
-						then=1,
-					),
-					default=0,
-					output_field=IntegerField(),
-				),
+		try:
+			from core.services.task_completion_service import (
+				backfill_form_filling_after_payment,
+				backfill_payment_pending_wait_tasks,
+				credit_auto_closed_reviews_to_assessment_staff,
 			)
-			.order_by('-express_rank', '-updated_at', '-id')
+
+			backfill_payment_pending_wait_tasks()
+			backfill_form_filling_after_payment()
+			credit_auto_closed_reviews_to_assessment_staff()
+		except Exception:
+			logger.exception("backfill_payment_pending_wait_tasks failed on all cases list")
+
+		express_rank = Case(
+			When(
+				Q(fee_plan_code__iexact="express")
+				| Q(fee_plan_code__istartswith="express")
+				| Q(fee_plan_code__iendswith="__express")
+				| Q(fee_plan_code__iexact="urgent")
+				| Q(fee_plan_code__istartswith="urgent"),
+				then=1,
+			),
+			default=0,
+			output_field=IntegerField(),
+		)
+		task_prefetch = Prefetch(
+			"tasks",
+			queryset=Task.objects.select_related(
+				"assigned_staff",
+				"completed_by",
+				"application",
+				"application__user",
+				"application__service",
+			).order_by("-updated_at", "-id"),
+		)
+		applications = list(
+			Application.objects.select_related("user", "service")
+			.prefetch_related(task_prefetch)
+			.annotate(express_rank=express_rank)
+			.order_by("-express_rank", "-updated_at", "-id")[:limit]
 		)
 
-		if status_filter:
-			tasks = tasks.filter(status=status_filter)
+		picked_tasks: list[Task] = []
+		pending_rows: list[tuple[Application, Task | None]] = []
+		for application in applications:
+			task = _primary_task_for_all_cases(application)
+			if status_filter:
+				task_status = (getattr(task, "status", "") or "").strip().lower() if task else "new"
+				if task_status != status_filter:
+					continue
+			pending_rows.append((application, task))
+			if task:
+				picked_tasks.append(task)
 
-		from core.services.task_completion_service import exclude_replaced_duplicate_tasks
-
-		tasks = exclude_replaced_duplicate_tasks(tasks)
-		tasks = tasks[:limit]
-		task_list = list(tasks)
 		try:
 			from core.services.task_completion_service import sync_obsolete_open_tasks
 
-			sync_obsolete_open_tasks(tasks=task_list)
+			sync_obsolete_open_tasks(tasks=picked_tasks)
 		except Exception:
 			logger.exception("sync_obsolete_open_tasks failed on all cases list")
-		serializer = TaskListSerializer(task_list, many=True)
-		return api_success("All cases retrieved successfully.", serializer.data)
+
+		rows: list[dict] = []
+		for application, task in pending_rows:
+			if task:
+				row = TaskListSerializer(task).data
+				if not row.get("assigned_staff"):
+					row.update(_staff_payload_for_all_cases(_assignee_for_all_cases(application)))
+				rows.append(row)
+			else:
+				rows.append(_all_cases_row_without_task(application))
+		return api_success("All cases retrieved successfully.", rows)
 
 
 class TaskDetailAPIView(APIView):

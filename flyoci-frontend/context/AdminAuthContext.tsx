@@ -12,7 +12,7 @@ import {
   normalizeAdminStaffUser,
 } from "@/lib/admin-auth";
 
-/** Staff (non-admin) idle auto-logout. Admin is exempt. Session only — no data wipe. */
+/** Console idle auto-logout (admin and staff). Session only — no data wipe. */
 export const STAFF_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const STAFF_IDLE_ACTIVITY_KEY = "flyoci_admin_last_activity_at";
 const STAFF_IDLE_CHECK_MS = 30 * 1000;
@@ -47,11 +47,6 @@ function readStaffActivityAt(): number {
   }
 }
 
-function isNonAdminStaff(user: AdminStaffUser | null): boolean {
-  if (!user) return false;
-  return String(user.role || "").trim().toLowerCase() !== "admin";
-}
-
 export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
   const [adminUser, setAdminUser] = useState<AdminStaffUser | null>(null);
   const [isBootstrapped, setIsBootstrapped] = useState(false);
@@ -82,9 +77,9 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
 
   logoutRef.current = logout;
 
-  // Staff-only idle watchdog (admin exempt). Clears session tokens only.
+  // Idle watchdog for all console roles including admin. Clears session tokens only.
   useEffect(() => {
-    if (!isBootstrapped || !adminUser || !isNonAdminStaff(adminUser)) {
+    if (!isBootstrapped || !adminUser) {
       idleLoggedOutRef.current = false;
       return;
     }

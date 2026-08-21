@@ -52,20 +52,13 @@ def is_staff_auto_logged_out(staff_user: StaffUser) -> bool:
     return bool(cache.get(f"{STAFF_IDLE_CACHE_PREFIX}{staff_user.id}"))
 
 
-def is_admin_staff(staff_user: StaffUser) -> bool:
-    """True when the account is the admin role (exempt from idle auto-logout)."""
-    return (getattr(staff_user, "role", "") or "").strip().lower() == "admin"
-
-
 def is_staff_idle_expired(staff_user: StaffUser) -> bool:
     """
-    Return True when a non-admin staff account has been idle for STAFF_IDLE_MINUTES+.
+    Return True when a console account (admin or staff) has been idle for STAFF_IDLE_MINUTES+.
 
-    Admin is never idle-expired. Missing activity timestamps do not force logout
-    (login / first request will stamp activity). Session-only — never deletes data.
+    Missing activity timestamps do not force logout (login / first request will stamp
+    activity). Session-only — never deletes data.
     """
-    if is_admin_staff(staff_user):
-        return False
     last_activity = get_staff_last_activity(staff_user)
     if not last_activity:
         return False
@@ -74,13 +67,11 @@ def is_staff_idle_expired(staff_user: StaffUser) -> bool:
 
 def enforce_staff_idle_logout(staff_user: StaffUser) -> bool:
     """
-    If non-admin staff is idle past the limit, mark auto-logout and return True.
+    If a console account is idle past the limit, mark auto-logout and return True.
 
-    Only clears the session gate (cache flag + audit log). Does not deactivate
-    the account or delete any application/case data.
+    Applies to admin and staff. Only clears the session gate (cache flag + audit log).
+    Does not deactivate the account or delete any application/case data.
     """
-    if is_admin_staff(staff_user):
-        return False
     if is_staff_auto_logged_out(staff_user) or is_staff_idle_expired(staff_user):
         already_marked = is_staff_auto_logged_out(staff_user)
         mark_staff_auto_logout(staff_user)
@@ -253,8 +244,8 @@ def resolve_staff_idle_alert(staff_user: StaffUser) -> None:
 
 
 def list_staff_to_check_for_idle() -> list[StaffUser]:
-    """Return active non-admin staff users that should be monitored for idleness."""
-    return list(StaffUser.objects.filter(is_active=True).exclude(role="admin"))
+    """Return active console users (admin and staff) that should be monitored for idleness."""
+    return list(StaffUser.objects.filter(is_active=True))
 
 
 def calculate_idle_minutes(staff_user: StaffUser) -> int:
@@ -268,7 +259,7 @@ def calculate_idle_minutes(staff_user: StaffUser) -> int:
 
 def scan_idle_staff() -> list[dict[str, object]]:
     """
-    Scan non-admin staff and mark idle sessions for auto-logout.
+    Scan admin and staff and mark idle sessions for auto-logout.
 
     Session-only: sets a cache gate + idle alert. Does not delete cases,
     documents, tasks, or deactivate the staff account.

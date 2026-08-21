@@ -11,6 +11,38 @@ from core.auth import StaffJWTAuthentication, StaffRolePermission
 from core.models import DocumentRequirement, Service
 from core.views import api_error, api_success
 
+# Sibling catalog types that share another service's document list when empty.
+CHECKLIST_FALLBACK_TYPES = {
+    "passport_services": "passport_renewal",
+    "uk_passport_renewal": "passport_renewal",
+}
+
+
+def find_service_by_type(service_type: str):
+    key = (service_type or "").strip().lower().replace("-", "_")
+    service = Service.objects.filter(service_type=key).order_by("id").first()
+    if not service:
+        service = Service.objects.filter(service_type=key.replace("_", "-")).order_by("id").first()
+    return service
+
+
+def load_active_requirements_for_service(service):
+    """Active DocumentRequirement rows, falling back to a sibling catalog if empty."""
+    rows = list(
+        DocumentRequirement.objects.filter(service=service, is_active=True).order_by("display_order", "id")
+    )
+    if rows:
+        return rows
+    fallback_key = CHECKLIST_FALLBACK_TYPES.get((service.service_type or "").strip().lower().replace("-", "_"))
+    if not fallback_key:
+        return []
+    fallback = find_service_by_type(fallback_key)
+    if not fallback or fallback.id == service.id:
+        return []
+    return list(
+        DocumentRequirement.objects.filter(service=fallback, is_active=True).order_by("display_order", "id")
+    )
+
 # Known upload extensions admins can configure. Unknown values are rejected.
 ALLOWED_FILE_TYPE_CHOICES = frozenset(
     {"pdf", "jpg", "jpeg", "png", "webp", "heic", "doc", "docx"}
@@ -95,9 +127,7 @@ class PublicServiceDocumentRequirementsAPIView(APIView):
 
     def get(self, request, service_type: str):
         key = (service_type or "").strip().lower().replace("-", "_")
-        service = Service.objects.filter(service_type=key).order_by("id").first()
-        if not service:
-            service = Service.objects.filter(service_type=key.replace("_", "-")).order_by("id").first()
+        service = find_service_by_type(key)
 
         if not service:
             return api_success(
@@ -105,11 +135,7 @@ class PublicServiceDocumentRequirementsAPIView(APIView):
                 {"service_type": key, "service_id": None, "requirements": []},
             )
 
-        rows = list(
-            DocumentRequirement.objects.filter(service=service, is_active=True).order_by(
-                "display_order", "id"
-            )
-        )
+        rows = load_active_requirements_for_service(service)
         return api_success(
             "Document requirements fetched successfully.",
             {

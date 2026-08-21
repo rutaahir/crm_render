@@ -94,16 +94,17 @@ export function stageAfterPayment(
   if (raw === "SUBMITTED") {
     return "SUBMITTED";
   }
+  if (!hasDocuments) {
+    if (raw === "DOCUMENTS_REQUIRED") return "DOCUMENTS_REQUIRED";
+    return "DOCUMENT_UPLOAD_PENDING";
+  }
   if (raw === "IN_PREPARATION" || raw === "DOCS_RECEIVED" || raw === "PAID") {
-    return hasDocuments ? "FORM_FILLING" : "DOCUMENT_UPLOAD_PENDING";
+    return "FORM_FILLING";
   }
   if (["SUBMITTED", "DELIVERED", "REVIEW_PENDING", "READY_FOR_SUBMISSION", "FORM_FILLING"].includes(raw)) {
     return raw as KanbanStage;
   }
-  if (raw === "DOCUMENT_UPLOAD_PENDING" && !hasDocuments) {
-    return "DOCUMENT_UPLOAD_PENDING";
-  }
-  return hasDocuments ? "FORM_FILLING" : "DOCUMENT_UPLOAD_PENDING";
+  return "FORM_FILLING";
 }
 
 /** Full service payment only — assessment/audit fee alone is not "Paid". */

@@ -627,12 +627,12 @@ export function isSupersededTask(task: AdminTaskItem): boolean {
 }
 
 export function filterVisibleTasks(tasks: AdminTaskItem[]): AdminTaskItem[] {
-  return tasks.filter((task) => !isSupersededTask(task));
+  return tasks.filter((task) => !isSupersededTask(task) && !isSystemClosedTask(task));
 }
 
 /** Countable completed work — excludes duplicate review tasks replaced by a newer one. */
 export function isMeaningfulCompletedTask(task: AdminTaskItem): boolean {
-  return isTaskCompleted(task) && !isSupersededTask(task);
+  return isTaskCompleted(task) && !isSupersededTask(task) && !isSystemClosedTask(task);
 }
 
 /** Staff-facing: only tasks this staff member personally marked complete. */
@@ -714,8 +714,21 @@ export function formatTaskTypeLabel(task: AdminTaskItem | string): string {
   ) {
     return "Document Upload Pending";
   }
-  if (kanban === "FORM_FILLING" && key === "form_filling") return "Form Filling";
-  if (kanban === "REVIEW_PENDING" || key === "document_review") return "Document Review";
+  if (
+    kanban === "PAYMENT_PENDING" ||
+    description.includes("[auto_task:assessment-await-payment:")
+  ) {
+    return "Payment pending";
+  }
+  if (
+    description.includes("audit-submitted") ||
+    (description.includes("[review_task:document-review:") && description.includes("audit-submitted"))
+  ) {
+    return "Assessment";
+  }
+  if (description.includes("[review_task:document-review:") || key === "document_review") {
+    return "Document Review";
+  }
   if (key && key !== "other") {
     return TASK_TYPE_LABELS[key] || key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   }
@@ -725,6 +738,116 @@ export function formatTaskTypeLabel(task: AdminTaskItem | string): string {
 export function isTaskClosedOut(task: AdminTaskItem): boolean {
   const status = getTaskEffectiveStatus(task);
   return status === "completed" || status === "cancelled";
+}
+
+export function taskCaseKey(task: AdminTaskItem): string {
+  const ref = String(task.application_reference || "").trim().toLowerCase();
+  if (ref) return `ref:${ref}`;
+  const appId = Number(task.application);
+  if (Number.isFinite(appId) && appId > 0) return `app:${appId}`;
+  return `task:${Number(task.id) || 0}`;
+}
+
+function taskCompletedTimestamp(task: AdminTaskItem): number {
+  const raw = task.completed_at || task.updated_at || task.created_at;
+  if (!raw) return 0;
+  const parsed = new Date(raw).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+/** One completed row per case. Prefers this staffer's own completion; drops uncredited auto-closes. */
+export function collapseCompletedTasksByCase(
+  tasks: AdminTaskItem[],
+  staffId?: number | null,
+): AdminTaskItem[] {
+  const groups = new Map<string, AdminTaskItem[]>();
+  for (const task of tasks) {
+    if (!isMeaningfulCompletedTask(task)) continue;
+    if (Number(task.completed_by ?? 0) <= 0) continue;
+    const key = taskCaseKey(task);
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(task);
+    else groups.set(key, [task]);
+  }
+
+  const rows: AdminTaskItem[] = [];
+  for (const bucket of groups.values()) {
+    const mine =
+      staffId != null && staffId !== undefined
+        ? bucket.filter((task) => Number(task.completed_by) === Number(staffId))
+        : [];
+    const pool = mine.length ? mine : bucket;
+    pool.sort(
+      (a, b) => taskCompletedTimestamp(b) - taskCompletedTimestamp(a) || b.id - a.id,
+    );
+    rows.push(pool[0]);
+  }
+  rows.sort(
+    (a, b) => taskCompletedTimestamp(b) - taskCompletedTimestamp(a) || b.id - a.id,
+  );
+  return rows;
+}
+
+export function collapseTasksOnePerCase(
+  tasks: AdminTaskItem[],
+  staffId?: number | null,
+): AdminTaskItem[] {
+  const pending = new Set(["new", "in_progress", "blocked"]);
+  const openKeys = new Set<string>();
+  const openRows: AdminTaskItem[] = [];
+  const openBest = new Map<string, AdminTaskItem>();
+
+  for (const task of tasks) {
+    const status = String(task.effective_status || task.status || "").toLowerCase();
+    if (!pending.has(status)) continue;
+    const key = taskCaseKey(task);
+    const current = openBest.get(key);
+    if (!current || Number(task.id) > Number(current.id)) {
+      openBest.set(key, task);
+    }
+  }
+  for (const [key, task] of openBest) {
+    openKeys.add(key);
+    openRows.push(task);
+  }
+
+  const completed = collapseCompletedTasksByCase(
+    tasks.filter((task) => !openKeys.has(taskCaseKey(task))),
+    staffId,
+  );
+  return [...openRows, ...completed];
+}
+
+/** Cancelled reminders / auto-closed holding tasks — not live staff work. */
+export function isSystemClosedTask(task: AdminTaskItem): boolean {
+  const status = getTaskEffectiveStatus(task);
+  if (status === "cancelled") return true;
+
+  const description = String(task.description || "").toLowerCase();
+  const label = String(task.task_label || "").toLowerCase();
+  const notes = String(task.completion_notes || "").toLowerCase();
+  const completedBy = Number(task.completed_by ?? 0);
+  const closedByStaff = Number.isFinite(completedBy) && completedBy > 0;
+
+  // Uncredited completion is always a system close (staff lists must not show "Closed automatically").
+  if (status === "completed" && !closedByStaff) return true;
+
+  const isHoldingTask =
+    description.includes("[auto_task:correction-reminder:") ||
+    description.includes("[auto_task:correction-escalation:") ||
+    description.includes("[auto_task:payment-await-docs:") ||
+    description.includes("[auto_task:assessment-await-payment:") ||
+    label.includes("correction follow") ||
+    label.includes("correction escalation") ||
+    label.includes("document upload pending") ||
+    label.includes("payment pending");
+
+  if (isHoldingTask) {
+    return status === "completed" || status === "cancelled";
+  }
+
+  if (notes.includes("auto-completed") && !closedByStaff) return true;
+  return false;
 }
 
 export interface TaskAutoAssignResult {
@@ -2393,7 +2516,12 @@ export const listAdminApplications = async () => {
   return payload.data || [];
 };
 
-export const listAdminTasks = async (params?: { limit?: number; status?: string; assignedStaffId?: number | null }) => {
+export const listAdminTasks = async (params?: {
+  limit?: number;
+  status?: string;
+  assignedStaffId?: number | null;
+  view?: "my_cases" | "full";
+}) => {
   const query = new URLSearchParams();
   if (typeof params?.limit === "number") {
     query.set("limit", String(params.limit));
@@ -2404,11 +2532,19 @@ export const listAdminTasks = async (params?: { limit?: number; status?: string;
   if (typeof params?.assignedStaffId === "number") {
     query.set("assigned_staff_id", String(params.assignedStaffId));
   }
+  if (params?.view) {
+    query.set("view", params.view);
+  }
 
   const suffix = query.toString() ? `?${query.toString()}` : "";
   const response = await adminAuthenticatedFetch(`/tasks/${suffix}`, { method: "GET" });
   const payload = await parseApiResponse<AdminTaskItem[]>(response);
-  return filterVisibleTasks(payload.data || []);
+  const rows = filterVisibleTasks(payload.data || []);
+  if (params?.view === "full") return rows;
+  if (params?.view === "my_cases" || typeof params?.assignedStaffId === "number") {
+    return collapseTasksOnePerCase(rows, params.assignedStaffId);
+  }
+  return rows;
 };
 
 export const listAllCases = async (params?: { limit?: number; status?: string }) => {
@@ -2422,7 +2558,8 @@ export const listAllCases = async (params?: { limit?: number; status?: string })
   const suffix = query.toString() ? `?${query.toString()}` : "";
   const response = await adminAuthenticatedFetch(`/tasks/all-cases/${suffix}`, { method: "GET" });
   const payload = await parseApiResponse<AdminTaskItem[]>(response);
-  return filterVisibleTasks(payload.data || []);
+  // Directory of every application — do not drop completed/auto-closed cases.
+  return (payload.data || []).filter((task) => !isSupersededTask(task));
 };
 
 export type TaskReassignRequestItem = {

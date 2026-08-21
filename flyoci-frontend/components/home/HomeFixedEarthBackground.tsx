@@ -27,9 +27,10 @@ export function HomeFixedEarthBackground() {
         fill
         priority
         sizes="100vw"
-        className="scale-[1.04] object-cover object-[center_top] blur-[3px]"
+        className="scale-[1.04] object-cover object-[center_top]"
       />
-      <div className="absolute inset-0 bg-gradient-to-b from-white/82 via-white/35 to-white/55" />
+      {/* Even wash only — no diagonal shine/light beam on the homepage. */}
+      <div className="absolute inset-0 bg-white/50" />
     </div>
   );
 }

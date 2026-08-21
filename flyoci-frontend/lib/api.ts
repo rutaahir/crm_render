@@ -1579,6 +1579,36 @@ export const getAuditStatus = async (auditId: number): Promise<AuditStatusRespon
 };
 
 /**
+ * Persist a customer note into the application Messages thread (admin Messages tab).
+ */
+export const sendCustomerApplicationMessage = async (
+  applicationId: number,
+  messageBody: string,
+  options?: { subject?: string; threadId?: string },
+): Promise<{ message_id?: string; thread_id?: string }> => {
+  const body = messageBody.trim();
+  if (!applicationId || !body) {
+    return {};
+  }
+
+  const response = await authenticatedFetch(`${API_BASE_URL}/applications/${applicationId}/messages/`, {
+    method: "POST",
+    body: JSON.stringify({
+      message_body: body,
+      ...(options?.subject ? { subject: options.subject } : {}),
+      ...(options?.threadId ? { thread_id: options.threadId } : {}),
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(await extractErrorMessage(response));
+  }
+
+  const raw = await response.json();
+  return (raw?.data || raw || {}) as { message_id?: string; thread_id?: string };
+};
+
+/**
  * Creates a Stripe Checkout session for audit fee payment.
  */
 export const createAuditPaymentOrder = async (

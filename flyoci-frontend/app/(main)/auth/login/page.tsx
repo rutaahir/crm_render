@@ -2,12 +2,12 @@
 
 export const dynamic = "force-dynamic";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Globe2, Mail, Phone, ShieldCheck, User2 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
-import { authService } from "@/lib/auth";
+import { authService, type UserProfile } from "@/lib/auth";
 import { OTPInput } from "@/components/OTPInput";
 import { RecaptchaField, requireCaptchaToken } from "@/components/RecaptchaField";
 import {
@@ -69,14 +69,25 @@ function StatusBanner({
   );
 }
 
+function safePostLoginPath(raw: string): string {
+  const value = (raw || "").trim();
+  if (!value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) {
+    return "/dashboard";
+  }
+  if (value.startsWith("/auth/") || value.startsWith("/admin")) {
+    return "/dashboard";
+  }
+  return value;
+}
+
 export default function LoginPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const reduceMotion = useReducedMotion();
-  const { refreshUser, clearError, error, isAuthenticated } = useAuth();
+  const { acceptSession, clearError, error, isAuthenticated } = useAuth();
 
   const nextParam = searchParams.get("next") || "";
-  const nextPath = nextParam.startsWith("/") ? nextParam : "/dashboard";
+  const nextPath = safePostLoginPath(nextParam);
 
   const [initialized, setInitialized] = useState(false);
   const [stage, setStage] = useState<LoginStage>("email");
@@ -93,6 +104,28 @@ export default function LoginPage() {
   const [info, setInfo] = useState("");
   const [captchaToken, setCaptchaToken] = useState("");
   const [captchaError, setCaptchaError] = useState("");
+  const otpRef = useRef("");
+  const verifyingRef = useRef(false);
+  const finishingRef = useRef(false);
+
+  const finishLogin = useCallback(
+    (profile?: UserProfile | null) => {
+      if (finishingRef.current) return;
+      finishingRef.current = true;
+      const sessionUser = profile?.email ? profile : authService.getCachedUser();
+      if (sessionUser?.email) {
+        acceptSession(sessionUser);
+      }
+      localStorage.removeItem(LOGIN_DRAFT_KEY);
+      router.replace(nextPath);
+      window.setTimeout(() => {
+        if (window.location.pathname.startsWith("/auth/login")) {
+          window.location.assign(nextPath);
+        }
+      }, 400);
+    },
+    [acceptSession, nextPath, router],
+  );
 
   useEffect(() => {
     try {
@@ -129,10 +162,9 @@ export default function LoginPage() {
 
   useEffect(() => {
     if (isAuthenticated) {
-      localStorage.removeItem(LOGIN_DRAFT_KEY);
-      router.replace(nextPath);
+      finishLogin();
     }
-  }, [isAuthenticated, nextPath, router]);
+  }, [isAuthenticated, finishLogin]);
 
   const normalizedEmail = useMemo(() => email.trim(), [email]);
   const normalizedFullName = useMemo(() => fullName.trim(), [fullName]);
@@ -307,40 +339,52 @@ export default function LoginPage() {
     await sendSignupOtp();
   };
 
-  const handleVerifyExistingOtp = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const handleVerifyExistingOtp = async (event?: React.FormEvent<HTMLFormElement>, otpOverride?: string) => {
+    event?.preventDefault();
+    if (verifyingRef.current) return;
     clearError();
     setLocalError("");
     setInfo("");
 
+    const code = (otpOverride ?? otpRef.current ?? otp).trim();
     if (!otpRequested) {
       setLocalError("Send OTP first.");
       return;
     }
 
-    if (!otp.trim()) {
+    if (!code) {
       setLocalError("Enter the OTP.");
       return;
     }
 
+    verifyingRef.current = true;
     setVerifyingOtp(true);
     try {
-      await authService.verifyLoginOtp({
+      const result = await authService.verifyLoginOtp({
         email: normalizedEmail,
-        otp: otp.trim(),
+        otp: code,
       });
-      await refreshUser();
-      localStorage.removeItem(LOGIN_DRAFT_KEY);
-      router.replace(nextPath);
+      finishLogin(result.data.user);
     } catch (err) {
+      verifyingRef.current = false;
+      finishingRef.current = false;
       setLocalError(err instanceof Error ? err.message : "OTP verification failed.");
     } finally {
       setVerifyingOtp(false);
     }
   };
 
-  const handleVerifySignupOtp = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const handleExistingOtpComplete = (value: string) => {
+    otpRef.current = value;
+    setOtp(value);
+    if (value.trim().length === 6) {
+      void handleVerifyExistingOtp(undefined, value);
+    }
+  };
+
+  const handleVerifySignupOtp = async (event?: React.FormEvent<HTMLFormElement>, otpOverride?: string) => {
+    event?.preventDefault();
+    if (verifyingRef.current) return;
     clearError();
     setLocalError("");
     setInfo("");
@@ -350,7 +394,8 @@ export default function LoginPage() {
       return;
     }
 
-    if (!otp.trim()) {
+    const code = (otpOverride ?? otpRef.current ?? otp).trim();
+    if (!code) {
       setLocalError("Enter the OTP.");
       return;
     }
@@ -362,23 +407,32 @@ export default function LoginPage() {
 
     const { firstName, lastName } = splitFullName(normalizedFullName);
 
+    verifyingRef.current = true;
     setVerifyingOtp(true);
     try {
-      await authService.register({
+      const result = await authService.register({
         email: normalizedEmail,
-        otp: otp.trim(),
+        otp: code,
         first_name: firstName,
         last_name: lastName,
         phone_number: mobileNumber.trim(),
         country: countryOfResidence.trim(),
       });
-      await refreshUser();
-      localStorage.removeItem(LOGIN_DRAFT_KEY);
-      router.replace(nextPath);
+      finishLogin(result.data.user);
     } catch (err) {
+      verifyingRef.current = false;
+      finishingRef.current = false;
       setLocalError(err instanceof Error ? err.message : "Signup verification failed.");
     } finally {
       setVerifyingOtp(false);
+    }
+  };
+
+  const handleSignupOtpComplete = (value: string) => {
+    otpRef.current = value;
+    setOtp(value);
+    if (value.trim().length === 6) {
+      void handleVerifySignupOtp(undefined, value);
     }
   };
 
@@ -492,8 +546,8 @@ export default function LoginPage() {
 
                 <div className="space-y-3 rounded-2xl border border-[#d9e6f5] bg-[#f8fbff] px-4 py-4">
                   <p className="text-sm font-medium text-[#334E68]">Enter OTP</p>
-                  <OTPInput onComplete={(value) => setOtp(value)} error={hasError} success={false} />
-                  <p className="text-center text-xs text-[#5e7892]">Type all 6 digits to enable verification.</p>
+                    <OTPInput onComplete={handleExistingOtpComplete} error={hasError} success={false} />
+                    <p className="text-center text-xs text-[#5e7892]">Type all 6 digits — we’ll log you in automatically.</p>
                 </div>
 
                 <StatusBanner hasError={hasError} message={statusMessage} />
@@ -669,7 +723,7 @@ export default function LoginPage() {
                 {otpRequested ? (
                   <div className="space-y-3 rounded-2xl border border-[#d9e6f5] bg-[#f8fbff] px-4 py-4">
                     <p className="text-sm font-medium text-[#334E68]">Enter OTP</p>
-                    <OTPInput onComplete={(value) => setOtp(value)} error={hasError} success={false} />
+                    <OTPInput onComplete={handleSignupOtpComplete} error={hasError} success={false} />
                     <p className="text-center text-xs text-[#5e7892]">Type all 6 digits to finish account setup.</p>
                   </div>
                 ) : null}

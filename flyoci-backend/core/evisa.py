@@ -1784,21 +1784,65 @@ class EVisaUploadDocumentsAPIView(APIView):
         contact = str(request.data.get("emergency_contact") or "").strip()
         if contact:
             app.emergency_contact = contact[:255]
+
+        additional_notes = str(
+            request.data.get("additional_notes") or request.data.get("notes") or ""
+        ).strip()
+        update_fields = [
+            "intended_arrival_date",
+            "port_of_entry",
+            "address_in_india",
+            "emergency_contact",
+            "current_stage",
+            "application_status",
+            "kanban_stage",
+            "updated_at",
+        ]
+        if additional_notes:
+            from uuid import uuid4
+
+            from core.utils.customer_name import merge_notes_preserving_applicant
+
+            # Persist notes into the shared Messages thread (admin Messages tab).
+            existing_logs = app.audit_logs if isinstance(getattr(app, "audit_logs", None), list) else []
+            already_recorded = False
+            for log in reversed(existing_logs):
+                if not isinstance(log, dict):
+                    continue
+                if str(log.get("action") or "").strip().lower() != "application_message":
+                    continue
+                metadata = log.get("metadata") if isinstance(log.get("metadata"), dict) else {}
+                if str(metadata.get("sender") or "").strip().lower() != "customer":
+                    continue
+                if str(metadata.get("message_body") or "").strip() == additional_notes:
+                    already_recorded = True
+                break
+            if not already_recorded:
+                existing_logs = list(existing_logs)
+                existing_logs.append(
+                    {
+                        "action": "application_message",
+                        "timestamp": timezone.now().isoformat(),
+                        "actor": f"customer:{app.user.email or app.user.id}",
+                        "metadata": {
+                            "message_id": str(uuid4()),
+                            "thread_id": f"application-{app.id}",
+                            "sender": "customer",
+                            "message_body": additional_notes,
+                            "subject": "Notes to FlyOCI team",
+                            "is_read": False,
+                            "read_by_staff_ids": [],
+                        },
+                    }
+                )
+                app.audit_logs = existing_logs
+                app.notes = merge_notes_preserving_applicant(app.notes, additional_notes)
+                update_fields.extend(["audit_logs", "notes"])
+
         app.current_stage = "docs_received"
         app.application_status = "under_review"
         app.kanban_stage = None
-        app.save(
-            update_fields=[
-                "intended_arrival_date",
-                "port_of_entry",
-                "address_in_india",
-                "emergency_contact",
-                "current_stage",
-                "application_status",
-                "kanban_stage",
-                "updated_at",
-            ]
-        )
+        app.save(update_fields=update_fields)
 
         _cancel_open_correction_followup_tasks(
             app,

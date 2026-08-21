@@ -10,7 +10,7 @@ import { InlineSmartQuestions } from "@/components/checkout/InlineSmartQuestions
 import { StartOrderPanel, type StartOrderApplicant, type StartOrderCartEntry } from "@/components/dashboard/StartOrderPanel";
 import { sanitizeMobileDigits } from "@/components/checkout/CheckoutShell";
 import toast from "react-hot-toast";
-import { customerActionNeeded } from "@/lib/case-action";
+import { customerActionNeeded, isPaidAwaitingDocuments } from "@/lib/case-action";
 import { useAuth } from "@/context/AuthContext";
 import {
   authenticatedFetch,
@@ -33,6 +33,7 @@ import {
   resubmitApplicationForReview,
   skipAuditWithDisclaimer,
   startAudit,
+  sendCustomerApplicationMessage,
   submitTestimonial,
   uploadDocument,
   verifyAuditPayment,
@@ -208,6 +209,7 @@ type ApplicationRecord = {
   full_payment_status?: string;
   payment_confirmed?: boolean;
   current_stage?: string;
+  kanban_stage?: string | null;
   document_count?: number;
   updated_at?: string;
   auditor_notes?: string;
@@ -343,6 +345,9 @@ const resolveDocuments = async (service: ServiceId | null, answers: Answers): Pr
   // No hardcoded checklist — only admin-configured DocumentRequirement / resolve-checklist.
   if (!backendType) return [];
 
+  const toItems = (rows: Awaited<ReturnType<typeof fetchDocumentRequirements>>) =>
+    rows.map(mapRequirementToChecklistItem) as DocumentItem[];
+
   const resolved = await resolveServiceChecklist(backendType, answers);
   if (resolved.checklist.length) {
     return resolved.checklist as DocumentItem[];
@@ -360,7 +365,12 @@ const resolveDocuments = async (service: ServiceId | null, answers: Answers): Pr
   const matched = hasCatalogConditions
     ? rows.filter((row) => requirementMatchesAnswers(row, answers))
     : rows;
-  return matched.map(mapRequirementToChecklistItem) as DocumentItem[];
+  // Resume/dashboard return often has empty or stale answers. Never drop the whole
+  // catalog to "0 of 0" — show every configured document instead.
+  if (matched.length) {
+    return toItems(matched);
+  }
+  return toItems(rows);
 };
 
 const serviceFeeMap: Record<ServiceId, number | null> = {
@@ -737,6 +747,9 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
   const [documents, setDocuments] = useState<Record<string, DocumentState>>(emptyDocStatus);
   const [supportUploads, setSupportUploads] = useState<Record<string, string>>({});
   const [supportNotes, setSupportNotes] = useState("");
+  const [teamMessageDraft, setTeamMessageDraft] = useState("");
+  const [teamMessageSending, setTeamMessageSending] = useState(false);
+  const [teamChatOpen, setTeamChatOpen] = useState(false);
   const [expandedChecklistDocIds, setExpandedChecklistDocIds] = useState<Record<string, boolean>>({});
   const [addOns, setAddOns] = useState<string[]>([]);
   const [auditOutcome, setAuditOutcome] = useState<AuditOutcome | null>(null);
@@ -811,6 +824,7 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
     return Number.isFinite(id) && id > 0 ? id : null;
   });
   const pendingChargesRef = useRef<HTMLDivElement | null>(null);
+  const checklistSectionRef = useRef<HTMLDivElement | null>(null);
   const latestReferenceRef = useRef("");
   latestReferenceRef.current = String(
     resumeReference || referenceNumber || applicationRecord?.reference_number || "",
@@ -1681,6 +1695,20 @@ const saveState = (_next: Partial<JourneyStorage>) => {
     lastChecklistAnswers,
   };
 
+  if (
+    (!Array.isArray(draft.generatedChecklist) || draft.generatedChecklist.length === 0) &&
+    (stage === "checklist" || stage === "upload")
+  ) {
+    try {
+      const previous = JSON.parse(localStorage.getItem(draftKey) || "{}") as Partial<JourneyDraftStorage>;
+      if (Array.isArray(previous.generatedChecklist) && previous.generatedChecklist.length > 0) {
+        draft.generatedChecklist = previous.generatedChecklist;
+      }
+    } catch {
+      // Keep the current (possibly empty) draft if previous parse fails.
+    }
+  }
+
   localStorage.setItem(draftKey, JSON.stringify(draft));
 };
 
@@ -2209,7 +2237,14 @@ useEffect(() => {
         const resolvedAuditId = app.latest_audit_id ?? null;
         let restoredChecklistCount = 0;
         const resumeAnswers = { ...(lastChecklistAnswers || answers) };
-        const questionnaireChecklist = resolvedService ? await resolveDocuments(resolvedService, resumeAnswers) : [];
+        let questionnaireChecklist = resolvedService ? await resolveDocuments(resolvedService, resumeAnswers) : [];
+        if (questionnaireChecklist.length === 0 && resolvedService) {
+          const backendType = toBackendServiceType(resolvedService);
+          if (backendType) {
+            const rows = await fetchDocumentRequirements(backendType);
+            questionnaireChecklist = rows.map(mapRequirementToChecklistItem) as DocumentItem[];
+          }
+        }
 
         if (questionnaireChecklist.length > 0) {
           setGeneratedChecklist(questionnaireChecklist);
@@ -2322,6 +2357,25 @@ if (needsQuestionnaire) {
       active = false;
     };
   }, [resumeReference, serviceTypeProp, draftRestored, hasDraftProgress]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    if (resumeReference && !resumeHydrated) return;
+    if (stage !== "checklist" && stage !== "upload") return;
+    if (generatedChecklist.length > 0) return;
+    if (!selectedService) return;
+
+    let cancelled = false;
+    void (async () => {
+      const rebuilt = await resolveDocuments(selectedService, lastChecklistAnswers || answers);
+      if (cancelled || rebuilt.length === 0) return;
+      setGeneratedChecklist(rebuilt);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loaded, resumeReference, resumeHydrated, stage, selectedService, generatedChecklist.length]);
 
 
   useEffect(() => {
@@ -3023,23 +3077,24 @@ if (needsQuestionnaire) {
   let checklist = await resolveDocuments(service, answersForChecklist);
   const hasMeaningfulAnswers = answersHaveValues(answersForChecklist);
 
-  // Never land on "0 of 0 documents" for a new applicant: ask questions, or show the catalog list.
+  // Never land on "0 of 0 documents": rebuild from catalog, or ask questions only when catalog is empty.
+  if (checklist.length === 0) {
+    const backendType = toBackendServiceType(service);
+    if (backendType) {
+      const rows = await fetchDocumentRequirements(backendType);
+      checklist = rows.map(mapRequirementToChecklistItem) as DocumentItem[];
+    }
+  }
   if (checklist.length === 0 && !hasMeaningfulAnswers) {
     const questions = await loadQuestionsForService(service);
     if (questions.length > 0) {
       setQuestionIndex(0);
       setAnswers(emptyAnswersFromQuestions(questions));
-      setGeneratedChecklist([]);
       setStage("questions");
       setBannerMessage(
         `Answer a few questions so we can build the document list for ${labelForService(service)}.`,
       );
       return;
-    }
-    const backendType = toBackendServiceType(service);
-    if (backendType) {
-      const rows = await fetchDocumentRequirements(backendType);
-      checklist = rows.map(mapRequirementToChecklistItem) as DocumentItem[];
     }
   }
 
@@ -4256,6 +4311,55 @@ if (needsQuestionnaire) {
     }
   };
 
+  const persistSupportNotes = async (): Promise<boolean> => {
+    const note = supportNotes.trim();
+    if (!note) return true;
+
+    const appId = Number(applicationId || applicationRecord?.id || 0);
+    if (!appId) {
+      // Application may not exist yet on early stages; payment/skip paths still carry notes.
+      return true;
+    }
+
+    try {
+      await sendCustomerApplicationMessage(appId, note, { subject: "Notes to FlyOCI team" });
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to send notes to FlyOCI team.");
+      return false;
+    }
+  };
+
+  const canMessageFlyociTeam =
+    Boolean(Number(applicationId || applicationRecord?.id || 0)) &&
+    ["audit-pending", "audit-result", "processing", "completed"].includes(stage);
+
+  const sendTeamMessage = async () => {
+    const body = teamMessageDraft.trim();
+    if (!body || teamMessageSending) return;
+
+    const appId = Number(applicationId || applicationRecord?.id || 0);
+    if (!appId) {
+      toast.error("Application not found. Please refresh and try again.");
+      return;
+    }
+
+    try {
+      setTeamMessageSending(true);
+      await sendCustomerApplicationMessage(appId, body, { subject: "Message to FlyOCI team" });
+      setTeamMessageDraft("");
+      toast.success("Message sent to FlyOCI team.");
+      const ref = String(referenceNumber || applicationRecord?.reference_number || "").trim();
+      if (ref) {
+        await syncApplicationFromBackend(ref, { skipStageSync: true }).catch(() => null);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to send message.");
+    } finally {
+      setTeamMessageSending(false);
+    }
+  };
+
   const proceedToFullPayment = () => {
     if (assessmentEligibilityPending) {
       toast.error("Loading fees… please wait a moment.");
@@ -4727,6 +4831,39 @@ if (needsQuestionnaire) {
     return a.name.localeCompare(b.name);
   });
 
+  const goToChecklist = () => {
+    setReuploadOnlyFlagged(false);
+    setMessageRequestedDocIds([]);
+    setExpandedChecklistDocIds({});
+    const alreadyOnChecklist = stage === "checklist";
+    const scrollToChecklist = () => {
+      const run = () => checklistSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (alreadyOnChecklist) {
+        requestAnimationFrame(run);
+        return;
+      }
+      window.setTimeout(run, 80);
+    };
+    if (generatedChecklist.length > 0) {
+      setStage("checklist");
+      scrollToChecklist();
+      return;
+    }
+    if (selectedService) {
+      void (async () => {
+        const checklist = await resolveDocuments(selectedService, lastChecklistAnswers || answers);
+        setGeneratedChecklist(checklist);
+        setStage("checklist");
+        window.setTimeout(() => {
+          checklistSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 80);
+      })();
+      return;
+    }
+    setStage("checklist");
+    scrollToChecklist();
+  };
+
   return (
     <div className="space-y-6">
       {(pendingMiscCharges.length > 0 || (focusChargeId && miscCharges.some((c) => c.id === focusChargeId))) ? (
@@ -4883,31 +5020,6 @@ if (needsQuestionnaire) {
           {bannerMessage}
         </p>
       ) : null}
-
-      {customerMessages.length > 0 ? (
-        <div className="rounded-3xl border border-[#dce7f8] bg-[#f5f9ff] p-6 shadow-sm">
-          <h3 className="text-xl font-heading font-bold text-primary mb-4">Messages</h3>
-          <div className="space-y-3">
-            {customerMessages.map((msg, idx) => (
-              <div key={`${msg.created_at || "message"}-${idx}`} className="rounded-2xl border border-[#d9e8ff] bg-white p-4">
-                <div className="flex items-start justify-between">
-                  <div>
-                    <p className="text-sm font-semibold text-primary">{msg.subject || "Message from FlyOCI Team"}</p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      {msg.created_at ? new Date(msg.created_at).toLocaleString() : "Recently"}
-                    </p>
-                  </div>
-                  <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${msg.sender === "customer" ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-blue-50 text-blue-700 border-blue-200"}`}>
-                    {msg.sender === "customer" ? "You" : "FlyOCI Team"}
-                  </span>
-                </div>
-                <p className="mt-3 text-sm text-slate-700 leading-relaxed">{msg.message}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
 
 {stage === "service" && !resumeReference && (
   <StartOrderPanel
@@ -5113,7 +5225,7 @@ if (needsQuestionnaire) {
       )}
 
       {stage === "checklist" && (
-        <div className="rounded-3xl border border-border bg-white p-6 sm:p-7 shadow-sm">
+        <div ref={checklistSectionRef} className="scroll-mt-28 rounded-3xl border border-border bg-white p-6 sm:p-7 shadow-sm">
           <h3 className="text-2xl font-heading font-bold text-[#0F1F3D]">Your Required Documents</h3>
           <p className="mt-2 text-textMuted">
             Based on your answers, we generated a personalised checklist for {selectedServiceRecord ? selectedServiceRecord.name : "your selected service"}. Upload the required documents below after payment.
@@ -5375,12 +5487,9 @@ if (needsQuestionnaire) {
             </div>
             <div className="flex flex-wrap gap-3">
               <Button
+                type="button"
                 variant="outline"
-                onClick={() => {
-                  // Collapse expanded upload panels so the full checklist is visible again.
-                  setExpandedChecklistDocIds({});
-                  window.scrollTo({ top: 0, behavior: "smooth" });
-                }}
+                onClick={goToChecklist}
               >
                 Back to checklist
               </Button>
@@ -5409,6 +5518,8 @@ if (needsQuestionnaire) {
                     toast.error("Please accept the upload consent before continuing.");
                     return;
                   }
+                  const notesSaved = await persistSupportNotes();
+                  if (!notesSaved) return;
                   if (fullServicePaid) {
                     if (orderCartApps.length > 1) {
                       const advanced = await advanceOrderCartAfterDocs();
@@ -5838,22 +5949,9 @@ if (needsQuestionnaire) {
           </div>
 
           <div className="mt-6">
-            <Button variant="outline" onClick={() => {
-              setReuploadOnlyFlagged(false);
-              setMessageRequestedDocIds([]);
-              setExpandedChecklistDocIds({});
-              if (generatedChecklist.length > 0) {
-                setStage("checklist");
-              } else if (selectedService) {
-                void (async () => {
-                  const checklist = await resolveDocuments(selectedService, lastChecklistAnswers || answers);
-                  setGeneratedChecklist(checklist);
-                  setStage("checklist");
-                })();
-              } else {
-                setStage("checklist");
-              }
-            }}>Back to checklist</Button>
+            <Button type="button" variant="outline" onClick={goToChecklist}>
+              Back to checklist
+            </Button>
           </div>
         </div>
       )}
@@ -5870,9 +5968,13 @@ if (needsQuestionnaire) {
               Your assessment credit is valid for {AUDIT_CREDIT_VALIDITY_DAYS} days from the date of payment when you proceed with an eligible OCI service.
             </p>
           </div>
-          <div className="mt-6 flex items-center gap-3 text-sm text-textMuted">
-            <MessageSquare className="h-4 w-4 text-primary" /> Message centre available for queries.
-          </div>
+          <button
+            type="button"
+            onClick={() => setTeamChatOpen(true)}
+            className="mt-6 inline-flex items-center gap-2 text-sm font-semibold text-primary transition hover:underline"
+          >
+            <MessageSquare className="h-4 w-4" /> Open chat with FlyOCI team
+          </button>
         </div>
       )}
 
@@ -6529,35 +6631,52 @@ if (needsQuestionnaire) {
               ["submitted", "approved", "completed", "delivered", "dispatched", "collected"].includes(applicationStatusKey) ||
               Boolean(String(applicationRecord?.submission_date || "").trim()) ||
               Boolean(extractedGovRef);
-            const actionNeeded = ["correction_requested", "rejected", "reuploaded_pending_review"].includes(
-              applicationStatusKey
-            );
-            const friendlyStatus = (() => {
-              if (embassySubmitted) {
-                if (
-                  ["decision_received", "closed", "delivered"].includes(currentStageKey) ||
-                  ["approved", "completed", "delivered", "dispatched", "collected"].includes(applicationStatusKey)
-                ) {
-                  return "Decision received";
+              const actionNeeded =
+                ["correction_requested", "rejected", "reuploaded_pending_review"].includes(applicationStatusKey) ||
+                isPaidAwaitingDocuments({
+                  application_status: applicationRecord?.application_status,
+                  current_stage: applicationRecord?.current_stage,
+                  kanban_stage: applicationRecord?.kanban_stage,
+                  document_count: applicationRecord?.document_count,
+                  payment_confirmed: applicationRecord?.payment_confirmed,
+                  full_payment_status: applicationRecord?.full_payment_status,
+                  audit_fee_paid: applicationRecord?.audit_fee_paid,
+                  audit_payment_status: applicationRecord?.audit_payment_status,
+                });
+              const friendlyStatus = (() => {
+                if (embassySubmitted) {
+                  if (
+                    ["decision_received", "closed", "delivered"].includes(currentStageKey) ||
+                    ["approved", "completed", "delivered", "dispatched", "collected"].includes(applicationStatusKey)
+                  ) {
+                    return "Decision received";
+                  }
+                  return "Submitted to embassy / VFS";
                 }
-                return "Submitted to embassy / VFS";
-              }
-              if (actionNeeded) {
-                return (
-                  customerActionNeeded({
-                    application_status: applicationRecord?.application_status,
-                    current_stage: applicationRecord?.current_stage,
-                    quote_status: applicationRecord?.quote_status,
-                    pending_misc_charge_count: pendingMiscCharges.length,
-                  }) || "Action needed"
-                );
-              }
-              if (
-                ["in_preparation", "docs_received", "paid", "audit_pending"].includes(currentStageKey) ||
-                ["under_review", "paid", "processing", "audit_pending"].includes(applicationStatusKey)
-              ) {
-                return "Under review";
-              }
+                if (actionNeeded) {
+                  return (
+                    customerActionNeeded({
+                      application_status: applicationRecord?.application_status,
+                      current_stage: applicationRecord?.current_stage,
+                      kanban_stage: applicationRecord?.kanban_stage,
+                      quote_status: applicationRecord?.quote_status,
+                      pending_misc_charge_count: pendingMiscCharges.length,
+                      document_count: applicationRecord?.document_count,
+                      payment_confirmed: applicationRecord?.payment_confirmed,
+                      full_payment_status: applicationRecord?.full_payment_status,
+                      audit_fee_paid: applicationRecord?.audit_fee_paid,
+                      audit_payment_status: applicationRecord?.audit_payment_status,
+                    }) || "Action needed"
+                  );
+                }
+                if (
+                  ["in_preparation", "docs_received", "paid", "audit_pending"].includes(currentStageKey) ||
+                  ["under_review", "paid", "processing", "audit_pending"].includes(applicationStatusKey)
+                ) {
+                  return Number(applicationRecord?.document_count ?? 0) > 0
+                    ? "Under review"
+                    : "Document Upload Pending";
+                }
               const raw = applicationRecord?.current_stage || applicationRecord?.application_status || "In progress";
               return String(raw).replaceAll("_", " ");
             })();
@@ -7129,6 +7248,118 @@ if (needsQuestionnaire) {
           ) : null}
         </div>
       )}
+
+      {(canMessageFlyociTeam || customerMessages.length > 0) ? (
+        <div className="fixed top-20 right-4 z-[80] flex flex-col items-end gap-3 sm:top-24 sm:right-6">
+          <button
+            type="button"
+            onClick={() => setTeamChatOpen((open) => !open)}
+            className="relative inline-flex h-12 w-12 items-center justify-center rounded-full bg-primary text-white shadow-[0_12px_30px_rgba(15,76,129,0.35)] transition hover:scale-[1.03] hover:bg-primary/90"
+            aria-label={teamChatOpen ? "Close chat" : "Open chat with FlyOCI team"}
+            title="Chat with FlyOCI"
+          >
+            {teamChatOpen ? <X className="h-5 w-5" /> : <MessageSquare className="h-5 w-5" />}
+            {!teamChatOpen && customerMessages.length > 0 ? (
+              <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-white bg-emerald-500 px-1 text-[10px] font-bold leading-none">
+                {Math.min(customerMessages.length, 9)}
+              </span>
+            ) : null}
+          </button>
+
+          {teamChatOpen ? (
+            <div className="flex h-[min(420px,70vh)] w-[min(360px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl border border-[#dce7f8] bg-white shadow-[0_18px_50px_rgba(15,23,42,0.18)]">
+              <div className="flex items-center justify-between gap-2 border-b border-[#e8eef7] bg-primary px-3.5 py-2.5 text-white">
+                <div>
+                  <p className="text-sm font-semibold leading-none">FlyOCI chat</p>
+                  <p className="mt-1 text-[11px] text-white/75">Message our team</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTeamChatOpen(false)}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
+                  aria-label="Close chat"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 space-y-2 overflow-y-auto bg-[#f8fbff] p-3">
+                {customerMessages.length > 0 ? (
+                  [...customerMessages].reverse().map((msg, idx) => {
+                    const isYou = msg.sender === "customer";
+                    return (
+                      <div
+                        key={`${msg.created_at || "message"}-${idx}`}
+                        className={`flex ${isYou ? "justify-end" : "justify-start"}`}
+                      >
+                        <div
+                          className={`max-w-[85%] rounded-xl px-3 py-2 text-sm leading-snug ${
+                            isYou
+                              ? "bg-primary text-white"
+                              : "border border-[#d9e8ff] bg-white text-slate-700"
+                          }`}
+                        >
+                          <div
+                            className={`mb-0.5 flex items-center gap-2 text-[10px] ${
+                              isYou ? "text-white/80" : "text-slate-500"
+                            }`}
+                          >
+                            <span className="font-semibold">{isYou ? "You" : "FlyOCI"}</span>
+                            <span>
+                              {msg.created_at
+                                ? new Date(msg.created_at).toLocaleString(undefined, {
+                                    month: "short",
+                                    day: "numeric",
+                                    hour: "numeric",
+                                    minute: "2-digit",
+                                  })
+                                : ""}
+                            </span>
+                          </div>
+                          <p className="whitespace-pre-wrap">{msg.message}</p>
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <p className="px-1 py-6 text-center text-xs text-slate-500">
+                    No messages yet. Say hello to the FlyOCI team.
+                  </p>
+                )}
+              </div>
+
+              {canMessageFlyociTeam ? (
+                <div className="border-t border-[#e8eef7] bg-white p-2.5">
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      value={teamMessageDraft}
+                      onChange={(event) => setTeamMessageDraft(event.target.value)}
+                      rows={2}
+                      className="min-h-[56px] flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-primary/40"
+                      placeholder="Type a message..."
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.shiftKey) {
+                          event.preventDefault();
+                          void sendTeamMessage();
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      className="shrink-0"
+                      isLoading={teamMessageSending}
+                      disabled={teamMessageSending || !teamMessageDraft.trim()}
+                      onClick={() => void sendTeamMessage()}
+                    >
+                      Send
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

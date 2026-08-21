@@ -114,7 +114,7 @@ export function MessageCentre({ applicationId, onUploadDocumentRequest, onUnread
       setLoading(true);
       setError(null);
 
-      const response = await authenticatedFetch(`${API_BASE_URL}/applications/${applicationId}/messages`, {
+      const response = await authenticatedFetch(`${API_BASE_URL}/applications/${applicationId}/messages/`, {
         method: "GET",
       });
 
@@ -162,7 +162,7 @@ export function MessageCentre({ applicationId, onUploadDocumentRequest, onUnread
     if (!current?.unread) return;
 
     try {
-      const response = await authenticatedFetch(`${API_BASE_URL}/applications/${applicationId}/messages/${threadId}/read`, {
+      const response = await authenticatedFetch(`${API_BASE_URL}/applications/${applicationId}/messages/${threadId}/read/`, {
         method: "PATCH",
       });
       if (!response.ok) {
@@ -190,7 +190,7 @@ export function MessageCentre({ applicationId, onUploadDocumentRequest, onUnread
       setSendingReply(true);
       setReplyStatus(null);
 
-      const response = await authenticatedFetch(`${API_BASE_URL}/applications/${applicationId}/messages`, {
+      const response = await authenticatedFetch(`${API_BASE_URL}/applications/${applicationId}/messages/`, {
         method: "POST",
         body: JSON.stringify({
           thread_id: selectedThreadId,

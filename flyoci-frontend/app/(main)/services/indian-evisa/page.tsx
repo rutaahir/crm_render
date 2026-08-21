@@ -26,6 +26,8 @@ function EVisaPricingCards() {
 export default function IndianEVisaPage() {
   return (
     <ServicePageLayout
+      serviceType="evisa_1year"
+      documentServiceTypes={["evisa_1year", "evisa_5year"]}
       eyebrow="Indian e-Visa Service"
       title="Indian e-Visa, 1-Year and 5-Year Options"
       description="We handle the full e-Visa journey with accurate form support, document checks, and status guidance to reduce delays."

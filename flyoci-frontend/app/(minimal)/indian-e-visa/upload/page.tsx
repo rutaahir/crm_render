@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
-import { CheckCircle2, ChevronDown, Lock, Upload } from "lucide-react";
+import { CheckCircle2, ChevronDown, Lock, Upload, X } from "lucide-react";
 
 import { useEVisa } from "@/context/EVisaContext";
 import { Reveal } from "@/components/Reveal";
@@ -374,27 +374,39 @@ export default function UploadPage() {
     setFilesByCode((prev) => ({ ...prev, [item.id]: file }));
   };
 
-  const handleSupportingFilesChange = (files: File[]) => {
+  const handleSupportingFilesChange = (files: File[], { replace = false }: { replace?: boolean } = {}) => {
     setUploadError("");
     setSupportingError("");
     if (!files.length) {
-      setSupportingFiles([]);
+      if (replace) setSupportingFiles([]);
       return;
     }
 
     for (const file of files) {
       if (!SUPPORTING_TYPES.has(file.type)) {
-        setSupportingFiles([]);
         setSupportingError("Supporting documents must be JPG, PNG, or PDF.");
         return;
       }
       if (file.size > SUPPORTING_MAX_BYTES) {
-        setSupportingFiles([]);
         setSupportingError(`Supporting file is too large (${formatMb(file.size)}). Maximum allowed is 5 MB.`);
         return;
       }
     }
-    setSupportingFiles(files);
+    setSupportingFiles((prev) => {
+      const next = replace ? files : [...prev, ...files];
+      const seen = new Set<string>();
+      return next.filter((file) => {
+        const key = `${file.name}:${file.size}:${file.lastModified}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    });
+  };
+
+  const removeSupportingFile = (index: number) => {
+    setSupportingError("");
+    setSupportingFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
   const validateCorrectionFile = (docTypeOrName: string, file: File): string => {
@@ -559,6 +571,9 @@ export default function UploadPage() {
         if (file) formData.append(item.id, file);
       }
       supportingFiles.forEach((file) => formData.append("supporting_documents", file));
+      if (notes.trim()) {
+        formData.append("additional_notes", notes.trim());
+      }
 
       setUploadProgress(55);
       await eVisaApi.uploadDocuments(formData);
@@ -883,21 +898,56 @@ export default function UploadPage() {
                 </div>
 
                 <div className="rounded-2xl border border-dashed border-[#dce7f8] bg-white p-5 space-y-3">
-                  <h3 className="text-base font-semibold text-[#0F1F3D]">Supporting files &amp; notes</h3>
                   <div>
-                    <label className="block font-body font-semibold text-[#334e68] text-xs mb-1.5">Supporting documents</label>
-                    <input
-                      type="file"
-                      multiple
-                      accept=".pdf,image/jpeg,image/png"
-                      onChange={(e) => handleSupportingFilesChange(Array.from(e.target.files || []))}
-                      className="block w-full font-body text-sm text-[#627d98] file:mr-3 file:py-1.5 file:px-3 file:rounded-[8px] file:border-0 file:text-xs file:font-semibold file:bg-[#eaf4ff] file:text-[#0F1F3D] hover:file:bg-[#d8e9ff]"
-                    />
+                    <h3 className="text-base font-semibold text-[#0F1F3D]">Supporting files &amp; notes</h3>
+                    <p className="mt-1 text-xs text-[#627d98]">
+                      Optional. Add extra files only if you have them — Passport and Photo above are the required uploads.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block font-body font-semibold text-[#334e68] text-xs mb-1.5">
+                      Supporting documents <span className="font-normal text-[#829AB1]">(optional)</span>
+                    </label>
                     {supportingFiles.length > 0 ? (
-                      <p className="text-[11px] text-[#166534] font-semibold mt-1.5">
-                        {supportingFiles.length} file(s) selected
-                      </p>
+                      <ul className="mb-2 space-y-1.5">
+                        {supportingFiles.map((file, index) => (
+                          <li
+                            key={`${file.name}-${file.size}-${index}`}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2"
+                          >
+                            <span className="min-w-0 truncate text-sm font-medium text-emerald-800">
+                              {file.name}
+                              <span className="ml-1.5 font-normal text-emerald-700/80">({formatMb(file.size)})</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => removeSupportingFile(index)}
+                              className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[#B42318] hover:underline"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              Remove
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
                     ) : null}
+                    <label className="relative flex cursor-pointer flex-col items-center justify-center rounded-[12px] border-2 border-dashed border-[#dce7f8] bg-[#F8FAFC] px-4 py-4 text-center hover:border-accent/50 hover:bg-white">
+                      <input
+                        type="file"
+                        multiple
+                        accept=".pdf,image/jpeg,image/png"
+                        onChange={(e) => {
+                          handleSupportingFilesChange(Array.from(e.target.files || []));
+                          e.currentTarget.value = "";
+                        }}
+                        className="sr-only"
+                      />
+                      <Upload className="mb-1.5 h-4 w-4 text-accent" />
+                      <span className="text-sm font-semibold text-[#0F1F3D]">
+                        {supportingFiles.length > 0 ? "Add more files" : "Add optional files"}
+                      </span>
+                      <span className="mt-0.5 text-[11px] text-[#627d98]">JPG, PNG, or PDF · max 5 MB each</span>
+                    </label>
                     {supportingError ? <p className="text-xs text-red-600 font-semibold mt-1.5">{supportingError}</p> : null}
                   </div>
                   <div>

@@ -35,6 +35,15 @@ export async function generateMetadata({ params }: PageProps) {
       title: `Apply Online Indian Consular Services for NRI's in ${location}`,
       description: `OCI, passport, and related Indian consular services for NRIs in ${location}. Clear fees in ${data.country.currency_code}.`,
       path: `/service/${data.country.slug}`,
+      keywords: [
+        `OCI ${location}`,
+        `Indian e-Visa ${location}`,
+        `Indian passport renewal ${location}`,
+        `apostille ${location}`,
+        `Indian consular services ${location}`,
+        `NRI services ${location}`,
+        `FlyOCI ${location}`,
+      ],
     });
   } catch {
     return buildPageMetadata({

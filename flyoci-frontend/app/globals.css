@@ -54,7 +54,8 @@ html.home-earth-fixed body {
 	--text-muted: #2f4a61;
 }
 
-html.home-earth-fixed section {
+/* Let the globe show through homepage sections only — never the footer. */
+html.home-earth-fixed main section {
 	background-color: transparent !important;
 	background-image: none !important;
 }
@@ -64,15 +65,26 @@ html.home-earth-fixed h2,
 html.home-earth-fixed h3,
 html.home-earth-fixed h4 {
 	color: #071422;
-	text-shadow:
-		0 1px 0 rgba(255, 255, 255, 0.95),
-		0 6px 22px rgba(255, 255, 255, 0.9);
+	text-shadow: none;
 }
 
 html.home-earth-fixed h1 span,
 html.home-earth-fixed h2 span {
 	color: #071422;
-	text-shadow: 0 1px 12px rgba(255, 255, 255, 0.75);
+	text-shadow: none;
+}
+
+html.home-earth-fixed footer {
+	background-color: #0a1628 !important;
+	background-image: none !important;
+}
+
+html.home-earth-fixed footer h1,
+html.home-earth-fixed footer h2,
+html.home-earth-fixed footer h3,
+html.home-earth-fixed footer h4 {
+	color: #ffffff !important;
+	text-shadow: none !important;
 }
 
 html.home-earth-fixed .text-primary,

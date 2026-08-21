@@ -7,6 +7,7 @@ import { useAuth } from "@/context/AuthContext";
 import { authenticatedFetch } from "@/lib/api";
 import { API_BASE_URL } from "@/lib/config";
 import { eVisaApi } from "@/lib/api-client";
+import { isPaidAwaitingDocuments } from "@/lib/case-action";
 
 type DashboardApplication = {
   id: number;
@@ -27,6 +28,10 @@ type DashboardApplication = {
   email_confirmed?: boolean;
   payment_confirmed?: boolean;
   consent_captured?: boolean;
+  kanban_stage?: string | null;
+  document_count?: number | null;
+  full_payment_status?: string | null;
+  current_stage?: string | null;
 };
 
 function extractGovernmentReference(notes: string | null | undefined): string {
@@ -63,19 +68,25 @@ export default function DashboardApplicationsPage() {
   const [openingReference, setOpeningReference] = useState<string | null>(null);
   const appsCacheKey = user?.email ? `${APPS_CACHE_KEY_PREFIX}${user.email}` : APPS_CACHE_KEY_PREFIX;
 
-  const statusLabel = (value: string) =>
-    value
+  const statusLabel = (app: DashboardApplication) => {
+    if (isPaidAwaitingDocuments(app)) return "Document Upload Pending";
+    return String(app.application_status || "")
       .replace(/_/g, " ")
       .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  };
 
-  const statusTone = (value: string) => {
-    switch ((value || "").toLowerCase()) {
+  const statusTone = (app: DashboardApplication) => {
+    const value = isPaidAwaitingDocuments(app)
+      ? "document_upload_pending"
+      : (app.application_status || "").toLowerCase();
+    switch (value) {
       case "approved":
       case "completed":
         return "bg-emerald-50 text-emerald-700 border-emerald-200";
       case "rejected":
         return "bg-rose-50 text-rose-700 border-rose-200";
       case "under_review":
+      case "document_upload_pending":
         return "bg-amber-50 text-amber-700 border-amber-200";
       case "submitted":
         return "bg-indigo-50 text-indigo-700 border-indigo-200";
@@ -277,8 +288,8 @@ export default function DashboardApplicationsPage() {
                         ) : null}
                         <p className="text-sm text-slate-600">{app.service_name || "e-Visa Service"}</p>
                       </div>
-                      <span className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold border whitespace-nowrap ${statusTone(app.application_status)}`}>
-                        {statusLabel(app.application_status)}
+                      <span className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold border whitespace-nowrap ${statusTone(app)}`}>
+                        {statusLabel(app)}
                       </span>
                     </div>
 

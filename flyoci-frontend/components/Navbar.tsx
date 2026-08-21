@@ -10,7 +10,7 @@ import { Button } from "./ui/Button";
 import Image from "next/image";
 import { useAuth } from "@/context/AuthContext";
 import { usePublicPricing } from "@/hooks/usePublicPricing";
-import { startHrefForServiceType } from "@/lib/public-pricing";
+import { hrefForServiceType } from "@/lib/public-pricing";
 import { groupServicesByCategory, splitPrimaryAndOtherServiceGroups } from "@/lib/service-categories";
 
 const baseNavLinks = [
@@ -409,7 +409,7 @@ export function Navbar() {
                                 {group.services.map((service) => (
                                   <Link
                                     key={String(service.id)}
-                                    href={startHrefForServiceType(service.serviceType)}
+                                    href={hrefForServiceType(service.serviceType)}
                                     className="block py-1.5 text-[15px] font-medium text-[#334e68] hover:text-primary"
                                   >
                                     {service.name}
@@ -430,7 +430,7 @@ export function Navbar() {
                                 {group.services.map((service) => (
                                   <Link
                                     key={String(service.id)}
-                                    href={startHrefForServiceType(service.serviceType)}
+                                    href={hrefForServiceType(service.serviceType)}
                                     className="block py-1.5 text-center text-[15px] font-medium text-[#334e68] hover:text-primary"
                                   >
                                     {service.name}
@@ -533,7 +533,7 @@ export function Navbar() {
                                   {group.services.map((service) => (
                                     <li key={String(service.id)}>
                                       <Link
-                                        href={startHrefForServiceType(service.serviceType)}
+                                        href={hrefForServiceType(service.serviceType)}
                                         className="block rounded-lg px-2 py-2.5 text-[15px] font-medium leading-snug text-[#102a43] transition-colors hover:bg-[#f4f8ff] hover:text-[#1c69dd]"
                                         onClick={() => setActiveDropdown(false)}
                                       >
@@ -560,7 +560,7 @@ export function Navbar() {
                                 {group.services.map((service) => (
                                   <li key={String(service.id)} className="w-full">
                                     <Link
-                                      href={startHrefForServiceType(service.serviceType)}
+                                      href={hrefForServiceType(service.serviceType)}
                                       className="block w-full rounded-lg px-2 py-2.5 text-left text-[15px] font-medium leading-snug text-[#102a43] transition-colors hover:bg-[#f4f8ff] hover:text-[#1c69dd]"
                                       onClick={() => setActiveDropdown(false)}
                                     >

@@ -4,41 +4,72 @@ import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { Mail, MapPin, Phone } from "lucide-react";
-import { getHubCountries, getPublicSupportEmail, type HubCountrySummary } from "@/lib/api";
-import {
-  SUPPORT_EMAIL as DEFAULT_SUPPORT_EMAIL,
-  SUPPORT_PHONE_DISPLAY,
-  SUPPORT_PHONE_TEL_HREF,
-} from "@/lib/contact";
+import { Facebook, Instagram, Linkedin, Twitter, Youtube } from "lucide-react";
+import { getHubCountries, type HubCountrySummary } from "@/lib/api";
+import { usePublicPricing } from "@/hooks/usePublicPricing";
+import { groupServicesByCategory } from "@/lib/service-categories";
 import { HUB_COUNTRIES_FALLBACK } from "@/lib/location-hub";
 
-const links = {
-  services: [
-    { name: "New OCI Card", href: "/services/new-oci" },
-    { name: "OCI Renewal", href: "/services/oci-renewal" },
-    { name: "OCI Update", href: "/services/oci-update" },
-    { name: "Indian e-Visa", href: "/dashboard/document-audit?start=1&service=evisa_1year" },
-    { name: "Passport Renewal", href: "/services/passport-renewal" },
-    { name: "Apostille", href: "/apostille-services" },
-  ],
-  company: [
-    { name: "About", href: "/about" },
-    { name: "How It Works", href: "/how-it-works" },
-    { name: "Pricing", href: "/pricing" },
-    { name: "FAQs", href: "/faqs" },
-    { name: "Blog", href: "/blog" },
-    { name: "Contact", href: "/contact" },
-  ],
-  legal: [
-    { name: "Terms", href: "/terms-and-conditions" },
-    { name: "Privacy", href: "/privacy-policy" },
-    { name: "GDPR", href: "/gdpr-compliance" },
-    { name: "Refunds", href: "/refund-policy" },
-    { name: "Cookies", href: "/cookies" },
-    { name: "Disclaimer", href: "/disclaimer" },
-  ],
-};
+const COMPANY_LINKS = [
+  { name: "Home", href: "/" },
+  { name: "About Us", href: "/about" },
+  { name: "Contact Us", href: "/contact" },
+  { name: "Blogs", href: "/blog" },
+  { name: "FAQ's", href: "/faqs" },
+  { name: "Sitemap", href: "/sitemap.xml" },
+];
+
+const RESOURCE_LINKS = [
+  { name: "How It Works", href: "/how-it-works" },
+  { name: "Pricing", href: "/pricing" },
+  { name: "FAQs", href: "/faqs" },
+  { name: "Blog", href: "/blog" },
+  { name: "Track Application", href: "/dashboard" },
+  { name: "Apostille FAQ", href: "/apostille-faq" },
+  { name: "USA", href: "/service/usa" },
+  { name: "UK", href: "/service/uk" },
+  { name: "India", href: "/service/india" },
+];
+
+const FALLBACK_SERVICE_GROUPS: Array<{ title: string; items: { name: string; href: string }[] }> = [
+  {
+    title: "OCI Card",
+    items: [
+      { name: "OCI Card Application", href: "/services/new-oci" },
+      { name: "OCI Renewal Application", href: "/services/oci-renewal" },
+      { name: "OCI Update", href: "/services/oci-update" },
+      { name: "All OCI Services", href: "/services/oci" },
+    ],
+  },
+  {
+    title: "Passport Services",
+    items: [
+      { name: "Indian Passport Renewal", href: "/services/passport-renewal" },
+      { name: "Indian Passport Services", href: "/services/indian-passport" },
+    ],
+  },
+  {
+    title: "Indian Visa & Consular",
+    items: [
+      { name: "Indian e-Visa", href: "/services/indian-evisa" },
+      { name: "Indian Visa Services", href: "/services/indian-visa" },
+      { name: "Apostille Services", href: "/apostille-services" },
+      { name: "Marriage certificate Apostille", href: "/services/apostille-marriage" },
+      { name: "Birth certificate Apostille", href: "/services/apostille-birth" },
+      { name: "Death certificate Apostille", href: "/services/apostille-death" },
+      { name: "PAN Card", href: "/services/pan-card" },
+      { name: "Other Services", href: "/services/others" },
+    ],
+  },
+];
+
+const SOCIAL_LINKS = [
+  { name: "Instagram", href: "https://www.instagram.com/flyoci", Icon: Instagram },
+  { name: "LinkedIn", href: "https://www.linkedin.com/company/flyoci", Icon: Linkedin },
+  { name: "X", href: "https://x.com/flyoci", Icon: Twitter },
+  { name: "YouTube", href: "https://www.youtube.com/@flyoci", Icon: Youtube },
+  { name: "Facebook", href: "https://www.facebook.com/flyoci", Icon: Facebook },
+] as const;
 
 const FALLBACK_COUNTRIES: HubCountrySummary[] = HUB_COUNTRIES_FALLBACK.map((c, index) => ({
   id: index + 1,
@@ -53,18 +84,15 @@ const FALLBACK_COUNTRIES: HubCountrySummary[] = HUB_COUNTRIES_FALLBACK.map((c, i
   })),
 }));
 
-function FooterLink({ href, children }: { href: string; children: React.ReactNode }) {
-  const className =
-    "block py-1.5 text-[16px] font-medium text-white/65 transition-colors hover:text-white";
-
-  if (href.startsWith("http")) {
+function FooterTextLink({ href, children }: { href: string; children: React.ReactNode }) {
+  const className = "text-[13px] leading-6 text-white/80 transition-colors hover:text-white";
+  if (href.startsWith("http") || href.endsWith(".xml")) {
     return (
-      <a href={href} target="_blank" rel="noopener noreferrer" className={className}>
+      <a href={href} className={className} {...(href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {})}>
         {children}
       </a>
     );
   }
-
   return (
     <Link href={href} className={className}>
       {children}
@@ -72,148 +100,73 @@ function FooterLink({ href, children }: { href: string; children: React.ReactNod
   );
 }
 
-function LinkColumn({
-  title,
+function SectionRule({ children }: { children: React.ReactNode }) {
+  return <div className="border-t border-white/20 pt-7">{children}</div>;
+}
+
+function LinkGrid({
   items,
+  columns = "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4",
 }: {
-  title: string;
   items: { name: string; href: string }[];
+  columns?: string;
 }) {
+  if (!items.length) return null;
   return (
-    <div>
-      <h2 className="font-heading text-[15px] font-bold uppercase tracking-[0.12em] text-white">
-        {title}
-      </h2>
-      <div className="mt-5 space-y-0.5">
-        {items.map((link) => (
-          <FooterLink key={link.name} href={link.href}>
-            {link.name}
-          </FooterLink>
-        ))}
-      </div>
+    <div className={`grid gap-x-6 gap-y-1 ${columns}`}>
+      {items.map((item) => (
+        <FooterTextLink key={`${item.href}-${item.name}`} href={item.href}>
+          {item.name}
+        </FooterTextLink>
+      ))}
     </div>
   );
 }
 
-function CountriesBlock({ countries }: { countries: HubCountrySummary[] }) {
-  const rows = useMemo(
-    () =>
-      countries
-        .filter((c) => c.is_active !== false)
-        .slice()
-        .sort((a, b) => {
-          const ao = typeof a.display_order === "number" ? a.display_order : 999;
-          const bo = typeof b.display_order === "number" ? b.display_order : 999;
-          if (ao !== bo) return ao - bo;
-          return String(a.name).localeCompare(String(b.name));
-        }),
-    [countries],
-  );
+function sortCountries(countries: HubCountrySummary[]) {
+  return countries
+    .filter((c) => c.is_active !== false)
+    .slice()
+    .sort((a, b) => {
+      const ao = typeof a.display_order === "number" ? a.display_order : 999;
+      const bo = typeof b.display_order === "number" ? b.display_order : 999;
+      if (ao !== bo) return ao - bo;
+      return String(a.name).localeCompare(String(b.name));
+    });
+}
 
-  const [openSlug, setOpenSlug] = useState<string>("");
-
-  useEffect(() => {
-    if (!rows.length) return;
-    const firstWithCities = rows.find((c) => (c.cities || []).length > 0);
-    setOpenSlug((current) => current || firstWithCities?.slug || rows[0]?.slug || "");
-  }, [rows]);
-
-  if (!rows.length) return null;
-
-  const open = rows.find((c) => c.slug === openSlug) || rows[0];
-  const cities = (open?.cities || []).filter((city) => city.is_active !== false);
-
+function FooterShine() {
   return (
-    <div className="mt-10 border-t border-white/10 pt-8">
-      <h2 className="font-heading text-[20px] font-bold tracking-[-0.02em] text-white sm:text-[22px]">
-        Countries we serve
-      </h2>
-      <p className="mt-1.5 text-[15px] leading-relaxed text-white/55">
-        Select a country to see cities and regions.
-      </p>
-
-      <div className="mt-5 flex flex-wrap gap-2">
-        {rows.map((country) => {
-          const active = country.slug === open?.slug;
-          return (
-            <button
-              key={country.slug}
-              type="button"
-              onClick={() => setOpenSlug(country.slug)}
-              className={`rounded-full px-3.5 py-2 text-[14px] font-semibold transition ${
-                active
-                  ? "bg-white text-[#0B1B2B]"
-                  : "bg-white/10 text-white/80 hover:bg-white/16 hover:text-white"
-              }`}
-            >
-              {country.name}
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="mt-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="font-heading text-[17px] font-bold text-white">{open?.name}</p>
-          <Link
-            href={`/service/${open!.slug}`}
-            className="text-[14px] font-semibold text-[#7EC4FF] transition hover:text-white"
-          >
-            View hub →
-          </Link>
-        </div>
-        {cities.length > 0 ? (
-          <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5">
-            {cities.map((city) => (
-              <Link
-                key={city.slug}
-                href={`/service/${open!.slug}/${city.slug}`}
-                className="text-[15px] font-medium text-white/60 transition hover:text-white"
-              >
-                {city.name}
-              </Link>
-            ))}
-          </div>
-        ) : (
-          <p className="mt-2 text-[14px] text-white/45">Country-wide support available.</p>
-        )}
-      </div>
+    <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
+      <div
+        className="absolute -right-1/4 -top-1/3 h-[140%] w-[80%] rotate-[-28deg]"
+        style={{
+          background:
+            "linear-gradient(90deg, transparent 0%, rgba(180,210,255,0.10) 38%, rgba(255,255,255,0.22) 50%, rgba(180,210,255,0.08) 62%, transparent 100%)",
+        }}
+      />
     </div>
   );
 }
 
 export function Footer({ compact = false }: { compact?: boolean }) {
   const pathname = usePathname() || "";
-  // Auth pages are full-bleed login/signup — no site footer.
   if (pathname.startsWith("/auth")) {
     return null;
   }
+
   const isDashboard = pathname.startsWith("/dashboard");
   const useCompact = compact || isDashboard;
-  const [countries, setCountries] = useState<HubCountrySummary[]>([]);
-  const [supportEmail, setSupportEmail] = useState(DEFAULT_SUPPORT_EMAIL);
-
-  useEffect(() => {
-    let cancelled = false;
-    getPublicSupportEmail()
-      .then((email) => {
-        if (!cancelled && email) setSupportEmail(email);
-      })
-      .catch(() => {
-        if (!cancelled) setSupportEmail(DEFAULT_SUPPORT_EMAIL);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const { services } = usePublicPricing();
+  const [countries, setCountries] = useState<HubCountrySummary[]>(FALLBACK_COUNTRIES);
 
   useEffect(() => {
     if (useCompact) return;
     let cancelled = false;
     getHubCountries()
       .then((rows) => {
-        if (!cancelled && rows.length) setCountries(rows);
-        else if (!cancelled) setCountries(FALLBACK_COUNTRIES);
+        if (cancelled) return;
+        setCountries(rows.length ? rows : FALLBACK_COUNTRIES);
       })
       .catch(() => {
         if (!cancelled) setCountries(FALLBACK_COUNTRIES);
@@ -223,78 +176,186 @@ export function Footer({ compact = false }: { compact?: boolean }) {
     };
   }, [useCompact]);
 
-  return (
-    <footer className="relative z-10 bg-[#0B1B2B] text-white">
-      <div className={`w-full px-5 sm:px-8 lg:px-10 xl:px-12 ${useCompact ? "py-6 sm:py-7" : "py-10 sm:py-12"}`}>
-        <div className={`grid gap-6 sm:grid-cols-2 lg:grid-cols-4 ${useCompact ? "lg:gap-6" : "lg:gap-8 gap-8"}`}>
-          <div className="sm:col-span-2 lg:col-span-1">
-            <Link href="/" className="inline-flex rounded-md bg-white px-2.5 py-2">
-              <Image
-                src="/logo.png"
-                alt="FlyOCI"
-                width={140}
-                height={60}
-                className={useCompact ? "h-9 w-auto" : "h-11 w-auto"}
-                priority
-              />
-            </Link>
-            {!useCompact ? (
-              <>
-                <p className="mt-5 font-heading text-[24px] font-bold leading-tight tracking-[-0.03em] text-white sm:text-[28px]">
-                  Clear documents.
-                  <br />
-                  Confident applications.
-                </p>
-                <p className="mt-3 text-[15px] leading-relaxed text-white/55 lg:pr-4">
-                  Independent OCI, e-Visa, passport and apostille support for families and professionals.
-                </p>
-              </>
-            ) : (
-              <p className="mt-3 text-[14px] leading-relaxed text-white/55">
-                Independent OCI, e-Visa, passport and apostille support.
-              </p>
-            )}
+  const serviceGroups = useMemo(() => {
+    const grouped = groupServicesByCategory(services).filter((group) => group.services.length > 0);
+    if (!grouped.length) return FALLBACK_SERVICE_GROUPS;
+    return grouped.map((group) => ({
+      title: group.title,
+      items: group.services.map((service) => ({
+        name: service.name,
+        href: service.href || group.href,
+      })),
+    }));
+  }, [services]);
 
-            <div className={`space-y-2.5 ${useCompact ? "mt-4" : "mt-6"}`}>
-              <a
-                href={`mailto:${supportEmail}`}
-                className="flex items-center gap-3 text-[15px] font-medium text-white/80 transition hover:text-white"
-              >
-                <Mail className="h-5 w-5 shrink-0 text-[#7EC4FF]" />
-                {supportEmail}
-              </a>
-              <a
-                href={SUPPORT_PHONE_TEL_HREF}
-                className="flex items-center gap-3 text-[15px] font-medium text-white/80 transition hover:text-white"
-              >
-                <Phone className="h-5 w-5 shrink-0 text-[#7EC4FF]" />
-                {SUPPORT_PHONE_DISPLAY}
-              </a>
-              {!useCompact ? (
-                <p className="flex items-center gap-3 text-[15px] font-medium text-white/55">
-                  <MapPin className="h-5 w-5 shrink-0 text-[#7EC4FF]" />
-                  UK · US · Global Indians
-                </p>
-              ) : null}
+  const countryRows = useMemo(() => sortCountries(countries), [countries]);
+  const cityGroups = useMemo(
+    () =>
+      countryRows
+        .map((country) => ({
+          ...country,
+          cities: (country.cities || []).filter((city) => city.is_active !== false),
+        }))
+        .filter((country) => country.cities.length > 0),
+    [countryRows],
+  );
+
+  if (useCompact) {
+    return (
+      <footer className="relative z-10 isolate overflow-hidden bg-[#0A1628] text-white">
+        <FooterShine />
+        <div className="relative px-5 py-6 sm:px-8">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <Link href="/" className="inline-flex rounded-md bg-white px-2 py-1.5">
+              <Image src="/logo.png" alt="FlyOCI" width={120} height={48} className="h-8 w-auto" />
+            </Link>
+            <div className="flex flex-wrap gap-x-5 gap-y-1">
+              {COMPANY_LINKS.slice(0, 5).map((link) => (
+                <FooterTextLink key={link.href} href={link.href}>
+                  {link.name}
+                </FooterTextLink>
+              ))}
             </div>
           </div>
-
-          <LinkColumn title="Services" items={links.services} />
-          <LinkColumn title="Company" items={links.company} />
-          <LinkColumn title="Legal" items={links.legal} />
+          <p className="mt-4 text-[12px] leading-relaxed text-white/50">
+            FlyOCI is an independent private consultancy — not affiliated with the Government of India. © {new Date().getFullYear()} FlyOCI.
+          </p>
         </div>
+      </footer>
+    );
+  }
 
-        {!useCompact ? <CountriesBlock countries={countries} /> : null}
+  return (
+    <footer className="relative z-10 isolate overflow-hidden bg-[#0A1628] text-white">
+      <FooterShine />
+      <div className="relative mx-auto w-full max-w-[1440px] px-5 py-12 sm:px-8 lg:px-10 xl:px-12">
+        <div className="grid gap-10 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-14 xl:grid-cols-[240px_minmax(0,1fr)]">
+          <aside className="space-y-8 lg:pt-1">
+            <div>
+              <Link href="/" className="inline-flex rounded-md bg-white px-2.5 py-2">
+                <Image src="/logo.png" alt="FlyOCI" width={140} height={60} className="h-10 w-auto" priority />
+              </Link>
+              <p className="mt-5 text-[13px] leading-relaxed text-white/70">
+                FlyOCI is your one-stop solution for OCI Card Application &amp; Indian Consular Services for NRIs.
+              </p>
+            </div>
 
-        <div className={`border-t border-white/10 ${useCompact ? "mt-6 pt-4" : "mt-10 pt-5"}`}>
-          <p className="text-[13px] leading-relaxed text-white/45">
-            {useCompact
-              ? "FlyOCI is an independent private service provider — not affiliated with government authorities."
-              : "FlyOCI is an independent private service provider. We are not affiliated with the Government of India, VFS Global, embassies or consulates. Government fees are paid separately to the respective authorities."}
-          </p>
-          <p className="mt-3 text-[13px] font-medium text-white/50">
-            © 2026 FlyOCI. All rights reserved.
-          </p>
+            <div>
+              <h2 className="text-[15px] font-semibold text-white">Follow us</h2>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {SOCIAL_LINKS.map(({ name, href, Icon }) => (
+                  <a
+                    key={name}
+                    href={href}
+                    target="_blank"
+                    rel="me noopener noreferrer"
+                    aria-label={name}
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-[6px] bg-[#1C69DD] text-white transition hover:bg-[#1558c0]"
+                  >
+                    <Icon className="h-4 w-4" />
+                  </a>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <h2 className="text-[15px] font-semibold text-white">Company</h2>
+              <nav className="mt-3 flex flex-col gap-1.5">
+                {COMPANY_LINKS.map((link) => (
+                  <FooterTextLink key={link.href} href={link.href}>
+                    {link.name}
+                  </FooterTextLink>
+                ))}
+              </nav>
+            </div>
+          </aside>
+
+          <div className="min-w-0 space-y-7">
+            <section>
+              <h2 className="text-[17px] font-bold text-white">Services</h2>
+              <div className="mt-5 space-y-6">
+                {serviceGroups.map((group) => (
+                  <div key={group.title}>
+                    <h3 className="mb-2.5 text-[13px] font-semibold text-white">{group.title}</h3>
+                    <LinkGrid items={group.items} />
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <SectionRule>
+              <h2 className="text-[17px] font-bold text-white">Resources</h2>
+              <div className="mt-4">
+                <LinkGrid items={RESOURCE_LINKS} />
+              </div>
+            </SectionRule>
+
+            {countryRows.length > 0 ? (
+              <SectionRule>
+                <h2 className="text-[17px] font-bold text-white">Countries We Serve</h2>
+                <div className="mt-4">
+                  <LinkGrid
+                    columns="grid-cols-2 sm:grid-cols-3 lg:grid-cols-5"
+                    items={countryRows.map((country) => ({
+                      name: country.name,
+                      href: `/service/${country.slug}`,
+                    }))}
+                  />
+                </div>
+              </SectionRule>
+            ) : null}
+
+            {cityGroups.length > 0 ? (
+              <SectionRule>
+                <h2 className="text-[17px] font-bold text-white">Cities We Serve</h2>
+                <div className="mt-5 space-y-0">
+                  {cityGroups.map((country) => (
+                    <div key={country.slug} className="border-t border-white/15 py-5 first:border-t-0 first:pt-0">
+                      <h3 className="mb-3 text-[13px] font-semibold text-white">{country.name}</h3>
+                      <LinkGrid
+                        columns="grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5"
+                        items={country.cities.map((city) => ({
+                          name: city.name,
+                          href: `/service/${country.slug}/${city.slug}`,
+                        }))}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </SectionRule>
+            ) : null}
+
+            <SectionRule>
+              <p className="text-[13px] leading-relaxed text-white/75">
+                FlyOCI is your one-stop solution for OCI, Indian e-Visa, apostille and Indian passport support. You can
+                count on us for a new OCI application, OCI renewal or update, Indian e-Visa filing, apostille legalisation,
+                or Indian passport renewal assistance.
+              </p>
+              <p className="mt-4 text-[12px] leading-relaxed text-white/55">
+                FlyOCI is a private consultancy not affiliated with the Indian government. We do not issue or facilitate
+                the issuance of passports or OCI cards. Services are limited to document assistance only. Government fees
+                are paid separately to the respective authorities.
+              </p>
+              <div className="mt-5 flex flex-wrap gap-x-5 gap-y-1 text-[12px] text-white/50">
+                <Link href="/terms-and-conditions" className="hover:text-white">
+                  Terms
+                </Link>
+                <Link href="/privacy-policy" className="hover:text-white">
+                  Privacy
+                </Link>
+                <Link href="/refund-policy" className="hover:text-white">
+                  Refunds
+                </Link>
+                <Link href="/disclaimer" className="hover:text-white">
+                  Disclaimer
+                </Link>
+                <Link href="/cookies" className="hover:text-white">
+                  Cookies
+                </Link>
+                <span>© {new Date().getFullYear()} FlyOCI. All rights reserved.</span>
+              </div>
+            </SectionRule>
+          </div>
         </div>
       </div>
     </footer>

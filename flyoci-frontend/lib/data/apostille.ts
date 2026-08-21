@@ -5,6 +5,27 @@ export const apostilleTrustBadges = [
   "Trackable application status",
 ];
 
+export const apostilleParticularServices = [
+  {
+    serviceType: "apostille_marriage",
+    name: "Marriage certificate",
+    href: "/services/apostille-marriage",
+    text: "Legalise a marriage certificate for OCI, visa or overseas use.",
+  },
+  {
+    serviceType: "apostille_birth",
+    name: "Birth certificate",
+    href: "/services/apostille-birth",
+    text: "Apostille a birth certificate for children, OCI or dependent files.",
+  },
+  {
+    serviceType: "apostille_death",
+    name: "Death certificate",
+    href: "/services/apostille-death",
+    text: "Apostille a death certificate for legal and overseas paperwork.",
+  },
+];
+
 export const apostilleReasons = [
   {
     title: "OCI Applications",

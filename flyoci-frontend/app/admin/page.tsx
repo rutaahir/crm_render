@@ -59,7 +59,7 @@ import {
   getAdminDashboardOverview,
   getStaffPerformanceBadge,
   hasFlyOciConsoleAccess,
-  isMeaningfulCompletedTask,
+  collapseCompletedTasksByCase,
   isStaffOwnRevenueDashboard,
   listAdminApplications,
   listAdminTasks,
@@ -487,7 +487,7 @@ export default function ConsoleDashboard() {
         shouldLoadTasks
           ? listAdminTasks({ limit: 500 })
           : isStaffConsoleRole && adminUser?.id
-            ? listAdminTasks({ limit: 100, assignedStaffId: adminUser.id })
+            ? listAdminTasks({ limit: 100, assignedStaffId: adminUser.id, view: "my_cases" })
             : Promise.resolve([] as AdminTaskItem[]),
         shouldLoadAlerts
           ? getAdminAlerts().catch(() => ({ alerts: [] as AdminAlert[], notifications: [], summary: { open: 0, acknowledged: 0, critical: 0 } }))
@@ -715,9 +715,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
     const pending = myTasks.filter((task) =>
       pendingTaskStatuses.has(String(task.status || "").toLowerCase()),
     );
-    const completed = myTasks.filter(
-      (task) => isMeaningfulCompletedTask(task) && staffIdsMatch(task.assigned_staff, adminUser?.id),
-    );
+    const completed = collapseCompletedTasksByCase(myTasks, adminUser?.id);
 
     const completionTs = (task: AdminTaskItem) => {
       const raw = task.completed_at || task.updated_at || task.created_at;

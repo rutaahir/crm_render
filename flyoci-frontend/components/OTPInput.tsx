@@ -12,18 +12,20 @@ export function OTPInput({ onComplete, error, success }: OTPInputProps) {
   const [digits, setDigits] = useState(["", "", "", "", "", ""]);
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
   const lastSubmittedOtpRef = useRef<string>("");
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
 
   useEffect(() => {
     const otp = digits.join("");
     const isComplete = digits.every((d) => d !== "") && otp.length === 6;
     if (isComplete && otp !== lastSubmittedOtpRef.current) {
       lastSubmittedOtpRef.current = otp;
-      onComplete(otp);
+      onCompleteRef.current(otp);
     }
     if (!isComplete) {
       lastSubmittedOtpRef.current = "";
     }
-  }, [digits, onComplete]);
+  }, [digits]);
 
   const handleChange = (index: number, val: string) => {
     if (val.length > 1) return; // Prevent multiple chars

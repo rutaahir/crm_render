@@ -4,6 +4,7 @@
 
 import { API_BASE_URL, API_ENDPOINTS } from "@/lib/config";
 import {
+  checklistFallbackType,
   mapRequirementToChecklistItem,
   toBackendServiceType,
   type ChecklistDocumentItem,
@@ -204,9 +205,20 @@ export async function resolveServiceChecklist(
     const questions = Array.isArray(data.questions) ? data.questions : [];
     const requirements = Array.isArray(data.requirements) ? data.requirements : [];
     const checklist = requirements.map(mapRequirementToChecklistItem);
+    if (checklist.length) {
+      return { questions, requirements, checklist };
+    }
+    const fallback = checklistFallbackType(key);
+    if (fallback && fallback !== key) {
+      return resolveServiceChecklist(fallback, answers);
+    }
     return { questions, requirements, checklist };
   } catch (error) {
     console.warn("[questionnaire] Failed to resolve checklist for", key, error);
+    const fallback = checklistFallbackType(key);
+    if (fallback && fallback !== key) {
+      return resolveServiceChecklist(fallback, answers);
+    }
     return { questions: [], requirements: [], checklist: [] };
   }
 }

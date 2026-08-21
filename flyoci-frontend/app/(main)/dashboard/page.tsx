@@ -9,7 +9,7 @@ import { authenticatedFetch } from "@/lib/api";
 import { API_BASE_URL } from "@/lib/config";
 import { PageLoader } from "@/components/ui/PageLoader";
 import { ConfirmDialog } from "@/components/console/ConfirmDialog";
-import { customerActionNeeded } from "@/lib/case-action";
+import { customerActionNeeded, isPaidAwaitingDocuments } from "@/lib/case-action";
 
 type DashboardApplication = {
   id: number;
@@ -36,6 +36,8 @@ type DashboardApplication = {
   payment_confirmed?: boolean;
   pending_misc_charge_count?: number;
   audit_result?: string | null;
+  kanban_stage?: string | null;
+  document_count?: number | null;
 };
 
 function canDeleteDraftApplication(app: DashboardApplication): boolean {
@@ -203,7 +205,7 @@ function hasPendingMiscCharge(app: DashboardApplication): boolean {
 }
 
 function appStatusBucket(app: DashboardApplication): Exclude<StatusFilter, "all"> {
-  if (hasPendingMiscCharge(app)) return "action";
+  if (hasPendingMiscCharge(app) || isPaidAwaitingDocuments(app)) return "action";
   return statusBucket(app.application_status);
 }
 
@@ -216,6 +218,8 @@ function isApplicationPaid(app: DashboardApplication): boolean {
   if (String(app.full_payment_status || "").toLowerCase() === "paid") return true;
   if (String(app.quote_status || "").toUpperCase() === "PAID") return true;
   if (String(app.application_status || "").toLowerCase() === "paid") return true;
+  if (app.audit_fee_paid) return true;
+  if (String(app.audit_payment_status || "").toLowerCase() === "paid") return true;
   return false;
 }
 
@@ -239,6 +243,7 @@ function progressStatusLabel(app: DashboardApplication): string {
   if (["correction_requested", "reuploaded_pending_review"].includes(status)) {
     return customerActionNeeded(app) || "Action needed";
   }
+  if (isPaidAwaitingDocuments(app)) return "Document Upload Pending";
   if (status.includes("reject")) return "Rejected";
   if (status.includes("closed") || status.includes("cancel")) return "Closed";
 
@@ -252,11 +257,12 @@ function progressStatusLabel(app: DashboardApplication): string {
     return "Submitted";
   }
 
+  const hasDocs = Number(app.document_count ?? 0) > 0;
   if (
     ["under_review", "paid", "processing", "audit_pending"].includes(status) ||
     ["in_preparation", "docs_received", "paid", "audit_pending"].includes(stage)
   ) {
-    return "Under Review";
+    return hasDocs ? "Under Review" : "Document Upload Pending";
   }
 
   if (status === "draft" || stage === "draft" || stage === "registered") return "Draft";

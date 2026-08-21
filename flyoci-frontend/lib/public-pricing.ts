@@ -201,6 +201,78 @@ export const FALLBACK_PRICING_SERVICES: PublicPricingService[] = [
     processing_time_days: 7,
     is_active: true,
   },
+  {
+    id: -9,
+    service_name: "Marriage certificate Apostille",
+    description: "Apostille for marriage certificates used in India and overseas",
+    base_fee: "45.00",
+    government_fee: "0.00",
+    total_fee: "45.00",
+    service_type: "apostille_marriage",
+    category: "apostille",
+    processing_time_days: 7,
+    is_active: true,
+  },
+  {
+    id: -10,
+    service_name: "Birth certificate Apostille",
+    description: "Apostille for birth certificates used in OCI, visa and overseas filings",
+    base_fee: "45.00",
+    government_fee: "0.00",
+    total_fee: "45.00",
+    service_type: "apostille_birth",
+    category: "apostille",
+    processing_time_days: 7,
+    is_active: true,
+  },
+  {
+    id: -11,
+    service_name: "Death certificate Apostille",
+    description: "Apostille for death certificates used in legal and overseas processes",
+    base_fee: "45.00",
+    government_fee: "0.00",
+    total_fee: "45.00",
+    service_type: "apostille_death",
+    category: "apostille",
+    processing_time_days: 7,
+    is_active: true,
+  },
+  {
+    id: -12,
+    service_name: "UK passport renewal",
+    description: "Guidance for UK passport renewal alongside India documentation",
+    base_fee: "0.00",
+    government_fee: "0.00",
+    total_fee: "0.00",
+    service_type: "uk_passport_renewal",
+    category: "other",
+    processing_time_days: null,
+    is_active: true,
+  },
+  {
+    id: -13,
+    service_name: "Morocco or Turkey e-Visa",
+    description: "e-Visa support for Morocco or Turkey travel",
+    base_fee: "0.00",
+    government_fee: "0.00",
+    total_fee: "0.00",
+    service_type: "morocco_turkey_evisa",
+    category: "other",
+    processing_time_days: null,
+    is_active: true,
+  },
+  {
+    id: -14,
+    service_name: "PAN card service",
+    description: "PAN card application support as a standalone service",
+    base_fee: "0.00",
+    government_fee: "0.00",
+    total_fee: "0.00",
+    service_type: "pan_card",
+    category: "other",
+    processing_time_days: null,
+    is_active: true,
+  },
 ];
 
 const DETAIL_NOTES: Partial<Record<ServiceTypeCode, string[]>> = {
@@ -215,6 +287,12 @@ const DETAIL_NOTES: Partial<Record<ServiceTypeCode, string[]>> = {
   evisa_5year: ["Government fee included in total", "Assessment credit does not apply"],
   passport_renewal: ["Fixed service fee at checkout", "Category and courier options available"],
   apostille: ["Catalog service fee at checkout", "Optional early assessment when offered"],
+  apostille_marriage: ["Marriage certificate legalisation", "Same guided FlyOCI journey"],
+  apostille_birth: ["Birth certificate legalisation", "Useful for OCI and visa files"],
+  apostille_death: ["Death certificate legalisation", "Clear document checklist"],
+  uk_passport_renewal: ["UK passport guidance", "Same support process"],
+  morocco_turkey_evisa: ["Morocco or Turkey e-Visa help", "Form and photo checks"],
+  pan_card: ["PAN card application support", "Document checklist and guidance"],
 };
 
 export function toNumber(value: string | number | null | undefined): number {
@@ -328,26 +406,90 @@ function resolveCategoryName(rawName: string | undefined, category: PricingCateg
   return CATEGORY_LABELS[category] || category.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+/** Category listing URLs under /services — never reuse these as a product landing slug. */
+const CATEGORY_LISTING_SLUGS = new Set([
+  "oci",
+  "indian-passport",
+  "indian-visa",
+  "apostille",
+  "others",
+]);
+
+/** Hand-written SEO landings that already have their own page.tsx. */
+const DEDICATED_SERVICE_LANDINGS: Record<string, string> = {
+  document_audit: "/services",
+  new_oci: "/services/new-oci",
+  first_time_oci: "/services/new-oci",
+  oci_renewal: "/services/oci-renewal",
+  oci_update: "/services/oci-update",
+  passport_renewal: "/services/passport-renewal",
+  apostille: "/apostille-services",
+  apostille_marriage: "/services/apostille-marriage",
+  apostille_birth: "/services/apostille-birth",
+  apostille_death: "/services/apostille-death",
+  uk_passport_renewal: "/services/uk-passport-renewal",
+  morocco_turkey_evisa: "/services/morocco-turkey-evisa",
+  pan_card: "/services/pan-card",
+  express_file: "/services/express-file",
+  e_oci: "/services/e-oci",
+  oci_through_spouse: "/services/oci-through-spouse",
+  oci_link_passport: "/services/oci-link-passport",
+  oci_surrender_bundle: "/services/oci-surrender-bundle",
+  passport_services: "/services/passport-services",
+  birth_reg_minor_passport: "/services/birth-reg-minor-passport",
+  surrender_indian_passport: "/services/surrender-indian-passport",
+  police_clearance: "/services/police-clearance",
+  evisa_30days: "/services/evisa-30days",
+  evisa_1year: "/services/evisa-1year",
+  evisa_5year: "/services/evisa-5year",
+  evisa_business: "/services/evisa-business",
+  evisa_medical: "/services/evisa-medical",
+};
+
+const DEDICATED_SERVICE_SLUGS = new Set(
+  Object.values(DEDICATED_SERVICE_LANDINGS)
+    .map((href) => href.match(/^\/services\/([^/?#]+)$/)?.[1] || "")
+    .filter(Boolean),
+);
+
+export function slugForServiceType(serviceType: ServiceTypeCode): string {
+  const slug = String(serviceType || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[\s_]+/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!slug) return "";
+  if (CATEGORY_LISTING_SLUGS.has(slug)) return `${slug}-service`;
+  return slug;
+}
+
+/** Public marketing URL for a catalog service — indexable, no login required. */
 export function hrefForServiceType(serviceType: ServiceTypeCode): string {
-  const key = String(serviceType || "").toLowerCase();
-  if (key === "document_audit") return "/services";
-  if (key === "apostille" || key.startsWith("apostille_")) return "/apostille-services";
-  if (key === "oci_renewal" || key === "oci_update") return "/services/oci-renewal";
-  if (key.includes("oci")) return "/services/new-oci";
-  if (
-    key.startsWith("evisa") ||
-    key === "morocco_turkey_evisa"
-  ) {
-    return "/services/indian-evisa";
-  }
-  if (
-    key.includes("passport") ||
-    key === "police_clearance" ||
-    key === "birth_reg_minor_passport"
-  ) {
-    return "/services/passport-renewal";
-  }
-  return `/dashboard/document-audit?start=1&service=${encodeURIComponent(key)}`;
+  const key = String(serviceType || "")
+    .toLowerCase()
+    .trim();
+  if (!key || key === "document_audit") return "/services";
+  const dedicated = DEDICATED_SERVICE_LANDINGS[key];
+  if (dedicated) return dedicated;
+  const slug = slugForServiceType(key);
+  return slug ? `/services/${slug}` : "/services";
+}
+
+export function publicSlugFromLandingHref(href: string): string | null {
+  const match = String(href || "").match(/^\/services\/([^/?#]+)$/);
+  const slug = match?.[1] || "";
+  if (!slug || CATEGORY_LISTING_SLUGS.has(slug) || DEDICATED_SERVICE_SLUGS.has(slug)) return null;
+  return slug;
+}
+
+export function findCatalogServiceByPublicSlug(
+  slug: string,
+  services: CatalogService[],
+): CatalogService | undefined {
+  const expected = `/services/${String(slug || "").trim().toLowerCase()}`;
+  return services.find((row) => hrefForServiceType(row.serviceType) === expected);
 }
 
 /** Start the application journey with this service already selected. */
@@ -407,7 +549,7 @@ export function mapPublicService(raw: PublicPricingService): CatalogService {
       typeof raw.category_display_order === "number" && Number.isFinite(raw.category_display_order)
         ? raw.category_display_order
         : 999,
-    href: startHrefForServiceType(serviceType),
+    href: hrefForServiceType(serviceType),
     cta: ctaForServiceType(serviceType),
     auditCreditEligible: isAuditCreditEligible(serviceType),
     isQuoteBased: isQuoteBased(serviceType, totalFee),

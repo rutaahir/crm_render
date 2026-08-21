@@ -21,6 +21,12 @@ def resolve_task_type_label(task: Any) -> str:
     description = str(getattr(task, "description", "") or "").lower()
     if "[auto_task:payment-await-docs:" in description:
         return "Document Upload Pending"
+    if "[auto_task:assessment-await-payment:" in description:
+        return "Payment pending"
+    if "audit-submitted" in description:
+        return "Assessment"
+    if "[review_task:document-review:" in description:
+        return "Document Review"
     if "[auto_task:correction-reminder:" in description:
         return "Correction Follow-up"
     if "[auto_task:correction-escalation:" in description:

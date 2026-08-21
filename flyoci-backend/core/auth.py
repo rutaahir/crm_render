@@ -59,7 +59,7 @@ class IdleTimeoutJWTAuthentication(JWTAuthentication):
 
 
 def _authenticate_staff_user(validated_token):
-    """Resolve + idle-gate a staff JWT. Admin is exempt from idle auto-logout."""
+    """Resolve + idle-gate a staff JWT. Admin and staff both use the idle timeout."""
     if validated_token.get("user_type") != "staff":
         raise AuthenticationFailed("Invalid staff token.")
 

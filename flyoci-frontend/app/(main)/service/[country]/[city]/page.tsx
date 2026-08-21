@@ -45,6 +45,16 @@ export async function generateMetadata({ params }: PageProps) {
       title: `Apply Online Indian Consular Services for NRI's in ${location}`,
       description: `Indian consular services for NRIs in ${location}, ${data.country.name}. Fees shown in ${data.country.currency_code}.`,
       path: `/service/${data.country.slug}/${data.city.slug}`,
+      keywords: [
+        `OCI ${location}`,
+        `Indian e-Visa ${location}`,
+        `Indian passport renewal ${location}`,
+        `apostille ${location}`,
+        `Indian consular services ${location}`,
+        `NRI services ${location}`,
+        `FlyOCI ${location}`,
+        `OCI ${data.country.name}`,
+      ],
     });
   } catch {
     return buildPageMetadata({

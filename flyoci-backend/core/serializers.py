@@ -1176,6 +1176,13 @@ class TaskListSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         data = super().to_representation(instance)
         data["description"] = format_task_description_for_display(data.get("description"))
+        if not getattr(instance, "assigned_staff_id", None):
+            data["assigned_staff"] = None
+            data["assigned_staff_name"] = None
+            data["assigned_staff_role"] = None
+        if not getattr(instance, "completed_by_id", None):
+            data["completed_by"] = None
+            data["completed_by_name"] = None
         return data
 
 

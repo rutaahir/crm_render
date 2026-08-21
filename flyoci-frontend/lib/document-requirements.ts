@@ -70,6 +70,7 @@ export function toBackendServiceType(serviceId: string | null | undefined): stri
     "oci-renewal": "oci_renewal",
     "oci-update": "oci_update",
     "passport-renewal": "passport_renewal",
+    "passport-services": "passport_services",
     apostille: "apostille",
     undecided: "document_audit",
     document_audit: "document_audit",
@@ -77,10 +78,24 @@ export function toBackendServiceType(serviceId: string | null | undefined): stri
     oci_renewal: "oci_renewal",
     oci_update: "oci_update",
     passport_renewal: "passport_renewal",
+    passport_services: "passport_services",
+    uk_passport_renewal: "uk_passport_renewal",
+    "uk-passport-renewal": "uk_passport_renewal",
     evisa_1year: "evisa_1year",
     evisa_5year: "evisa_5year",
   };
   return map[key] || key.replace(/-/g, "_");
+}
+
+/** When a catalog type has no docs of its own, reuse this sibling checklist. */
+const CHECKLIST_FALLBACK_TYPES: Record<string, string> = {
+  passport_services: "passport_renewal",
+  uk_passport_renewal: "passport_renewal",
+};
+
+export function checklistFallbackType(serviceType: string): string | null {
+  const key = toBackendServiceType(serviceType) || serviceType;
+  return CHECKLIST_FALLBACK_TYPES[key] || null;
 }
 
 export function normalizeAllowedFileTypes(raw: unknown): string[] {
@@ -240,11 +255,30 @@ export async function fetchDocumentRequirements(
       requirements?: DocumentRequirementRow[];
     };
     const rows = Array.isArray(data.requirements) ? data.requirements : [];
+    if (rows.length) {
+      cache.set(key, { rows, fetchedAt: Date.now() });
+      return rows;
+    }
+
+    const fallback = checklistFallbackType(key);
+    if (fallback && fallback !== key) {
+      const fallbackRows = await fetchDocumentRequirements(fallback, options);
+      if (fallbackRows.length) {
+        cache.set(key, { rows: fallbackRows, fetchedAt: Date.now() });
+      }
+      return fallbackRows;
+    }
+
     cache.set(key, { rows, fetchedAt: Date.now() });
     return rows;
   } catch (error) {
     console.warn("[document-requirements] Failed to load catalog for", key, error);
-    return cached?.rows || [];
+    if (cached?.rows?.length) return cached.rows;
+    const fallback = checklistFallbackType(key);
+    if (fallback && fallback !== key) {
+      return fetchDocumentRequirements(fallback, options);
+    }
+    return [];
   }
 }
 

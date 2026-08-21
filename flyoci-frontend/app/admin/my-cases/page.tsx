@@ -31,7 +31,6 @@ import {
   formatTaskCompletionAttribution,
   getTaskEffectiveStatus,
   hasMyActiveCasesAccess,
-  isMeaningfulCompletedTask,
   isStaffOwnTaskCompletion,
   listAdminTasks,
   listOwnStaffLeave,
@@ -105,10 +104,47 @@ function isClosedTask(task: AdminTaskItem) {
 }
 
 function caseKey(task: AdminTaskItem): string {
-  if (task.application != null && task.application !== "") return `id:${task.application}`;
-  const ref = String(task.application_reference || "").trim();
+  const ref = String(task.application_reference || "").trim().toLowerCase();
   if (ref) return `ref:${ref}`;
-  return `task:${task.id}`;
+  const appId = Number(task.application);
+  if (Number.isFinite(appId) && appId > 0) return `app:${appId}`;
+  return `task:${Number(task.id) || 0}`;
+}
+
+/** Staff Completed list: one row per case. Drops uncredited auto-closes. */
+function oneCompletedRowPerCase(list: AdminTaskItem[], staffId?: number | null): AdminTaskItem[] {
+  const groups = new Map<string, AdminTaskItem[]>();
+  for (const task of list) {
+    const effective = String(task.effective_status || "").toLowerCase();
+    const status = String(task.status || "").toLowerCase();
+    if (effective !== "completed" && status !== "completed") continue;
+    if (Number(task.completed_by ?? 0) <= 0) continue;
+    const key = caseKey(task);
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(task);
+    else groups.set(key, [task]);
+  }
+  const rows: AdminTaskItem[] = [];
+  for (const bucket of groups.values()) {
+    const mine =
+      staffId != null
+        ? bucket.filter((task) => Number(task.completed_by) === Number(staffId))
+        : [];
+    const pool = (mine.length ? mine : bucket).slice().sort(
+      (a, b) =>
+        taskTimestamp(b, "completed") - taskTimestamp(a, "completed") ||
+        taskTimestamp(b, "updated") - taskTimestamp(a, "updated") ||
+        b.id - a.id,
+    );
+    rows.push(pool[0]);
+  }
+  rows.sort(
+    (a, b) =>
+      taskTimestamp(b, "completed") - taskTimestamp(a, "completed") ||
+      taskTimestamp(b, "updated") - taskTimestamp(a, "updated") ||
+      b.id - a.id,
+  );
+  return rows;
 }
 
 /** Rank open work so actionable staff tasks beat "waiting for customer". */
@@ -356,7 +392,7 @@ const SECTION_META: Record<
     icon: PauseCircle,
   },
   done: {
-    title: "Completed on your cases",
+    title: "Completed cases",
     icon: CheckCircle2,
   },
 };
@@ -451,18 +487,25 @@ function MyActiveCasesContent() {
     try {
       const now = new Date();
       const [payload, messageFeed, ownLeave] = await Promise.all([
-        listAdminTasks({ limit: 500, assignedStaffId: adminUser.id }),
+        listAdminTasks({ limit: 500, assignedStaffId: adminUser.id, view: "my_cases" }),
         getAdminInternalMessagesFeed(30),
         listOwnStaffLeave({ month: now.getMonth() + 1, year: now.getFullYear() }).catch(() => null),
       ]);
       // Strict isolation: only tasks currently assigned to this staffer.
       const ownTasks = payload.filter((task) => staffIdsMatch(task.assigned_staff, adminUser.id));
-      setTasks(ownTasks);
+      const open = dedupeTasksByCase(ownTasks.filter((task) => isPendingTask(task)));
+      const openKeys = new Set(open.map((task) => caseKey(task)));
+      const completed = oneCompletedRowPerCase(
+        ownTasks.filter((task) => !openKeys.has(caseKey(task))),
+        adminUser.id,
+      );
+      const caseRows = [...open, ...completed];
+      setTasks(caseRows);
       setInternalMessages(messageFeed);
       setPeerColleagues(ownLeave?.colleagues || []);
       setOnLeaveToday(Boolean(ownLeave?.on_leave_today));
       setTaskSelections(
-        Object.fromEntries(ownTasks.map((task) => [task.id, ""])),
+        Object.fromEntries(caseRows.map((task) => [task.id, ""])),
       );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to load your cases.");
@@ -509,22 +552,13 @@ function MyActiveCasesContent() {
     [tasks],
   );
 
-  const completedWorkTasks = useMemo(
-    () =>
-      tasks
-        .filter(
-          (task) =>
-            isMeaningfulCompletedTask(task) &&
-            staffIdsMatch(task.assigned_staff, adminUser?.id),
-        )
-        .sort(
-          (a, b) =>
-            taskTimestamp(b, "completed") - taskTimestamp(a, "completed") ||
-            taskTimestamp(b, "updated") - taskTimestamp(a, "updated") ||
-            b.id - a.id,
-        ),
-    [tasks, adminUser?.id],
-  );
+  const completedWorkTasks = useMemo(() => {
+    const openCaseKeys = new Set(openCaseTasks.map((task) => caseKey(task)));
+    return oneCompletedRowPerCase(
+      tasks.filter((task) => !openCaseKeys.has(caseKey(task))),
+      adminUser?.id,
+    );
+  }, [tasks, adminUser?.id, openCaseTasks]);
 
   const completedByYouCount = useMemo(
     () => completedWorkTasks.filter((task) => isStaffOwnTaskCompletion(task, adminUser?.id)).length,
@@ -672,14 +706,16 @@ function MyActiveCasesContent() {
     const query = searchQuery.trim().toLowerCase();
 
     if (query) {
-      const list = tasks.filter(
-        (t) =>
-          String(t.application_reference || "").toLowerCase().includes(query) ||
-          String(t.customer_name || "").toLowerCase().includes(query) ||
-          String(t.service_name || "").toLowerCase().includes(query) ||
-          String(t.task_type || "").toLowerCase().includes(query) ||
-          formatCaseStatus(t).toLowerCase().includes(query) ||
-          formatYourAction(t, adminUser?.id).toLowerCase().includes(query),
+      const list = dedupeTasksByCase(
+        tasks.filter(
+          (t) =>
+            String(t.application_reference || "").toLowerCase().includes(query) ||
+            String(t.customer_name || "").toLowerCase().includes(query) ||
+            String(t.service_name || "").toLowerCase().includes(query) ||
+            String(t.task_type || "").toLowerCase().includes(query) ||
+            formatCaseStatus(t).toLowerCase().includes(query) ||
+            formatYourAction(t, adminUser?.id).toLowerCase().includes(query),
+        ),
       );
       list.sort((a, b) => {
         if (isClosedTask(a) !== isClosedTask(b)) {
@@ -733,11 +769,11 @@ function MyActiveCasesContent() {
     for (const task of filteredOpenTasks) {
       groups[getQueueBucket(task)].push(task);
     }
-    for (const task of filteredCompletedTasks) {
+    for (const task of oneCompletedRowPerCase(filteredCompletedTasks, adminUser?.id)) {
       groups.done.push(task);
     }
     return groups;
-  }, [filteredTasks, filteredOpenTasks, filteredCompletedTasks, searchQuery]);
+  }, [filteredTasks, filteredOpenTasks, filteredCompletedTasks, searchQuery, adminUser?.id]);
 
   const openCase = (task: AdminTaskItem) => {
     if (!task.application) {
@@ -1213,7 +1249,11 @@ function MyActiveCasesContent() {
                   <tbody>
                     {sectionOrder.map((sectionKey) => {
                       const rows = groupedTasks[sectionKey];
-                      if (!rows.length) return null;
+                      const sectionRows =
+                        sectionKey === "done"
+                          ? oneCompletedRowPerCase(rows, adminUser?.id)
+                          : rows;
+                      if (!sectionRows.length) return null;
                       const meta = SECTION_META[sectionKey];
                       const Icon = meta.icon;
                       const sectionTone =
@@ -1234,7 +1274,7 @@ function MyActiveCasesContent() {
                                 <Icon className="h-3.5 w-3.5" />
                                 {meta.title}
                                 <span className="rounded-full bg-white/70 px-1.5 py-0.5 tabular-nums">
-                                  {rows.length}
+                                  {sectionRows.length}
                                 </span>
                                 <button
                                   type="button"
@@ -1255,7 +1295,7 @@ function MyActiveCasesContent() {
                               </div>
                             </td>
                           </tr>
-                          {rows.map((task) => {
+                          {sectionRows.map((task) => {
                             const status = taskStatus(task);
                             const deadline = getDeadlineInfo(task.deadline);
                             const isDone = status === "completed" || status === "cancelled";

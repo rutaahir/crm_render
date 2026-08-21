@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/Button";
 import {
   apostilleDocumentColumns,
   apostilleFaqItems,
+  apostilleParticularServices,
   apostilleReasons,
   apostilleSimpleProcess,
   apostilleTrustBadges,
@@ -58,6 +59,19 @@ export default function ApostilleServicesPage() {
                 <li className="rounded-full border border-[#c9ddff] bg-white px-3 py-1.5">Suitable for UK and Indian documents</li>
                 <li className="rounded-full border border-[#c9ddff] bg-white px-3 py-1.5">Secure handling and status tracking</li>
               </ul>
+
+              <div className="mt-6 grid gap-2 sm:grid-cols-3">
+                {apostilleParticularServices.map((item) => (
+                  <Link
+                    key={item.serviceType}
+                    href={item.href}
+                    className="rounded-xl border border-[#dce8fa] bg-[#f8fbff] px-3 py-3 text-sm font-semibold text-[#1d4d81] transition hover:border-[#1d6fd1]/40 hover:bg-white"
+                  >
+                    {item.name}
+                    <span className="mt-1 block text-xs font-medium text-[#5d7a9f]">{item.text}</span>
+                  </Link>
+                ))}
+              </div>
             </FadeInUp>
 
             <FadeInUp delay={0.1} className="rounded-2xl border border-[#d7e5f9] bg-white p-6 shadow-[0_16px_36px_rgba(20,60,106,0.12)]">
@@ -119,6 +133,49 @@ export default function ApostilleServicesPage() {
                 </div>
               </FadeInUp>
             ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="py-16 bg-white">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+          <FadeInUp>
+            <h2 className="text-3xl font-heading font-bold text-primary text-center">Choose your apostille</h2>
+            <p className="mx-auto mt-3 max-w-2xl text-center text-textMuted">
+              Open a specific certificate page, or start a general apostille if your document is not listed.
+            </p>
+          </FadeInUp>
+          <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {apostilleParticularServices.map((item) => (
+              <FadeInUp key={item.serviceType}>
+                <Link
+                  href={item.href}
+                  className="flex h-full flex-col rounded-2xl border border-[#dce8fa] bg-[#f8fbff] p-5 transition hover:border-[#1d6fd1]/40 hover:bg-white hover:shadow-[0_10px_24px_rgba(20,60,106,0.08)]"
+                >
+                  <h3 className="text-lg font-heading font-bold text-primary">{item.name}</h3>
+                  <p className="mt-2 flex-1 text-sm leading-relaxed text-textMuted">{item.text}</p>
+                  <span className="mt-4 inline-flex items-center gap-1 text-sm font-semibold text-[#1d6fd1]">
+                    View service
+                    <ArrowRight className="h-4 w-4" />
+                  </span>
+                </Link>
+              </FadeInUp>
+            ))}
+            <FadeInUp>
+              <Link
+                href={JOURNEY_HREF}
+                className="flex h-full flex-col rounded-2xl border border-[#dce8fa] bg-white p-5 transition hover:border-[#1d6fd1]/40 hover:shadow-[0_10px_24px_rgba(20,60,106,0.08)]"
+              >
+                <h3 className="text-lg font-heading font-bold text-primary">Other documents</h3>
+                <p className="mt-2 flex-1 text-sm leading-relaxed text-textMuted">
+                  Degree, affidavit, PCC, power of attorney and other documents — start the general apostille journey.
+                </p>
+                <span className="mt-4 inline-flex items-center gap-1 text-sm font-semibold text-[#1d6fd1]">
+                  Start application
+                  <ArrowRight className="h-4 w-4" />
+                </span>
+              </Link>
+            </FadeInUp>
           </div>
         </div>
       </section>
