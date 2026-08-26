@@ -7,6 +7,7 @@ import { KeyRound, Pencil, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-r
 import { useAdminAuth } from "@/context/AdminAuthContext";
 import { useAdminModuleAccess } from "@/hooks/useAdminModuleAccess";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
+import { useIsAdminEmbedded } from "@/lib/admin-embed-query";
 import { PageLoader } from "@/components/ui/PageLoader";
 import {
   createAdminRole,
@@ -33,6 +34,7 @@ function matchesQuery(haystack: string, query: string) {
 function AdminRolesPermissionsInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const isEmbedded = useIsAdminEmbedded();
   const { adminUser } = useAdminAuth();
   const { canAccess } = useAdminModuleAccess("/admin/roles");
   const ownRoleId = String(adminUser?.role || "").trim().toLowerCase();
@@ -67,6 +69,7 @@ function AdminRolesPermissionsInner() {
 
   const selectTab = (next: AccessTab) => {
     setTab(next);
+    if (isEmbedded) return;
     const qs = next === "permissions" ? "?tab=permissions" : "";
     router.replace(`/admin/roles${qs}`, { scroll: false });
   };

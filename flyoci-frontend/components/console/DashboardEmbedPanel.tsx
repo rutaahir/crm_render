@@ -44,6 +44,8 @@ const EMBEDDED_PAGES: Record<string, ComponentType> = {
   "/admin/origin-countries": lazyPage(() => import("@/app/admin/origin-countries/page")),
   "/admin/service-hubs": lazyPage(() => import("@/app/admin/service-hubs/page")),
   "/admin/email": lazyPage(() => import("@/app/admin/email/page")),
+  "/admin/misc-charges": lazyPage(() => import("@/app/admin/misc-charges/page")),
+  "/admin/all-cases": lazyPage(() => import("@/app/admin/all-cases/page")),
 };
 
 function normalizeEmbedPath(href: string): string {
@@ -52,19 +54,36 @@ function normalizeEmbedPath(href: string): string {
   return raw;
 }
 
-export function canEmbedAdminHref(href: string): boolean {
+export function isDashboardEmbedRoute(href: string): boolean {
   const path = normalizeEmbedPath(href);
+  if (path === "/admin" || path === "/admin/login" || path === "/admin/reset-password") return false;
   if (path === "/admin/workload" || path === "/admin/kanban") return true;
-  if (EMBEDDED_PAGES[path]) return true;
-  // Prefix match for report query variants etc. already covered by path-only key.
-  return Object.keys(EMBEDDED_PAGES).some((key) => path === key || path.startsWith(`${key}/`));
+  return Boolean(EMBEDDED_PAGES[path]);
+}
+
+export function canEmbedAdminHref(href: string): boolean {
+  return isDashboardEmbedRoute(href);
+}
+
+export function adminDashboardOpenHref(href: string, home = "/admin"): string {
+  const hashless = href.split("#")[0] || href;
+  if (!isDashboardEmbedRoute(hashless)) return hashless;
+  return `${home}?open=${encodeURIComponent(hashless)}`;
 }
 
 export function DashboardEmbedPanel({ href }: { href: string }) {
-  const path = normalizeEmbedPath(href);
+  let path = normalizeEmbedPath(href);
+  let embedQuery = href.includes("?") ? href.slice(href.indexOf("?") + 1) : "";
+
+  if (path === "/admin/billing") {
+    path = "/admin/revenue";
+    const params = new URLSearchParams(embedQuery);
+    if (!params.get("tab")) params.set("tab", "pending");
+    embedQuery = params.toString();
+  }
 
   if (path === "/admin/workload") {
-    const tab = new URLSearchParams(href.includes("?") ? href.slice(href.indexOf("?") + 1) : "").get("tab");
+    const tab = new URLSearchParams(embedQuery).get("tab");
     return (
       <AdminChromeIsolation>
         <WorkloadView embedded focusTab={tab} />
@@ -98,7 +117,6 @@ export function DashboardEmbedPanel({ href }: { href: string }) {
   }
 
   const Page = prefixed;
-  const embedQuery = href.includes("?") ? href.slice(href.indexOf("?") + 1) : "";
   return (
     <AdminChromeIsolation>
       <AdminEmbedQueryProvider query={embedQuery}>

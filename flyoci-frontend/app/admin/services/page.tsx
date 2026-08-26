@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { PageLoader } from "@/components/ui/PageLoader";
+import { useIsAdminEmbedded } from "@/lib/admin-embed-query";
 import AdminServicesPanel from "@/components/console/AdminServicesPanel";
 import AdminCategoriesPanel from "@/components/console/AdminCategoriesPanel";
 
@@ -11,6 +12,7 @@ type CatalogTab = "services" | "categories";
 function AdminServicesCategoriesInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const isEmbedded = useIsAdminEmbedded();
   const initialTab: CatalogTab =
     searchParams.get("tab") === "categories" ? "categories" : "services";
   const [tab, setTab] = useState<CatalogTab>(initialTab);
@@ -23,6 +25,7 @@ function AdminServicesCategoriesInner() {
 
   const selectTab = (next: CatalogTab) => {
     setTab(next);
+    if (isEmbedded) return;
     const qs = next === "categories" ? "?tab=categories" : "";
     router.replace(`/admin/services${qs}`, { scroll: false });
   };

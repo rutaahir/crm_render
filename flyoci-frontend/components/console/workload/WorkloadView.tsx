@@ -1358,6 +1358,11 @@ export function WorkloadView({
         tasks={selectedStaffTasks}
         allTasks={selectedStaffAllTasks}
         internalNotes={selectedStaffNotes}
+        staffOptions={staffKpiRows.map((row) => ({ id: row.id, name: row.name, role: String(row.role) }))}
+        onSelectStaff={(staffId) => {
+          const row = staffKpiRows.find((item) => item.id === staffId);
+          if (row) setSelectedStaff(row);
+        }}
       />
       {historyCaseRow && typeof document !== "undefined"
         ? createPortal(

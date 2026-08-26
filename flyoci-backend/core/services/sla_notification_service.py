@@ -510,6 +510,49 @@ def notify_application_stage_sla_breaches(
     if not breached_apps:
         return active_keys
 
+    case_by_ref: dict[str, dict] = {}
+    for item in breached_apps:
+        ref = str(item.get("reference_number") or item.get("file_number") or "").strip()
+        if not ref:
+            continue
+        case_by_ref[ref] = item
+
+    def _case_label(ref: str) -> str:
+        item = case_by_ref.get(ref) or {}
+        customer = str(item.get("customer_name") or "").strip()
+        if not customer:
+            app_id = item.get("application_id")
+            app = None
+            if app_id:
+                app = Application.objects.select_related("user").filter(id=app_id).first()
+            elif ref:
+                app = Application.objects.select_related("user").filter(reference_number=ref).first()
+            customer = _customer_name(app) if app else ""
+            if customer and ref in case_by_ref:
+                case_by_ref[ref]["customer_name"] = customer
+        return f"{customer} ({ref})" if customer else f"File {ref}"
+
+    def _sample_cases(refs: list[str], limit: int = 5) -> list[dict]:
+        rows = []
+        for ref in refs[:limit]:
+            item = case_by_ref.get(ref) or {"reference_number": ref, "file_number": ref}
+            customer = str(item.get("customer_name") or "").strip()
+            if not customer:
+                label = _case_label(ref)
+                customer = label.split(" (", 1)[0] if " (" in label and not label.startswith("File ") else ""
+            rows.append(
+                {
+                    "application_id": item.get("application_id"),
+                    "file_number": ref,
+                    "reference": ref,
+                    "reference_number": ref,
+                    "customer_name": customer or "Customer",
+                    "age_hours": item.get("age_hours"),
+                    "threshold_hours": item.get("threshold_hours", threshold_hours),
+                }
+            )
+        return rows
+
     attribution = build_application_staff_attribution()
     refs_by_staff: dict[int, list[str]] = {}
     unassigned_refs: list[str] = []
@@ -520,6 +563,8 @@ def notify_application_stage_sla_breaches(
         if not app_id:
             app = Application.objects.filter(reference_number=ref).only("id").first()
             app_id = app.id if app else None
+            if app_id and ref in case_by_ref:
+                case_by_ref[ref]["application_id"] = app_id
         if not app_id:
             unassigned_refs.append(ref)
             continue
@@ -536,9 +581,11 @@ def notify_application_stage_sla_breaches(
 
     for staff_id, refs in refs_by_staff.items():
         staff = staff_map.get(staff_id)
-        sample = ", ".join(refs[:3])
+        sample_cases = _sample_cases(refs)
+        sample = ", ".join(_case_label(ref) for ref in refs[:3])
         extra = f" (+{len(refs) - 3} more)" if len(refs) > 3 else ""
         primary_ref = refs[0] if refs else ""
+        primary_case = sample_cases[0] if sample_cases else {}
         primary_app_id = next(
             (item.get("application_id") for item in breached_apps if item.get("reference_number") == primary_ref),
             None,
@@ -549,22 +596,33 @@ def notify_application_stage_sla_breaches(
             staff_id = staff.id
         task_fields = _task_notification_fields(primary_task, primary_ref)
         task_name = task_fields.get("task_name") or stage_alert_name.replace("_", " ").title()
-        title = f"Stage SLA breach: {task_name} — File {primary_ref}" if primary_ref else f"Stage SLA breach ({stage_key})"
+        primary_customer = str(primary_case.get("customer_name") or "").strip()
+        title = (
+            f"Stage SLA breach: {task_name} — {primary_customer} · File {primary_ref}"
+            if primary_customer and primary_ref
+            else (f"Stage SLA breach: {task_name} — File {primary_ref}" if primary_ref else f"Stage SLA breach ({stage_key})")
+        )
         message = (
             f"{len(refs)} of your assigned case(s) exceeded the {stage_alert_name.replace('_', ' ')} SLA "
             f"({threshold_hours}h) in stage {stage_key}.\n"
             f"Task: {task_name}\n"
-            f"Files: {sample}{extra}"
+            f"Cases: {sample}{extra}"
         )
         key = f"sla-breach:stage-staff:{stage_key}:{staff_id}"
         active_keys.add(key)
         metadata = {
             "notify_staff_id": staff_id,
+            "staff_name": (staff.full_name or staff.username) if staff else "",
             "stage": stage_key,
             "stage_alert_name": stage_alert_name,
             "breached_references": refs[:10],
+            "sample_cases": sample_cases,
+            "examples": sample_cases,
             "file_reference": primary_ref,
             "application_reference": primary_ref,
+            "file_number": primary_ref,
+            "customer_name": primary_customer,
+            "application_id": primary_app_id,
             "task_name": task_name,
             "threshold_hours": threshold_hours,
             "notify_roles": ["admin"],
@@ -582,8 +640,10 @@ def notify_application_stage_sla_breaches(
             _notify_sla_breach_recipients(title=title, message=message, assigned_staff=staff)
 
     if unassigned_refs:
-        sample = ", ".join(unassigned_refs[:3])
+        sample_cases = _sample_cases(unassigned_refs)
+        sample = ", ".join(_case_label(ref) for ref in unassigned_refs[:3])
         primary_ref = unassigned_refs[0]
+        primary_case = sample_cases[0] if sample_cases else {}
         primary_app_id = next(
             (item.get("application_id") for item in breached_apps if item.get("reference_number") == primary_ref),
             None,
@@ -591,12 +651,17 @@ def notify_application_stage_sla_breaches(
         primary_task = _latest_open_task_for_application(primary_app_id) if primary_app_id else None
         task_fields = _task_notification_fields(primary_task, primary_ref)
         task_name = task_fields.get("task_name") or stage_alert_name.replace("_", " ").title()
-        title = f"Unassigned SLA breach: {task_name} — File {primary_ref}"
+        primary_customer = str(primary_case.get("customer_name") or "").strip()
+        title = (
+            f"Unassigned SLA breach: {task_name} — {primary_customer} · File {primary_ref}"
+            if primary_customer
+            else f"Unassigned SLA breach: {task_name} — File {primary_ref}"
+        )
         message = (
             f"{len(unassigned_refs)} case(s) breached {stage_alert_name.replace('_', ' ')} SLA "
             f"with no assigned staff.\n"
             f"Task: {task_name}\n"
-            f"Files: {sample}"
+            f"Cases: {sample}"
         )
         key = f"sla-breach:stage-unassigned:{stage_key}"
         active_keys.add(key)
@@ -604,8 +669,13 @@ def notify_application_stage_sla_breaches(
             "stage": stage_key,
             "stage_alert_name": stage_alert_name,
             "breached_references": unassigned_refs[:10],
+            "sample_cases": sample_cases,
+            "examples": sample_cases,
             "file_reference": primary_ref,
             "application_reference": primary_ref,
+            "file_number": primary_ref,
+            "customer_name": primary_customer,
+            "application_id": primary_app_id,
             "task_name": task_name,
             "threshold_hours": threshold_hours,
             "notify_roles": ["admin"],

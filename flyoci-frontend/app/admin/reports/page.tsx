@@ -40,8 +40,9 @@ import toast from "react-hot-toast";
 import { useAdminAuth } from "@/context/AdminAuthContext";
 import { useAdminModuleAccess } from "@/hooks/useAdminModuleAccess";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
+import { useAdminEmbedQuery, useIsAdminEmbedded } from "@/lib/admin-embed-query";
 
-type ReportPeriod = "today" | "week" | "month" | "last_month" | "last_year" | "custom" | "all";
+type ReportPeriod = "today" | "week" | "month" | "last_30" | "last_month" | "last_year" | "custom" | "all";
 type ReportType =
   | "revenue"
   | "leads"
@@ -72,7 +73,7 @@ const REPORT_OPTIONS: { id: ReportType; label: string; description: string; icon
   {
     id: "pending_payments",
     label: "Pending payments",
-    description: "Applications with amount due or payment pending",
+    description: "Who still owes — assessment fee, service balance, or quoted fee",
     icon: Clock,
   },
   {
@@ -161,12 +162,20 @@ function appCreatedAt(app: AdminApplication) {
 
 type PeriodBounds = { start: Date | null; end: Date | null };
 
+function startOfThisMonth() {
+  const d = new Date();
+  d.setDate(1);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
 function getPeriodBounds(period: ReportPeriod, customFrom: string, customTo: string): PeriodBounds {
   const now = new Date();
   if (period === "all") return { start: null, end: null };
   if (period === "today") return { start: startOfToday(), end: endOfToday() };
   if (period === "week") return { start: daysAgo(6), end: endOfToday() };
-  if (period === "month") return { start: daysAgo(29), end: endOfToday() };
+  if (period === "month") return { start: startOfThisMonth(), end: endOfToday() };
+  if (period === "last_30") return { start: daysAgo(29), end: endOfToday() };
   if (period === "last_month") {
     const firstThisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
     const end = new Date(firstThisMonth.getTime() - 1);
@@ -190,7 +199,19 @@ function getPeriodBounds(period: ReportPeriod, customFrom: string, customTo: str
     end = new Date(swap);
     end.setHours(23, 59, 59, 999);
   }
-  return { start: start || daysAgo(29), end: end || endOfToday() };
+  return { start: start || startOfThisMonth(), end: end || endOfToday() };
+}
+
+function periodLabel(period: ReportPeriod, customFrom: string, customTo: string) {
+  if (period === "today") return "Today";
+  if (period === "week") return "Last 7 days";
+  if (period === "month") return "This month";
+  if (period === "last_30") return "Last 30 days";
+  if (period === "last_month") return "Last month";
+  if (period === "last_year") return "Last year";
+  if (period === "all") return "All time";
+  if (period === "custom") return customFrom && customTo ? `${customFrom} → ${customTo}` : "Custom dates";
+  return "This month";
 }
 
 function inPeriod(date: Date | null, period: ReportPeriod, bounds: PeriodBounds) {
@@ -226,14 +247,84 @@ function isPaidApplication(app: AdminApplication) {
   );
 }
 
-function isPendingPayment(app: AdminApplication) {
-  const status = String(app.application_status || "").toLowerCase();
-  return Number(app.amount_due_pence || 0) > 0 || PENDING_PAY_STATUSES.has(status);
-}
-
 function isAuditPaid(app: AdminApplication) {
   const payment = String(app.audit_payment_status || "").toLowerCase();
   return Boolean(app.audit_fee_paid) || payment === "paid" || payment === "succeeded";
+}
+
+/** What the customer still owes, and which payment type. */
+function getPendingPaymentDetail(app: AdminApplication): {
+  amountPence: number;
+  kind: "Assessment fee" | "Service balance" | "Quoted fee" | "Full payment" | "Paid" | "No amount set";
+  kindKey: "assessment" | "service" | "quote" | "full" | "none";
+} {
+  const amountDue = Math.max(0, Number(app.amount_due_pence || 0));
+  const auditFee = Math.max(0, Number(app.audit_fee_pence || 0));
+  const auditPaid = isAuditPaid(app);
+  const fullPaid = isPaidApplication(app);
+  const quotePence = Math.max(
+    0,
+    Number(app.quote_amount_pence || 0) || Math.round(Number(app.quoted_fee || 0) * 100),
+  );
+  const status = String(app.application_status || "").toLowerCase();
+  const quoteStatus = String(app.quote_status || "").toLowerCase();
+  const fullStatus = String(app.full_payment_status || "").toLowerCase();
+
+  if (fullPaid) {
+    return { amountPence: 0, kind: "Paid", kindKey: "none" };
+  }
+  if (amountDue > 0) {
+    if (!auditPaid && auditFee > 0 && amountDue === auditFee) {
+      return { amountPence: amountDue, kind: "Assessment fee", kindKey: "assessment" };
+    }
+    return { amountPence: amountDue, kind: "Service balance", kindKey: "service" };
+  }
+  if (!auditPaid && auditFee > 0) {
+    return { amountPence: auditFee, kind: "Assessment fee", kindKey: "assessment" };
+  }
+  if (
+    quotePence > 0 &&
+    (PENDING_PAY_STATUSES.has(status) || ["quoted", "pending_quote"].includes(quoteStatus))
+  ) {
+    return { amountPence: quotePence, kind: "Quoted fee", kindKey: "quote" };
+  }
+  if (PENDING_PAY_STATUSES.has(status) || fullStatus === "pending" || fullStatus === "unpaid") {
+    const fallback =
+      Math.max(
+        0,
+        Number(app.service_total_pence || 0) ||
+          Number(app.fee_plan_fee_pence || 0) ||
+          Math.round(Number(app.quoted_fee || 0) * 100),
+      ) || 0;
+    return {
+      amountPence: fallback,
+      kind: "Full payment",
+      kindKey: "full",
+    };
+  }
+  return { amountPence: 0, kind: "No amount set", kindKey: "none" };
+}
+
+function isPendingPayment(app: AdminApplication) {
+  if (isPaidApplication(app)) return false;
+  const pending = getPendingPaymentDetail(app);
+  const status = String(app.application_status || "").toLowerCase();
+  return pending.amountPence > 0 || PENDING_PAY_STATUSES.has(status);
+}
+
+function pendingKindTone(kindKey: string) {
+  switch (kindKey) {
+    case "assessment":
+      return "bg-[#E6F7F2] text-[#0F766E] border-[#B6E3D8]";
+    case "service":
+      return "bg-[#FFF1E0] text-[#9C4F17] border-[#F0D2A8]";
+    case "quote":
+      return "bg-[#EFF6FF] text-[#1A56DB] border-[#BFDBFE]";
+    case "full":
+      return "bg-[#FDECEC] text-[#B42318] border-[#F1A7A0]";
+    default:
+      return "bg-[#F5F7FA] text-[#627D98] border-[#D9E1EA]";
+  }
 }
 
 /** Best available paid service amount in £. */
@@ -295,7 +386,7 @@ function monthLabel(key: string) {
 
 function buildDailyRevenueSeries(apps: AdminApplication[], bounds: PeriodBounds) {
   const end = bounds.end ? new Date(bounds.end) : new Date();
-  const start = bounds.start ? new Date(bounds.start) : daysAgo(29);
+  const start = bounds.start ? new Date(bounds.start) : startOfThisMonth();
   const days = eachDay(start, end);
   const span = Math.max(days.length, 1);
   const bucket: "day" | "week" | "month" = span > 180 ? "month" : span > 45 ? "week" : "day";
@@ -459,17 +550,20 @@ const TICK_STYLE = { fill: "#486581", fontSize: 11 };
 export default function ReportsPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const embedQuery = useAdminEmbedQuery();
+  const isEmbedded = useIsAdminEmbedded();
+  const embedParams = useMemo(() => new URLSearchParams(embedQuery), [embedQuery]);
   const { adminUser } = useAdminAuth();
   const { canAccess, accessReady } = useAdminModuleAccess("/admin/reports");
   const canViewReports = canAccess;
   const canViewStaffAccuracy = adminUser?.role === "admin" || adminUser?.role === "ops_manager";
 
-  const initialType = (searchParams.get("type") || "revenue") as ReportType;
+  const initialType = (searchParams.get("type") || embedParams.get("type") || "revenue") as ReportType;
   const [reportType, setReportTypeState] = useState<ReportType>(
     REPORT_OPTIONS.some((o) => o.id === initialType) ? initialType : "revenue",
   );
   const [period, setPeriod] = useState<ReportPeriod>("month");
-  const [customFrom, setCustomFrom] = useState(() => toDateInput(daysAgo(29)));
+  const [customFrom, setCustomFrom] = useState(() => toDateInput(startOfThisMonth()));
   const [customTo, setCustomTo] = useState(() => toDateInput(new Date()));
   const [serviceFilter, setServiceFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -484,11 +578,12 @@ export default function ReportsPage() {
     (next: ReportType) => {
       setReportTypeState(next);
       setKpiFilter(null);
+      if (isEmbedded) return;
       const params = new URLSearchParams(searchParams.toString());
       params.set("type", next);
       router.replace(`/admin/reports?${params.toString()}`, { scroll: false });
     },
-    [router, searchParams],
+    [isEmbedded, router, searchParams],
   );
 
   const toggleKpi = useCallback((key: string) => {
@@ -496,10 +591,10 @@ export default function ReportsPage() {
   }, []);
 
   useEffect(() => {
-    const next = searchParams.get("type") as ReportType | null;
+    const next = (searchParams.get("type") || embedParams.get("type")) as ReportType | null;
     if (!next || !REPORT_OPTIONS.some((o) => o.id === next)) return;
     setReportTypeState(next);
-  }, [searchParams]);
+  }, [embedParams, searchParams]);
 
   const loadReports = useCallback(async () => {
     if (!canViewReports) return;
@@ -569,15 +664,49 @@ export default function ReportsPage() {
   const staffMembers = dashboardData?.staff_members ?? [];
 
   const paidApps = useMemo(() => filteredApps.filter(isPaidApplication), [filteredApps]);
-  const pendingApps = useMemo(() => filteredApps.filter(isPendingPayment), [filteredApps]);
+  // Pending payments are a live snapshot of who still owes — not limited by created-at period.
+  const pendingApps = useMemo(
+    () =>
+      applications
+        .filter(isPendingPayment)
+        .filter((app) => {
+          const pending = getPendingPaymentDetail(app);
+          return (
+            pending.amountPence > 0 ||
+            PENDING_PAY_STATUSES.has(String(app.application_status || "").toLowerCase())
+          );
+        })
+        .sort(
+          (a, b) => getPendingPaymentDetail(b).amountPence - getPendingPaymentDetail(a).amountPence,
+        ),
+    [applications],
+  );
+  const pendingAmount =
+    pendingApps.reduce((sum, app) => sum + getPendingPaymentDetail(app).amountPence, 0) / 100;
+  const pendingByKind = useMemo(() => {
+    const buckets = {
+      assessment: { count: 0, amountPence: 0 },
+      service: { count: 0, amountPence: 0 },
+      quote: { count: 0, amountPence: 0 },
+      full: { count: 0, amountPence: 0 },
+    };
+    for (const app of pendingApps) {
+      const pending = getPendingPaymentDetail(app);
+      const key = pending.kindKey;
+      if (key === "none") continue;
+      buckets[key].count += 1;
+      buckets[key].amountPence += pending.amountPence;
+    }
+    return buckets;
+  }, [pendingApps]);
   const leadsInPeriod = filteredApps.length;
   const convertedInPeriod = paidApps.length;
   const conversionRate =
     leadsInPeriod > 0 ? `${((convertedInPeriod / leadsInPeriod) * 100).toFixed(1)}%` : "0%";
-  const pendingAmount = pendingApps.reduce((sum, app) => sum + Number(app.amount_due_pence || 0), 0) / 100;
   const revenueInPeriod = paidApps.reduce((sum, app) => sum + appPaidGbp(app), 0);
   const auditRevenueInPeriod = filteredApps.reduce((sum, app) => sum + appAuditGbp(app), 0);
   const avgTicket = convertedInPeriod > 0 ? revenueInPeriod / convertedInPeriod : 0;
+  const activePeriodLabel = periodLabel(period, customFrom, customTo);
   const todayLeads = filteredApps.filter((app) => inCalendarToday(appCreatedAt(app))).length;
   const auditPassCount = filteredApps.filter((app) => String(app.audit_result || "").toLowerCase() === "green").length;
   const auditFailCount = filteredApps.filter((app) => String(app.audit_result || "").toLowerCase() === "red").length;
@@ -594,15 +723,15 @@ export default function ReportsPage() {
     () => [
       {
         key: "revenue",
-        label: "Revenue",
+        label: `Revenue (${activePeriodLabel})`,
         value: formatInr(revenueInPeriod),
-        hint: "Paid cases in filters",
+        hint: "Paid cases in period",
         report: "revenue" as ReportType,
         kpi: "avg_ticket",
       },
       {
         key: "leads",
-        label: "Leads",
+        label: `Leads (${activePeriodLabel})`,
         value: String(leadsInPeriod),
         hint: "Applications in period",
         report: "leads" as ReportType,
@@ -610,7 +739,7 @@ export default function ReportsPage() {
       },
       {
         key: "conversion",
-        label: "Conversion",
+        label: `Conversion (${activePeriodLabel})`,
         value: conversionRate,
         hint: "Paid / leads",
         report: "leads" as ReportType,
@@ -618,15 +747,15 @@ export default function ReportsPage() {
       },
       {
         key: "pending",
-        label: "Pending pay",
+        label: "Pending pay (current)",
         value: formatInr(pendingAmount),
-        hint: `${pendingApps.length} cases`,
+        hint: `${pendingApps.length} customers · by payment type`,
         report: "pending_payments" as ReportType,
-        kpi: "amount",
+        kpi: "cases",
       },
       {
         key: "audit_rev",
-        label: "Assessment £",
+        label: `Assessment (${activePeriodLabel})`,
         value: formatInr(auditRevenueInPeriod),
         hint: "Assessment fees paid",
         report: "audit" as ReportType,
@@ -634,7 +763,7 @@ export default function ReportsPage() {
       },
       {
         key: "avg_ticket",
-        label: "Avg ticket",
+        label: `Avg ticket (${activePeriodLabel})`,
         value: formatInr(avgTicket),
         hint: "Per paid case",
         report: "revenue" as ReportType,
@@ -642,6 +771,7 @@ export default function ReportsPage() {
       },
     ],
     [
+      activePeriodLabel,
       auditRevenueInPeriod,
       avgTicket,
       conversionRate,
@@ -726,7 +856,7 @@ export default function ReportsPage() {
         return filteredApps.filter((app) => isAuditPaid(app) || Boolean(app.audit_result));
       }
       if (kpiFilter === "avg_ticket") return filteredApps.filter(isPaidApplication);
-      if (kpiFilter === "pending") return filteredApps.filter(isPendingPayment);
+      if (kpiFilter === "pending") return pendingApps;
     }
     if (reportType === "leads") {
       if (kpiFilter === "converted") return filteredApps.filter(isPaidApplication);
@@ -734,7 +864,21 @@ export default function ReportsPage() {
       if (kpiFilter === "conversion") return filteredApps.filter(isPaidApplication);
     }
     if (reportType === "pending_payments") {
-      if (kpiFilter === "amount") return pendingApps.filter((app) => Number(app.amount_due_pence || 0) > 0);
+      if (kpiFilter === "amount") {
+        return pendingApps.filter((app) => getPendingPaymentDetail(app).amountPence > 0);
+      }
+      if (kpiFilter === "assessment") {
+        return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "assessment");
+      }
+      if (kpiFilter === "service") {
+        return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "service");
+      }
+      if (kpiFilter === "quote") {
+        return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "quote");
+      }
+      if (kpiFilter === "full") {
+        return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "full");
+      }
       if (kpiFilter === "cases" || kpiFilter === "snapshot") return pendingApps;
     }
     if (reportType === "audit") {
@@ -755,9 +899,57 @@ export default function ReportsPage() {
   const kpiScopedPendingApps = useMemo(() => {
     if (reportType !== "pending_payments") return pendingApps;
     if (!kpiFilter || kpiFilter === "cases" || kpiFilter === "snapshot") return pendingApps;
-    if (kpiFilter === "amount") return pendingApps.filter((app) => Number(app.amount_due_pence || 0) > 0);
+    if (kpiFilter === "amount") {
+      return pendingApps.filter((app) => getPendingPaymentDetail(app).amountPence > 0);
+    }
+    if (kpiFilter === "assessment") {
+      return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "assessment");
+    }
+    if (kpiFilter === "service") {
+      return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "service");
+    }
+    if (kpiFilter === "quote") {
+      return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "quote");
+    }
+    if (kpiFilter === "full") {
+      return pendingApps.filter((app) => getPendingPaymentDetail(app).kindKey === "full");
+    }
     return pendingApps;
   }, [kpiFilter, pendingApps, reportType]);
+
+  const pendingKindChart = useMemo(() => {
+    const rows = [
+      {
+        name: "Assessment",
+        fullName: "Assessment fee",
+        kindKey: "assessment",
+        count: pendingByKind.assessment.count,
+        due: pendingByKind.assessment.amountPence / 100,
+      },
+      {
+        name: "Service",
+        fullName: "Service balance",
+        kindKey: "service",
+        count: pendingByKind.service.count,
+        due: pendingByKind.service.amountPence / 100,
+      },
+      {
+        name: "Quote",
+        fullName: "Quoted fee",
+        kindKey: "quote",
+        count: pendingByKind.quote.count,
+        due: pendingByKind.quote.amountPence / 100,
+      },
+      {
+        name: "Full pay",
+        fullName: "Full payment",
+        kindKey: "full",
+        count: pendingByKind.full.count,
+        due: pendingByKind.full.amountPence / 100,
+      },
+    ];
+    return rows.filter((row) => row.count > 0 || row.due > 0);
+  }, [pendingByKind]);
 
   const kpiScopedStaffRows = useMemo(() => {
     if (reportType !== "staff_performance" || !kpiFilter || kpiFilter === "staff") return staffRows;
@@ -851,7 +1043,7 @@ export default function ReportsPage() {
 
   const clearFilters = useCallback(() => {
     setPeriod("month");
-    setCustomFrom(toDateInput(daysAgo(29)));
+    setCustomFrom(toDateInput(startOfThisMonth()));
     setCustomTo(toDateInput(new Date()));
     setServiceFilter("all");
     setStatusFilter("all");
@@ -874,7 +1066,9 @@ export default function ReportsPage() {
           activeFilterCount,
           onClearFilters: clearFilters,
           syncKey: `${reportType}|${period}|${customFrom}|${customTo}|${serviceFilter}|${statusFilter}|${kpiFilter}|${loading}|${filteredApps.length}`,
-          meta: loading ? "Loading…" : `${filteredApps.length} apps in period${kpiFilter ? " · KPI filter on" : ""}`,
+          meta: loading
+            ? "Loading…"
+            : `${filteredApps.length} apps · ${activePeriodLabel}${kpiFilter ? " · KPI filter on" : ""}`,
           filtersContent: (
             <>
               <label className="block text-sm">
@@ -900,7 +1094,8 @@ export default function ReportsPage() {
                 >
                   <option value="today">Today</option>
                   <option value="week">Last 7 days</option>
-                  <option value="month">Last 30 days</option>
+                  <option value="month">This month</option>
+                  <option value="last_30">Last 30 days</option>
                   <option value="last_month">Last month</option>
                   <option value="last_year">Last year</option>
                   <option value="custom">Custom dates</option>
@@ -1008,6 +1203,7 @@ export default function ReportsPage() {
   const activateImportantKpi = (item: (typeof importantKpis)[number]) => {
     setReportTypeState(item.report);
     setKpiFilter(item.kpi);
+    if (isEmbedded) return;
     const params = new URLSearchParams(searchParams.toString());
     params.set("type", item.report);
     router.replace(`/admin/reports?${params.toString()}`, { scroll: false });
@@ -1020,7 +1216,7 @@ export default function ReportsPage() {
           <div>
             <h2 className="text-sm font-heading font-semibold text-[#102A43]">Important KPIs</h2>
             <p className="text-[11px] text-[#829AB1]">
-              Live from current filters · click to open module &amp; filter charts
+              Default period: this month · click a KPI to open its report &amp; filter
               {kpiFilter ? " · KPI filter on" : ""}
             </p>
           </div>
@@ -1082,28 +1278,28 @@ export default function ReportsPage() {
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <MetricCard
-                label="Revenue (filtered)"
+                label={`Revenue (${activePeriodLabel})`}
                 value={formatInr(revenueInPeriod)}
                 hint={`${convertedInPeriod} paid cases`}
                 active={kpiFilter === "avg_ticket"}
                 onClick={() => toggleKpi("avg_ticket")}
               />
               <MetricCard
-                label="Assessment revenue"
+                label={`Assessment revenue (${activePeriodLabel})`}
                 value={formatInr(auditRevenueInPeriod)}
                 active={kpiFilter === "audit"}
                 onClick={() => toggleKpi("audit")}
               />
               <MetricCard
-                label="Avg ticket"
+                label={`Avg ticket (${activePeriodLabel})`}
                 value={formatInr(avgTicket)}
                 active={kpiFilter === "avg_ticket"}
                 onClick={() => toggleKpi("avg_ticket")}
               />
               <MetricCard
-                label="Pending payments"
+                label="Pending payments (current)"
                 value={formatInr(pendingAmount)}
-                hint={`${pendingApps.length} cases`}
+                hint={`${pendingApps.length} customers · by type in Pending report`}
                 active={kpiFilter === "pending"}
                 onClick={() => toggleKpi("pending")}
               />
@@ -1210,19 +1406,44 @@ export default function ReportsPage() {
                     <th className="px-3 py-2 text-left font-semibold">Customer</th>
                     <th className="px-3 py-2 text-left font-semibold">Service</th>
                     <th className="px-3 py-2 text-left font-semibold">Status</th>
-                    <th className="px-3 py-2 text-left font-semibold">Created</th>
+                    {kpiFilter === "pending" ? (
+                      <th className="px-3 py-2 text-left font-semibold">Pending for</th>
+                    ) : null}
+                    {kpiFilter === "pending" ? (
+                      <th className="px-3 py-2 text-right font-semibold">Amount due</th>
+                    ) : (
+                      <th className="px-3 py-2 text-left font-semibold">Created</th>
+                    )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
-                  {kpiScopedApps.slice(0, 80).map((app) => (
+                  {kpiScopedApps.slice(0, 80).map((app) => {
+                    const pending = kpiFilter === "pending" ? getPendingPaymentDetail(app) : null;
+                    return (
                     <tr key={app.id} className="hover:bg-[#F8FCFF]">
                       <td className="px-3 py-2 font-medium text-[#102A43]">{app.reference_number}</td>
                       <td className="px-3 py-2">{app.customer_name || "—"}</td>
                       <td className="px-3 py-2">{app.service_name || "—"}</td>
                       <td className="px-3 py-2 capitalize">{String(app.application_status || "—").replace(/_/g, " ")}</td>
-                      <td className="px-3 py-2">{app.created_at ? new Date(app.created_at).toLocaleDateString() : "—"}</td>
+                      {pending ? (
+                        <>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`inline-flex rounded-md border px-2 py-0.5 text-xs font-semibold ${pendingKindTone(pending.kindKey)}`}
+                            >
+                              {pending.kind}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-right font-semibold text-[#8D5E12]">
+                            {pending.amountPence > 0 ? formatInr(pending.amountPence / 100) : "—"}
+                          </td>
+                        </>
+                      ) : (
+                        <td className="px-3 py-2">{app.created_at ? new Date(app.created_at).toLocaleDateString() : "—"}</td>
+                      )}
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
               {kpiScopedApps.length === 0 ? (
@@ -1311,88 +1532,131 @@ export default function ReportsPage() {
 
         {reportType === "pending_payments" ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+            <p className="text-xs text-[#627D98]">
+              Current outstanding only — shows which payment is still due for each customer (not limited by
+              the period filter). Click a KPI to filter the list.
+            </p>
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
               <MetricCard
-                label="Pending cases"
-                value={String(pendingApps.length)}
+                label="Total outstanding"
+                value={formatInr(pendingAmount)}
+                hint={`${pendingApps.length} customers`}
                 active={kpiFilter === "cases" || kpiFilter === null}
                 onClick={() => toggleKpi("cases")}
               />
               <MetricCard
-                label="Amount due (filtered)"
-                value={formatInr(pendingAmount)}
-                active={kpiFilter === "amount"}
-                onClick={() => toggleKpi("amount")}
+                label="Assessment fees"
+                value={formatInr(pendingByKind.assessment.amountPence / 100)}
+                hint={`${pendingByKind.assessment.count} waiting`}
+                active={kpiFilter === "assessment"}
+                onClick={() => toggleKpi("assessment")}
               />
               <MetricCard
-                label="Avg due / case"
+                label="Service balances"
+                value={formatInr(pendingByKind.service.amountPence / 100)}
+                hint={`${pendingByKind.service.count} waiting`}
+                active={kpiFilter === "service"}
+                onClick={() => toggleKpi("service")}
+              />
+              <MetricCard
+                label="Quoted fees"
+                value={formatInr(pendingByKind.quote.amountPence / 100)}
+                hint={`${pendingByKind.quote.count} waiting`}
+                active={kpiFilter === "quote"}
+                onClick={() => toggleKpi("quote")}
+              />
+              <MetricCard
+                label="Full payments"
+                value={formatInr(pendingByKind.full.amountPence / 100)}
+                hint={`${pendingByKind.full.count} waiting`}
+                active={kpiFilter === "full"}
+                onClick={() => toggleKpi("full")}
+              />
+              <MetricCard
+                label="Avg due / customer"
                 value={formatInr(pendingApps.length ? pendingAmount / pendingApps.length : 0)}
+                hint="Across all pending"
                 active={kpiFilter === "amount"}
                 onClick={() => toggleKpi("amount")}
               />
             </div>
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-              <ChartBox title="Pending by service" height={280}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={Object.values(
-                      kpiScopedPendingApps.reduce(
-                        (acc, app) => {
-                          const name = app.service_name || "Other";
-                          const short = name.length > 14 ? `${name.slice(0, 12)}…` : name;
-                          acc[name] = acc[name] || { name: short, fullName: name, count: 0, due: 0 };
-                          acc[name].count += 1;
-                          acc[name].due += Number(app.amount_due_pence || 0) / 100;
-                          return acc;
-                        },
-                        {} as Record<string, { name: string; fullName: string; count: number; due: number }>,
-                      ),
-                    )}
-                    margin={{ ...CHART_MARGIN, bottom: 40 }}
-                    barCategoryGap="24%"
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                    <XAxis
-                      dataKey="name"
-                      {...CATEGORY_X_AXIS}
-                      tickFormatter={(value) => truncateTick(value, 10)}
-                    />
-                    <YAxis tick={TICK_STYLE} width={36} allowDecimals={false} />
-                    <Tooltip
-                      contentStyle={TOOLTIP_STYLE}
-                      labelFormatter={(_, payload) => String(payload?.[0]?.payload?.fullName || "")}
-                    />
-                    <Bar dataKey="count" fill="#B87333" name="Cases" radius={[6, 6, 0, 0]} maxBarSize={36} />
-                  </BarChart>
-                </ResponsiveContainer>
+              <ChartBox title="Outstanding by payment type" height={280}>
+                {pendingKindChart.length === 0 ? (
+                  <p className="flex h-full items-center justify-center text-sm text-[#627D98]">
+                    No outstanding payments.
+                  </p>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={pendingKindChart} margin={{ ...CHART_MARGIN, bottom: 28 }} barCategoryGap="28%">
+                      <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                      <XAxis dataKey="name" {...CATEGORY_X_AXIS} />
+                      <YAxis tick={TICK_STYLE} width={44} tickFormatter={moneyTick} />
+                      <Tooltip
+                        contentStyle={TOOLTIP_STYLE}
+                        formatter={(value: number, _name, item) => [
+                          `${formatInr(Number(value || 0))} · ${item?.payload?.count || 0} cases`,
+                          String(item?.payload?.fullName || "Due"),
+                        ]}
+                      />
+                      <Bar
+                        dataKey="due"
+                        name="Amount due"
+                        radius={[6, 6, 0, 0]}
+                        maxBarSize={40}
+                        fill="#B87333"
+                        cursor="pointer"
+                        onClick={(data) => {
+                          const key = String((data as { kindKey?: string })?.kindKey || "");
+                          if (key) toggleKpi(key);
+                        }}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
               </ChartBox>
               <div className="lg:col-span-2 overflow-auto rounded-[10px] border border-[#E5EAF0] max-h-[420px]">
-                <table className="w-full min-w-[760px] text-sm">
+                <table className="w-full min-w-[880px] text-sm">
                   <thead className="sticky top-0 bg-[#F5F7FA] text-[#486581]">
                     <tr>
-                      <th className="px-3 py-2 text-left font-semibold">Reference</th>
+                      <th className="px-3 py-2 text-left font-semibold">File</th>
                       <th className="px-3 py-2 text-left font-semibold">Customer</th>
                       <th className="px-3 py-2 text-left font-semibold">Service</th>
-                      <th className="px-3 py-2 text-left font-semibold">Status</th>
-                      <th className="px-3 py-2 text-left font-semibold">Amount due</th>
+                      <th className="px-3 py-2 text-left font-semibold">Pending for</th>
+                      <th className="px-3 py-2 text-left font-semibold">Case status</th>
+                      <th className="px-3 py-2 text-right font-semibold">Amount due</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
-                    {kpiScopedPendingApps.slice(0, 80).map((app) => (
-                      <tr key={app.id} className="hover:bg-[#F8FCFF]">
-                        <td className="px-3 py-2 font-medium text-[#102A43]">{app.reference_number}</td>
-                        <td className="px-3 py-2">{app.customer_name || "—"}</td>
-                        <td className="px-3 py-2">{app.service_name || "—"}</td>
-                        <td className="px-3 py-2 capitalize">{String(app.application_status || "—").replace(/_/g, " ")}</td>
-                        <td className="px-3 py-2 font-semibold text-[#8D5E12]">
-                          {formatInr(Number(app.amount_due_pence || 0) / 100)}
-                        </td>
-                      </tr>
-                    ))}
+                    {kpiScopedPendingApps.slice(0, 100).map((app) => {
+                      const pending = getPendingPaymentDetail(app);
+                      return (
+                        <tr key={app.id} className="hover:bg-[#F8FCFF]">
+                          <td className="px-3 py-2 font-medium text-[#102A43]">{app.reference_number}</td>
+                          <td className="px-3 py-2">{app.customer_name || "—"}</td>
+                          <td className="px-3 py-2">{app.service_name || "—"}</td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`inline-flex rounded-md border px-2 py-0.5 text-xs font-semibold ${pendingKindTone(pending.kindKey)}`}
+                            >
+                              {pending.kind}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 capitalize">
+                            {String(app.application_status || "—").replace(/_/g, " ")}
+                          </td>
+                          <td className="px-3 py-2 text-right font-semibold text-[#8D5E12]">
+                            {pending.amountPence > 0 ? formatInr(pending.amountPence / 100) : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
                 {kpiScopedPendingApps.length === 0 ? (
-                  <p className="px-3 py-6 text-center text-sm text-[#627D98]">No pending payments in this filter.</p>
+                  <p className="px-3 py-6 text-center text-sm text-[#627D98]">
+                    No pending payments in this filter.
+                  </p>
                 ) : null}
               </div>
             </div>

@@ -203,18 +203,22 @@
 
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   getAdminAlerts,
   updateAdminAlertStatus,
   type AdminAlert,
   type AdminAlertsResponse,
+  type AdminNotification,
 } from "@/lib/admin-auth";
 import { getAlertTypeLabel } from "@/lib/alert-formatters";
 import toast from "react-hot-toast";
 import { motion } from "framer-motion";
-import { AlertTriangle, CircleCheck, TimerReset } from "lucide-react";
+import { AlertTriangle, CircleCheck, TimerReset, X } from "lucide-react";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
+import { useAdminEmbedQuery } from "@/lib/admin-embed-query";
+import { dispatchOpenAdminCase } from "@/lib/admin-open-case";
 
 function isCriticalSignal(severity?: string | null) {
   const value = String(severity || "").toLowerCase();
@@ -253,10 +257,49 @@ function matchesKpi(alert: AdminAlert, kpiFilter: "all" | "open" | "critical") {
   return true;
 }
 
+function parseFocusKey(raw: string | null | undefined) {
+  const value = String(raw || "").trim();
+  if (!value) return { focusKey: "", alertId: null as number | null };
+  if (value.startsWith("alert-")) {
+    const alertId = Number(value.slice(6));
+    return { focusKey: value, alertId: Number.isFinite(alertId) ? alertId : null };
+  }
+  const asNumber = Number(value);
+  if (Number.isFinite(asNumber) && asNumber > 0 && /^\d+$/.test(value)) {
+    return { focusKey: `alert-${asNumber}`, alertId: asNumber };
+  }
+  return { focusKey: value, alertId: null as number | null };
+}
+
+function alertApplicationId(alert: AdminAlert) {
+  const metadata = alert.metadata || {};
+  const raw = metadata.application_id ?? metadata.applicationId;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
 export default function AlertsPage() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const embedQuery = useAdminEmbedQuery();
+  const embedParams = useMemo(() => new URLSearchParams(embedQuery), [embedQuery]);
   const [alertsData, setAlertsData] = useState<AdminAlertsResponse | null>(null);
   const [updatingAlertId, setUpdatingAlertId] = useState<number | null>(null);
   const [kpiFilter, setKpiFilter] = useState<"all" | "open" | "critical">("all");
+  const focusCardRef = useRef<HTMLDivElement | null>(null);
+
+  const focusRaw =
+    searchParams.get("focus") ||
+    searchParams.get("alert") ||
+    searchParams.get("notification") ||
+    embedParams.get("focus") ||
+    embedParams.get("alert") ||
+    embedParams.get("notification") ||
+    "";
+  const { focusKey, alertId: focusedAlertId } = parseFocusKey(focusRaw);
+  const queryApplicationId = Number(
+    searchParams.get("applicationId") || embedParams.get("applicationId") || 0,
+  );
 
   useSetAdminPageChrome({
     title: "Alerts",
@@ -362,6 +405,42 @@ export default function AlertsPage() {
     [rankedNotifications],
   );
 
+  const focusedAlert = useMemo(() => {
+    if (!focusedAlertId) return null;
+    return alertFeed.find((alert) => Number(alert.id) === focusedAlertId) || null;
+  }, [alertFeed, focusedAlertId]);
+
+  const focusedNotification = useMemo(() => {
+    if (!focusKey) return null;
+    return notifications.find((row) => String(row.id) === focusKey) || null;
+  }, [focusKey, notifications]);
+
+  const hasFocus = Boolean(focusKey);
+  const focusedApplicationId =
+    (Number.isFinite(queryApplicationId) && queryApplicationId > 0 ? queryApplicationId : null) ||
+    (focusedAlert ? alertApplicationId(focusedAlert) : null) ||
+    (focusedNotification?.application_id ? Number(focusedNotification.application_id) : null);
+
+  useEffect(() => {
+    if (!hasFocus) return;
+    focusCardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [hasFocus, focusKey, focusedAlert?.id, focusedNotification?.id]);
+
+  const clearFocus = () => {
+    if (embedQuery) {
+      router.replace("/admin/alerts");
+      return;
+    }
+    router.replace("/admin/alerts");
+  };
+
+  const openFocusedCase = () => {
+    if (!focusedApplicationId) return;
+    const openedInPlace = dispatchOpenAdminCase({ applicationId: focusedApplicationId });
+    if (openedInPlace) return;
+    router.push(`/admin/kanban?applicationId=${encodeURIComponent(String(focusedApplicationId))}`);
+  };
+
   const filterLabel =
     kpiFilter === "open"
       ? "Open alerts"
@@ -389,16 +468,106 @@ export default function AlertsPage() {
     { key: "all" as const, label: "Auto-monitored", value: "Realtime", icon: CircleCheck, tone: "text-[#009877]" },
   ];
 
+  const renderFocusedNotification = (notification: AdminNotification) => (
+    <div
+      ref={focusCardRef}
+      className="rounded-[12px] border border-[#009877] bg-[#F3FBF8] p-4 shadow-sm ring-2 ring-[#009877]/20"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-[#006F57]">Opened from notification</p>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${severityPillClass(notification.severity)}`}>
+              {severityLabel(notification.severity)}
+            </span>
+            <span className="inline-flex items-center rounded-full border border-[#D9E1EA] bg-white px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#486581]">
+              {notification.type_label || getAlertTypeLabel(notification.type)}
+            </span>
+          </div>
+          <p className="mt-2 text-base font-heading font-semibold text-[#102A43]">{notification.message}</p>
+          <p className="mt-1 text-xs text-[#627D98]">
+            {notification.timestamp ? new Date(notification.timestamp).toLocaleString() : ""}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={clearFocus}
+          className="inline-flex items-center gap-1 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#486581] hover:bg-[#F5F7FA]"
+        >
+          <X className="h-3.5 w-3.5" />
+          Show all alerts
+        </button>
+      </div>
+      <div className="mt-3 flex flex-wrap gap-2">
+        {focusedApplicationId ? (
+          <button
+            type="button"
+            onClick={openFocusedCase}
+            className="rounded-full bg-[#009877] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#007B61]"
+          >
+            Open related case
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+
   const renderAlertCard = (alert: AdminAlert, matched: boolean) => {
     const severity = String(alert.severity || "medium");
+    const isFocused = focusedAlertId != null && Number(alert.id) === focusedAlertId;
+    const meta = (alert.metadata || {}) as Record<string, unknown>;
+    const detailLines: string[] = [];
+
+    if (alert.alert_type === "staff_idle") {
+      const staffName = String(meta.staff_name || "").trim();
+      const idleMinutes = meta.idle_minutes;
+      if (staffName) {
+        detailLines.push(
+          idleMinutes != null && idleMinutes !== ""
+            ? `Staff: ${staffName} · idle ${idleMinutes} min`
+            : `Staff: ${staffName}`,
+        );
+      }
+    }
+
+    if (alert.alert_type === "correction" || alert.alert_type === "sla_breach" || alert.alert_type === "payment_pending") {
+      const sampleCases = Array.isArray(meta.sample_cases)
+        ? (meta.sample_cases as Record<string, unknown>[])
+        : Array.isArray(meta.examples)
+          ? (meta.examples as Record<string, unknown>[])
+          : [];
+      if (sampleCases.length > 0) {
+        for (const item of sampleCases.slice(0, 6)) {
+          const customer = String(item.customer_name || "").trim();
+          const file = String(item.file_number || item.reference_number || item.reference || "").trim();
+          if (customer && file) detailLines.push(`${customer} · File ${file}`);
+          else if (file) detailLines.push(`File ${file}`);
+          else if (customer) detailLines.push(customer);
+        }
+      } else {
+        const customer = String(meta.customer_name || "").trim();
+        const file = String(
+          meta.file_number || meta.file_reference || (alert.alert_type === "sla_breach" ? "" : alert.source_reference) || "",
+        ).trim();
+        if (customer || (file && !file.startsWith("stage:"))) {
+          detailLines.push([customer && `Customer: ${customer}`, file && `File ${file}`].filter(Boolean).join(" · "));
+        }
+      }
+    }
+
+    const taskRows = Array.isArray(meta.task_ids) ? (meta.task_ids as Record<string, unknown>[]) : [];
+
     return (
       <motion.div
         key={alert.id}
+        ref={isFocused ? focusCardRef : undefined}
         whileHover={{ y: matched ? -2 : 0 }}
         className={`rounded-[12px] border p-4 flex items-center justify-between gap-3 shadow-sm transition ${
-          matched
-            ? "bg-white border-[#009877]/45 ring-1 ring-[#009877]/15"
-            : "bg-[#F8FAFC] border-[#E5EAF0] opacity-55"
+          isFocused
+            ? "bg-[#F3FBF8] border-[#009877] ring-2 ring-[#009877]/25"
+            : matched
+              ? "bg-white border-[#009877]/45 ring-1 ring-[#009877]/15"
+              : "bg-[#F8FAFC] border-[#E5EAF0] opacity-55"
         }`}
       >
         <div className="min-w-0">
@@ -415,20 +584,46 @@ export default function AlertsPage() {
           </div>
           <p className="text-sm text-[#102A43] font-medium">{alert.title}</p>
           <p className="text-xs text-[#627D98]">{alert.formatted_message || alert.message || alert.source_reference}</p>
-          {alert.source_reference === "tasks:high_priority" &&
-            Array.isArray((alert.metadata as Record<string, unknown>)?.task_ids) &&
-            ((alert.metadata as Record<string, unknown>).task_ids as Record<string, unknown>[]).map((task) => (
+          {detailLines.map((line) => (
+            <p key={line} className="text-xs text-[#334E68] mt-0.5 font-medium">
+              {line}
+            </p>
+          ))}
+          {taskRows.map((task) => {
+            const file = String(task.file_number || task.application__reference_number || "N/A");
+            const customer = String(task.customer_name || "").trim();
+            const assignee = String(task.assigned_staff_name || "").trim();
+            const due = task.deadline
+              ? new Date(String(task.deadline)).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })
+              : "—";
+            return (
               <p key={String(task.id)} className="text-xs text-[#B42318] mt-0.5">
-                #{String(task.application__reference_number ?? "N/A")} — {String(task.task_type)} —{" "}
-                {String(task.priority).toUpperCase()} — due{" "}
-                {new Date(String(task.deadline)).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}
+                #{file}
+                {customer ? ` · ${customer}` : ""}
+                {assignee ? ` · Staff: ${assignee}` : ""}
+                {" — "}
+                {String(task.task_type || "task").replace(/_/g, " ")}
+                {" — "}
+                {String(task.priority || "").toUpperCase()}
+                {" — due "}
+                {due}
               </p>
-            ))}
+            );
+          })}
           <p className="mt-1 text-[11px] uppercase tracking-[0.08em] text-[#486581]">
             {alert.alert_type_label || getAlertTypeLabel(alert.alert_type)}
           </p>
         </div>
-        <div className="flex gap-2 shrink-0">
+        <div className="flex flex-col gap-2 shrink-0 sm:flex-row">
+          {isFocused && focusedApplicationId ? (
+            <button
+              type="button"
+              className="text-xs px-3 py-1 rounded-full bg-white text-[#006F57] border border-[#009877]/40 font-semibold"
+              onClick={openFocusedCase}
+            >
+              Open case
+            </button>
+          ) : null}
           <motion.button
             whileTap={{ scale: 0.97 }}
             className="text-xs px-3 py-1 rounded-full bg-[#F5F7FA] text-[#334E68] border-[0.5px] border-[#D9E1EA] disabled:opacity-60"
@@ -483,37 +678,82 @@ export default function AlertsPage() {
         })}
       </div>
 
-      <div className="rounded-[12px] border border-[#D9E1EA] bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <p className="text-sm font-medium text-[#102A43]">
-          {filterLabel}: <span className="font-semibold text-[#009877]">{matchedAlerts.length}</span>
-          {kpiFilter !== "all" ? (
-            <span className="text-[#627D98] font-normal"> matching · shown first</span>
+      {hasFocus ? (
+        <div className="space-y-3">
+          {focusedAlert ? (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-[#006F57]">Opened from notification</p>
+                <button
+                  type="button"
+                  onClick={clearFocus}
+                  className="inline-flex items-center gap-1 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#486581] hover:bg-[#F5F7FA]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Show all alerts
+                </button>
+              </div>
+              {renderAlertCard(focusedAlert, true)}
+            </div>
+          ) : focusedNotification ? (
+            renderFocusedNotification(focusedNotification)
+          ) : (
+            <div className="rounded-[12px] border border-[#D9E1EA] bg-white p-4 text-sm text-[#627D98]">
+              That notification could not be found. It may already be resolved.
+              <button type="button" onClick={clearFocus} className="ml-2 font-semibold text-[#009877] hover:underline">
+                Show all alerts
+              </button>
+            </div>
+          )}
+          {alertFeed.length > 1 ? (
+            <details className="rounded-[12px] border border-[#D9E1EA] bg-white p-3">
+              <summary className="cursor-pointer text-sm font-semibold text-[#486581]">
+                Other alerts ({alertFeed.filter((alert) => Number(alert.id) !== focusedAlertId).length})
+              </summary>
+              <div className="mt-3 space-y-3">
+                {alertFeed
+                  .filter((alert) => Number(alert.id) !== focusedAlertId)
+                  .map((alert) => renderAlertCard(alert, true))}
+              </div>
+            </details>
           ) : null}
-        </p>
-        {kpiFilter === "critical" ? (
-          <p className="text-xs text-[#627D98]">Includes high + critical · acknowledged criticals listed before open</p>
-        ) : null}
-      </div>
-
-      <div className="space-y-3">
-        {matchedAlerts.length === 0 ? (
-          <div className="rounded-[12px] border border-[#D9E1EA] bg-white p-6 text-center text-sm text-[#627D98]">
-            No alerts match this KPI filter.
-          </div>
-        ) : (
-          matchedAlerts.map(({ alert }) => renderAlertCard(alert, true))
-        )}
-
-        {otherAlerts.length > 0 ? (
-          <div className="pt-2 space-y-3">
-            <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#829AB1]">
-              Other alerts ({otherAlerts.length})
+        </div>
+      ) : (
+        <>
+          <div className="rounded-[12px] border border-[#D9E1EA] bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-medium text-[#102A43]">
+              {filterLabel}: <span className="font-semibold text-[#009877]">{matchedAlerts.length}</span>
+              {kpiFilter !== "all" ? (
+                <span className="text-[#627D98] font-normal"> matching · shown first</span>
+              ) : null}
             </p>
-            {otherAlerts.map(({ alert }) => renderAlertCard(alert, false))}
+            {kpiFilter === "critical" ? (
+              <p className="text-xs text-[#627D98]">Includes high + critical · acknowledged criticals listed before open</p>
+            ) : null}
           </div>
-        ) : null}
-      </div>
 
+          <div className="space-y-3">
+            {matchedAlerts.length === 0 ? (
+              <div className="rounded-[12px] border border-[#D9E1EA] bg-white p-6 text-center text-sm text-[#627D98]">
+                No alerts match this KPI filter.
+              </div>
+            ) : (
+              matchedAlerts.map(({ alert }) => renderAlertCard(alert, true))
+            )}
+
+            {otherAlerts.length > 0 ? (
+              <div className="pt-2 space-y-3">
+                <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#829AB1]">
+                  Other alerts ({otherAlerts.length})
+                </p>
+                {otherAlerts.map(({ alert }) => renderAlertCard(alert, false))}
+              </div>
+            ) : null}
+          </div>
+        </>
+      )}
+
+      {!hasFocus || (!focusedAlert && focusedNotification) ? (
       <div className="bg-white border-[0.5px] border-[#D9E1EA] rounded-[12px] overflow-hidden">
         <div className="px-4 py-3 border-b border-[#E5EAF0] flex items-center justify-between">
           <h2 className="text-sm font-heading font-semibold text-[#102A43]">Alert handling queue</h2>
@@ -540,8 +780,19 @@ export default function AlertsPage() {
                   </td>
                 </tr>
               ) : (
-                rankedNotifications.map(({ row: notification, match }) => (
-                  <tr key={notification.id} className={match ? "bg-white" : "bg-[#F8FAFC] opacity-55"}>
+                rankedNotifications.map(({ row: notification, match }) => {
+                  const isFocusedRow = focusKey && String(notification.id) === focusKey;
+                  return (
+                  <tr
+                    key={notification.id}
+                    className={
+                      isFocusedRow
+                        ? "bg-[#F3FBF8] ring-2 ring-inset ring-[#009877]/30"
+                        : match
+                          ? "bg-white"
+                          : "bg-[#F8FAFC] opacity-55"
+                    }
+                  >
                     <td className="px-4 py-2.5">
                       <span>{notification.message}</span>
                       {Array.isArray(notification.task_ids) &&
@@ -583,12 +834,14 @@ export default function AlertsPage() {
                       </span>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       </div>
+      ) : null}
 
       <div className="space-y-2">
         <details className="bg-white border border-[#D9E1EA] rounded-[12px] p-3 group">

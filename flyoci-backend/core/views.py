@@ -3829,23 +3829,22 @@ def _refresh_system_admin_alerts() -> None:
 		("submitted", "submission", "Submission stage aging breach"),
 	]
 	for stage_key, stage_alert_name, title in stage_alert_definitions:
-		stage_apps = (
-			Application.objects.select_related("service")
-			.filter(current_stage=stage_key)
-			.only("id", "reference_number", "created_at", "updated_at", "audit_fee_paid_at", "last_reuploaded_at", "submission_date", "service__service_type")
-		)
+		stage_apps = Application.objects.select_related("service", "user").filter(current_stage=stage_key)
 		breached = []
 		for app in stage_apps:
 			reference_time = _stage_reference_time(app, stage_key)
 			age_hours = max((now_ts - (reference_time or app.created_at)).total_seconds() / 3600, 0)
 			threshold_hours = _stage_alert_threshold_hours(app, stage_alert_name)
 			if age_hours >= threshold_hours:
+				customer_name = _applicant_name(app)
 				breached.append(
 					{
 						"reference_number": app.reference_number,
+						"file_number": app.reference_number,
 						"age_hours": round(age_hours, 1),
 						"threshold_hours": threshold_hours,
 						"application_id": app.id,
+						"customer_name": customer_name,
 					}
 				)
 		if not breached:
@@ -3853,20 +3852,33 @@ def _refresh_system_admin_alerts() -> None:
 
 		alert_key = f"sla:{stage_key}:{stage_alert_name}"
 		active_sla_keys.add(alert_key)
+		sample_cases = breached[:5]
+		sample_label = ", ".join(
+			f"{case.get('customer_name') or 'Customer'} ({case.get('file_number') or case.get('reference_number')})"
+			for case in sample_cases
+		)
+		stage_label = stage_key.replace("_", " ")
 		_upsert_admin_alert(
 			key=alert_key,
 			alert_type="sla_breach",
 			severity="critical" if len(breached) >= 5 else "high",
-			title=title,
+			title=f"{title} — {len(breached)} case(s)",
 			message=(
-				f"{len(breached)} case(s) breached stage aging SLA in {stage_key}. "
-				"Thresholds are service-type specific."
+				f"{len(breached)} case(s) breached {stage_label} SLA. "
+				f"Examples: {sample_label}."
 			),
 			source_reference=f"stage:{stage_key}",
 			metadata={
 				"stage": stage_key,
+				"stage_alert_name": stage_alert_name,
 				"breached_count": len(breached),
-				"examples": breached[:5],
+				"examples": sample_cases,
+				"sample_cases": sample_cases,
+				"breached_references": [c.get("reference_number") for c in breached[:10]],
+				"file_reference": sample_cases[0].get("reference_number"),
+				"customer_name": sample_cases[0].get("customer_name"),
+				"file_number": sample_cases[0].get("reference_number"),
+				"breach_kind": "stage_aging_summary",
 				"notify_roles": ["admin", "ops_manager"],
 			},
 		)
@@ -3890,8 +3902,9 @@ def _refresh_system_admin_alerts() -> None:
 	active_payment_keys: set[str] = set()
 	failed_applications = Application.objects.filter(
 		Q(audit_payment_status="failed") | Q(full_payment_status="failed")
-	).only("id", "reference_number", "audit_payment_status", "full_payment_status")
+	).only("id", "reference_number", "audit_payment_status", "full_payment_status", "notes")
 	for app in failed_applications:
+		customer_name = _applicant_name(app)
 		if app.audit_payment_status == "failed":
 			key = f"payment:failed:{app.id}:audit"
 			active_payment_keys.add(key)
@@ -3899,10 +3912,15 @@ def _refresh_system_admin_alerts() -> None:
 				key=key,
 				alert_type="payment_pending",
 				severity="high",
-				title="Audit payment failed",
-				message=f"Audit payment was marked FAILED for {app.reference_number}.",
+				title=f"Audit payment failed — {customer_name}",
+				message=f"Audit payment failed for {customer_name} — File {app.reference_number}.",
 				source_reference=app.reference_number,
-				metadata={"application_id": app.id, "payment_flow": "audit"},
+				metadata={
+					"application_id": app.id,
+					"payment_flow": "audit",
+					"customer_name": customer_name,
+					"file_number": app.reference_number,
+				},
 			)
 		if app.full_payment_status == "failed":
 			key = f"payment:failed:{app.id}:full"
@@ -3911,46 +3929,70 @@ def _refresh_system_admin_alerts() -> None:
 				key=key,
 				alert_type="payment_pending",
 				severity="high",
-				title="Full payment failed",
-				message=f"Full payment was marked FAILED for {app.reference_number}.",
+				title=f"Full payment failed — {customer_name}",
+				message=f"Full payment failed for {customer_name} — File {app.reference_number}.",
 				source_reference=app.reference_number,
-				metadata={"application_id": app.id, "payment_flow": "full"},
+				metadata={
+					"application_id": app.id,
+					"payment_flow": "full",
+					"customer_name": customer_name,
+					"file_number": app.reference_number,
+				},
 			)
 	_resolve_stale_admin_alerts("payment:failed:", active_payment_keys)
 
 	# Failed-login alerts are keyed per user/day and should remain until manually handled.
 
-	stale_references: list[str] = []
-	for app in Application.objects.select_related("service").filter(
+	stale_cases: list[dict] = []
+	for app in Application.objects.select_related("service", "user").filter(
 		current_stage="correction_requested",
 		correction_requested_at__isnull=False,
-	).only("reference_number", "correction_requested_at", "last_reuploaded_at", "service__service_type"):
+	):
 		if app.last_reuploaded_at and app.correction_requested_at and app.last_reuploaded_at > app.correction_requested_at:
 			continue
 		first_threshold = min(_correction_reminder_hours(app))
 		age_hours = max((now_ts - app.correction_requested_at).total_seconds() / 3600, 0)
 		if age_hours >= first_threshold:
-			stale_references.append(app.reference_number)
-	stale_count = len(stale_references)
+			customer_name = _applicant_name(app)
+			stale_cases.append(
+				{
+					"application_id": app.id,
+					"file_number": app.reference_number,
+					"reference": app.reference_number,
+					"customer_name": customer_name,
+				}
+			)
+	stale_count = len(stale_cases)
 	if stale_count > 0:
-		sample_refs = stale_references[:5]
+		sample_cases = stale_cases[:5]
+		sample_refs = [case["file_number"] for case in sample_cases]
+		sample_label = ", ".join(
+			f"{case['customer_name']} ({case['file_number']})" for case in sample_cases
+		)
 		_upsert_admin_alert(
 			key="correction:stale-reupload",
 			alert_type="correction",
 			severity="medium" if stale_count < 10 else "high",
 			title="Pending customer re-uploads",
-			message=f"{stale_count} case(s) crossed their first correction reminder threshold.",
+			message=(
+				f"{stale_count} customer(s) still need to re-upload documents. "
+				f"Examples: {sample_label}."
+			),
 			source_reference="stage:correction_requested",
-			metadata={"stale_count": stale_count, "sample_references": sample_refs},
+			metadata={
+				"stale_count": stale_count,
+				"sample_references": sample_refs,
+				"sample_cases": sample_cases,
+			},
 		)
 	else:
 		_resolve_stale_admin_alerts("correction:", set())
 
 	active_correction_reminder_keys: set[str] = set()
-	for app in Application.objects.filter(
+	for app in Application.objects.select_related("user").filter(
 		current_stage="correction_requested",
 		correction_requested_at__isnull=False,
-	).only("id", "reference_number", "correction_requested_at", "last_reuploaded_at"):
+	):
 		marker = _current_correction_marker(app)
 		reupload_at = app.last_reuploaded_at
 		if reupload_at and app.correction_requested_at and reupload_at > app.correction_requested_at:
@@ -3959,6 +4001,7 @@ def _refresh_system_admin_alerts() -> None:
 		age_hours = max((now_ts - app.correction_requested_at).total_seconds() / 3600, 0)
 		thresholds = _correction_reminder_hours(app)
 		final_threshold = max(thresholds)
+		customer_name = _applicant_name(app)
 		for threshold in thresholds:
 			if age_hours < threshold:
 				continue
@@ -3974,16 +4017,21 @@ def _refresh_system_admin_alerts() -> None:
 					"severity": severity,
 					"status": "open",
 					"title": (
-						"Final correction notice sent"
+						f"Final correction notice — {customer_name}"
 						if threshold >= final_threshold
-						else f"Correction reminder sent ({threshold}h)"
+						else f"Correction reminder ({threshold}h) — {customer_name}"
 					),
 					"message": (
-						f"Customer reminder sent for {app.reference_number}. "
-						f"No re-upload received after {threshold}h."
+						f"Customer {customer_name} ({app.reference_number}) has not re-uploaded "
+						f"documents after {threshold}h."
 					),
 					"source_reference": app.reference_number,
-					"metadata": {"application_id": app.id, "threshold_hours": threshold},
+					"metadata": {
+						"application_id": app.id,
+						"threshold_hours": threshold,
+						"customer_name": customer_name,
+						"file_number": app.reference_number,
+					},
 					"occurrences": 1,
 					"first_seen_at": timezone.now(),
 					"last_seen_at": timezone.now(),
@@ -3999,19 +4047,25 @@ def _refresh_system_admin_alerts() -> None:
 			if threshold >= final_threshold:
 				final_key = f"correction:ops-critical:{app.id}:{marker}"
 				active_correction_reminder_keys.add(final_key)
-				_, final_created = AdminAlert.objects.get_or_create(
+				AdminAlert.objects.get_or_create(
 					key=final_key,
 					defaults={
 						"alert_type": "correction",
 						"severity": "critical",
 						"status": "open",
-						"title": "Critical correction delay escalation",
+						"title": f"Critical correction delay — {customer_name}",
 						"message": (
-							f"{app.reference_number} has no re-upload after "
+							f"Customer {customer_name} ({app.reference_number}) has no re-upload after "
 							f"{final_threshold}h from correction request."
 						),
 						"source_reference": app.reference_number,
-						"metadata": {"application_id": app.id, "notify_roles": ["ops_manager"]},
+						"metadata": {
+							"application_id": app.id,
+							"notify_roles": ["ops_manager"],
+							"customer_name": customer_name,
+							"file_number": app.reference_number,
+							"threshold_hours": final_threshold,
+						},
 						"occurrences": 1,
 						"first_seen_at": timezone.now(),
 						"last_seen_at": timezone.now(),
@@ -4029,26 +4083,37 @@ def _refresh_system_admin_alerts() -> None:
 			deadline__lt=now_ts,
 		)
 		.exclude(status__in=["completed", "cancelled"])
-		.select_related("application")
+		.select_related("application", "application__user", "assigned_staff")
 	)
 
 	high_priority_count = high_priority_overdue.count()
 	if high_priority_count > 0:
 		from core.services.sla_notification_service import required_action_for_task
 
-		examples = list(
-			high_priority_overdue.values(
-				"id", "priority", "task_type", "deadline", "application__reference_number"
-			)[:5]
-		)
+		examples = []
 		actions = []
-		for task in high_priority_overdue[:5]:
+		for task in high_priority_overdue[:8]:
 			actions.append(required_action_for_task(task))
+			app = task.application
+			customer_name = _applicant_name(app) if app else ""
+			assignee = ""
+			if task.assigned_staff:
+				assignee = (task.assigned_staff.full_name or task.assigned_staff.username or "").strip()
+			examples.append(
+				{
+					"id": task.id,
+					"priority": task.priority,
+					"task_type": task.task_type,
+					"deadline": task.deadline.isoformat() if task.deadline else None,
+					"application__reference_number": getattr(app, "reference_number", None),
+					"file_number": getattr(app, "reference_number", None),
+					"customer_name": customer_name,
+					"assigned_staff_name": assignee or "Unassigned",
+					"required_action": required_action_for_task(task),
+				}
+			)
 		unique_actions = list(dict.fromkeys(actions))
 		action_summary = ", ".join(unique_actions[:4]) if unique_actions else "Clear overdue high-priority work"
-		for ex in examples:
-			if ex.get("deadline"):
-				ex["deadline"] = ex["deadline"].isoformat()
 		_upsert_admin_alert(
 			key="tasks:high-priority-overdue",
 			alert_type="sla_breach",
@@ -5110,10 +5175,15 @@ class AdminAlertListAPIView(APIView):
 			task_ids_meta = alert.metadata.get("task_ids") if isinstance(alert.metadata, dict) else None
 			if task_ids_meta and staff_prefs is not None and not notification_module_enabled(staff_prefs, "tasks", staff_role):
 				continue
+			meta = alert.metadata if isinstance(alert.metadata, dict) else {}
+			actor_name = (
+				str(meta.get("staff_name") or meta.get("assigned_staff_name") or meta.get("actor_staff_name") or "").strip()
+				or "System"
+			)
 			message_payload = dict(
 				action_type=alert.alert_type,
-				metadata=alert.metadata if isinstance(alert.metadata, dict) and alert.metadata else alert.message,
-				actor="System Admin",
+				metadata=meta if meta else alert.message,
+				actor=actor_name,
 				reference=alert.source_reference,
 				title=alert.title,
 				message=alert.message,

@@ -8,6 +8,7 @@ import { HowItWorksSection } from "@/components/home/HowItWorksSection";
 import { FinalCtaSection } from "@/components/home/FinalCtaSection";
 import { TestimonialsSection } from "@/components/home/TestimonialsSection";
 import { PricingSection } from "@/components/home/PricingSection";
+import { DocumentAuditPromoSection } from "@/components/home/DocumentAuditPromoSection";
 import { HomeSectionReveal } from "@/components/home/HomeScrollMotion";
 import {
   getPublicBlogPosts,
@@ -23,11 +24,15 @@ import type { ReactNode } from "react";
 
 export const metadata = buildPageMetadata(PAGE_SEO.home);
 
+/** Always read latest module order/visibility from admin homepage settings. */
+export const dynamic = "force-dynamic";
+
 const DEFAULT_MODULE_KEYS = [
   "hero",
   "what_we_do",
   "category_services",
   "origin_countries",
+  "document_audit",
   "how_it_works",
   "pricing",
   "trust_features",
@@ -128,9 +133,7 @@ async function loadOriginCountries() {
 async function loadHomepageModuleKeys() {
   try {
     const modules = await getPublicHomepageModules();
-    const keys = modules
-      .map((m) => m.key)
-      .filter((key): key is string => Boolean(key) && key !== "document_audit");
+    const keys = modules.map((m) => m.key).filter((key): key is string => Boolean(key));
     return keys.length ? keys : DEFAULT_MODULE_KEYS;
   } catch {
     return DEFAULT_MODULE_KEYS;
@@ -166,6 +169,8 @@ function renderHomepageModule(
           countries={ctx.originCountries.countries}
         />,
       );
+    case "document_audit":
+      return wrapSection(key, <DocumentAuditPromoSection />);
     case "how_it_works":
       return wrapSection(key, <HowItWorksSection />);
     case "pricing":

@@ -21,7 +21,8 @@ const filterFieldClass =
 const TEAM_PERIOD_OPTIONS: { key: TeamPerformancePeriod; label: string }[] = [
   { key: "day", label: "Today" },
   { key: "week", label: "Last 7 days" },
-  { key: "month", label: "Last 30 days" },
+  { key: "month", label: "This month" },
+  { key: "last_30", label: "Last 30 days" },
   { key: "all", label: "All time" },
 ];
 
@@ -57,7 +58,7 @@ export default function AdminTeamPerformancePage() {
   const periodLabel =
     dashboardData?.team_performance?.label ||
     TEAM_PERIOD_OPTIONS.find((option) => option.key === teamPeriod)?.label ||
-    "Last 30 days";
+    "This month";
 
   const clearFilters = useCallback(() => {
     setTeamPeriod("month");

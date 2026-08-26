@@ -1,97 +1,568 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useAdminAuth } from "@/context/AdminAuthContext";
 import {
   getAdminDashboardOverview,
   isStaffOwnRevenueDashboard,
+  listAdminApplications,
+  type AdminApplication,
   type AdminDashboardOverview,
 } from "@/lib/admin-auth";
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, LineChart, Line, Legend } from "recharts";
 import { motion } from "framer-motion";
-import { TrendingUp, BarChart3, Landmark } from "lucide-react";
+import { AlertCircle, BarChart3, Landmark, RefreshCw, TrendingUp, Users } from "lucide-react";
 import toast from "react-hot-toast";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
+import { useAdminEmbedQuery, useIsAdminEmbedded } from "@/lib/admin-embed-query";
+
+const PENDING_PAY_STATUSES = new Set([
+  "payment_pending",
+  "pending_quote",
+  "quoted",
+  "final_submission_pending",
+]);
+
+const PAID_STATUSES = new Set([
+  "paid",
+  "payment_received",
+  "completed",
+  "dispatched",
+  "approved",
+  "submitted",
+]);
+
+const filterFieldClass =
+  "mt-1 w-full rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-sm text-[#102A43]";
+
+type PeriodKey = "today" | "week" | "month" | "last_30" | "custom" | "all";
+type ViewTab = "overview" | "pending" | "services" | "staff";
+type StatusFilter = "all" | "collected" | "pending" | "refunds";
+
+const PERIOD_OPTIONS: Array<{ key: PeriodKey; label: string }> = [
+  { key: "today", label: "Today" },
+  { key: "week", label: "Last 7 days" },
+  { key: "month", label: "This month" },
+  { key: "last_30", label: "Last 30 days" },
+  { key: "custom", label: "Custom dates" },
+  { key: "all", label: "All time" },
+];
+
+const VIEW_TABS: Array<{ id: ViewTab; label: string }> = [
+  { id: "overview", label: "Overview" },
+  { id: "pending", label: "Outstanding" },
+  { id: "services", label: "By service" },
+  { id: "staff", label: "By staff" },
+];
+
+function formatInr(amount: number) {
+  return `₹${amount.toLocaleString("en-IN")}`;
+}
+
+function formatDay(date: Date) {
+  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
+
+function startOfDay(date: Date) {
+  const next = new Date(date);
+  next.setHours(0, 0, 0, 0);
+  return next;
+}
+
+function endOfDay(date: Date) {
+  const next = new Date(date);
+  next.setHours(23, 59, 59, 999);
+  return next;
+}
+
+function toDateInput(date: Date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function parseDateInput(value: string, atEnd = false) {
+  if (!value) return null;
+  const date = new Date(`${value}T${atEnd ? "23:59:59.999" : "00:00:00"}`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function defaultCustomFrom() {
+  const start = startOfDay(new Date());
+  start.setDate(1);
+  return toDateInput(start);
+}
+
+function defaultCustomTo() {
+  return toDateInput(new Date());
+}
+
+function isPaidApplication(app: AdminApplication) {
+  const status = String(app.application_status || "").toLowerCase();
+  return (
+    Boolean(app.payment_confirmed) ||
+    String(app.full_payment_status || "").toLowerCase() === "paid" ||
+    PAID_STATUSES.has(status)
+  );
+}
+
+function appPaidGbp(app: AdminApplication) {
+  if (!isPaidApplication(app)) return 0;
+  const pence = Number(
+    app.service_total_pence ||
+      app.fee_plan_fee_pence ||
+      app.quote_amount_pence ||
+      (typeof app.quoted_fee === "number" ? app.quoted_fee * 100 : 0) ||
+      0,
+  );
+  return Number.isFinite(pence) ? Math.max(0, pence) / 100 : 0;
+}
+
+function appCreatedAt(app: AdminApplication) {
+  const raw = app.created_at || app.application_date;
+  if (!raw) return null;
+  const date = new Date(raw);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function inDateRange(date: Date | null, start: Date | null, end: Date | null) {
+  if (!date) return false;
+  if (start && date < start) return false;
+  if (end && date > end) return false;
+  return true;
+}
+
+function periodWindow(key: PeriodKey, customFrom = "", customTo = "") {
+  const end = new Date();
+  const start = startOfDay(new Date());
+  if (key === "today") {
+    return { start, end, label: `Today · ${formatDay(start)}` };
+  }
+  if (key === "week") {
+    start.setDate(start.getDate() - 6);
+    return { start, end, label: `Last 7 days · ${formatDay(start)} – ${formatDay(end)}` };
+  }
+  if (key === "month") {
+    start.setDate(1);
+    return { start, end, label: `This month · ${formatDay(start)} – ${formatDay(end)}` };
+  }
+  if (key === "last_30") {
+    start.setDate(start.getDate() - 29);
+    return { start, end, label: `Last 30 days · ${formatDay(start)} – ${formatDay(end)}` };
+  }
+  if (key === "custom") {
+    let from = parseDateInput(customFrom, false);
+    let to = parseDateInput(customTo, true);
+    if (from && to && from > to) {
+      const swapped = from;
+      from = parseDateInput(customTo, false);
+      to = endOfDay(swapped);
+    }
+    const label =
+      from && to
+        ? `Custom · ${formatDay(from)} – ${formatDay(to)}`
+        : from
+          ? `From ${formatDay(from)}`
+          : to
+            ? `Until ${formatDay(to)}`
+            : "Custom dates";
+    return { start: from, end: to || end, label };
+  }
+  return { start: null as Date | null, end, label: "All time" };
+}
+
+function isPendingPayment(app: AdminApplication) {
+  const status = String(app.application_status || "").toLowerCase();
+  return Number(app.amount_due_pence || 0) > 0 || PENDING_PAY_STATUSES.has(status);
+}
 
 export default function RevenuePage() {
   const { adminUser } = useAdminAuth();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const embedQuery = useAdminEmbedQuery();
+  const isEmbedded = useIsAdminEmbedded();
+  const embedParams = useMemo(() => new URLSearchParams(embedQuery), [embedQuery]);
+  const initialTab = searchParams.get("tab") || embedParams.get("tab");
+  const initialPeriod = searchParams.get("period") || embedParams.get("period");
+  const initialFrom = searchParams.get("from") || embedParams.get("from") || "";
+  const initialTo = searchParams.get("to") || embedParams.get("to") || "";
+
   const [dashboardData, setDashboardData] = useState<AdminDashboardOverview | null>(null);
-  const [kpiFilter, setKpiFilter] = useState<"all" | "conversion" | "weekly" | "pending">("all");
-  const [staffPeriod, setStaffPeriod] = useState<"today" | "30d" | "total">("total");
+  const [applications, setApplications] = useState<AdminApplication[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [period, setPeriod] = useState<PeriodKey>(() => {
+    if (initialPeriod && PERIOD_OPTIONS.some((option) => option.key === initialPeriod)) {
+      return initialPeriod as PeriodKey;
+    }
+    if (initialFrom || initialTo) return "custom";
+    return "month";
+  });
+  const [customFrom, setCustomFrom] = useState(initialFrom || defaultCustomFrom());
+  const [customTo, setCustomTo] = useState(initialTo || defaultCustomTo());
+  const [viewTab, setViewTab] = useState<ViewTab>(
+    initialTab === "pending" || initialTab === "services" || initialTab === "staff" ? initialTab : "overview",
+  );
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(
+    initialTab === "pending" ? "pending" : "all",
+  );
+  const [serviceFilter, setServiceFilter] = useState("all");
+  const [staffFilter, setStaffFilter] = useState("all");
+  const [search, setSearch] = useState("");
 
-  useEffect(() => {
-    const loadDashboard = async () => {
-      try {
-        const payload = await getAdminDashboardOverview();
-        setDashboardData(payload);
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Failed to load revenue data.");
-      }
-    };
-
-    void loadDashboard();
+  const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [payload, apps] = await Promise.all([
+        getAdminDashboardOverview(),
+        listAdminApplications().catch(() => [] as AdminApplication[]),
+      ]);
+      setDashboardData(payload);
+      setApplications(apps);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to load revenue data.");
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
+  useEffect(() => {
+    void loadDashboard();
+  }, [loadDashboard]);
+
   const isOwnRevenue = isStaffOwnRevenueDashboard(dashboardData, adminUser?.role);
+  const range = periodWindow(period, customFrom, customTo);
+  const periodLabel = range.label;
+  const periodShortLabel =
+    period === "custom"
+      ? periodLabel.replace(/^Custom · /, "")
+      : PERIOD_OPTIONS.find((item) => item.key === period)?.label || "This month";
 
-  useSetAdminPageChrome({
-    title: isOwnRevenue ? "My revenue" : "Revenue",
-    icon: TrendingUp,
-    syncKey: `${isOwnRevenue}|${dashboardData ? "loaded" : "loading"}`,
-  });
-
-  const formatInr = (amount: number) => `₹${amount.toLocaleString("en-IN")}`;
   const adminKpiSnapshot = dashboardData?.kpi_snapshot;
   const staffKpiSnapshot = dashboardData?.my_revenue?.kpi_snapshot ?? adminKpiSnapshot;
   const healthMetrics = dashboardData?.health_metrics;
   const dailyRevenue = dashboardData?.daily_revenue ?? [];
   const monthlyRevenue = dashboardData?.monthly_revenue ?? [];
   const serviceRevenueBreakdown = dashboardData?.service_revenue_breakdown ?? [];
-
-  const weeklyCollections = useMemo(
+  const weeklyCollected = useMemo(
     () => dailyRevenue.reduce((sum, item) => sum + Number(item.actual || 0), 0),
     [dailyRevenue],
   );
+  const thisMonthRevenue =
+    monthlyRevenue.length > 0 ? Number(monthlyRevenue[monthlyRevenue.length - 1]?.revenue || 0) : 0;
 
-  const thisMonthRevenue = monthlyRevenue.length > 0 ? Number(monthlyRevenue[monthlyRevenue.length - 1]?.revenue || 0) : 0;
+  const collectedForPeriod = useMemo(() => {
+    if (period === "custom") {
+      return applications.reduce((sum, app) => {
+        if (!inDateRange(appCreatedAt(app), range.start, range.end)) return sum;
+        return sum + appPaidGbp(app);
+      }, 0);
+    }
+    if (period === "today") return Number(adminKpiSnapshot?.revenue_today || 0);
+    if (period === "week") return weeklyCollected;
+    if (period === "month") return thisMonthRevenue;
+    if (period === "last_30") return Number(adminKpiSnapshot?.revenue_30d || thisMonthRevenue);
+    return Number(adminKpiSnapshot?.revenue_total || 0);
+  }, [adminKpiSnapshot, applications, period, range.end, range.start, thisMonthRevenue, weeklyCollected]);
 
-  const serviceRows = useMemo(
+  const pendingApps = useMemo(
     () =>
-      serviceRevenueBreakdown.map((item) => ({
-        service: item.name,
-        share: Number(item.value || 0),
-        revenue: Number(item.amount || 0),
-      })),
-    [serviceRevenueBreakdown],
+      applications
+        .filter(isPendingPayment)
+        .sort((a, b) => Number(b.amount_due_pence || 0) - Number(a.amount_due_pence || 0)),
+    [applications],
   );
+  const pendingAmountFromApps = useMemo(
+    () => pendingApps.reduce((sum, app) => sum + Number(app.amount_due_pence || 0), 0) / 100,
+    [pendingApps],
+  );
+  const pendingAmount = pendingApps.length
+    ? pendingAmountFromApps
+    : Number(healthMetrics?.pending_payments || adminKpiSnapshot?.pending_payments || 0);
+  const refundsAmount = Number(healthMetrics?.refunds_disputes || 0);
 
-  const staffRevenueRows = useMemo(
+  const serviceOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const app of applications) {
+      if (app.service_name) names.add(app.service_name);
+    }
+    for (const row of serviceRevenueBreakdown) {
+      if (row.name) names.add(row.name);
+    }
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }, [applications, serviceRevenueBreakdown]);
+
+  const staffOptions = useMemo(
     () =>
       [...(dashboardData?.staff_members ?? [])]
         .filter((staff) => String(staff.role || "").toLowerCase() !== "admin")
-        .sort((left, right) => Number(right.revenue_total || 0) - Number(left.revenue_total || 0)),
+        .sort((a, b) => a.name.localeCompare(b.name)),
     [dashboardData?.staff_members],
   );
 
-  const filteredServiceRows = useMemo(() => {
-    if (kpiFilter === "pending") return serviceRows.filter((row) => row.revenue <= 0);
-    if (kpiFilter === "weekly" || kpiFilter === "conversion") return serviceRows.filter((row) => row.revenue > 0);
-    return serviceRows;
-  }, [kpiFilter, serviceRows]);
+  const matchesSearch = useCallback(
+    (app: AdminApplication) => {
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        String(app.reference_number || "").toLowerCase().includes(q) ||
+        String(app.customer_name || "").toLowerCase().includes(q) ||
+        String(app.service_name || "").toLowerCase().includes(q)
+      );
+    },
+    [search],
+  );
 
-  const filteredStaffRows = useMemo(() => {
-    if (staffPeriod === "today") {
-      return staffRevenueRows.filter((staff) => Number(staff.revenue_30d || 0) > 0);
+  const filteredPendingApps = useMemo(() => {
+    return pendingApps.filter((app) => {
+      if (period === "custom" && !inDateRange(appCreatedAt(app), range.start, range.end)) return false;
+      if (serviceFilter !== "all" && app.service_name !== serviceFilter) return false;
+      if (staffFilter !== "all") {
+        const assigned = String(app.assigned_staff_id || app.assigned_staff || "");
+        if (assigned !== staffFilter && String(app.assigned_staff || "") !== staffFilter) return false;
+      }
+      return matchesSearch(app);
+    });
+  }, [matchesSearch, pendingApps, period, range.end, range.start, serviceFilter, staffFilter]);
+
+  const filteredPendingAmount = useMemo(
+    () => filteredPendingApps.reduce((sum, app) => sum + Number(app.amount_due_pence || 0), 0) / 100,
+    [filteredPendingApps],
+  );
+  const outstandingAmount = period === "custom" ? filteredPendingAmount : pendingAmount;
+  const outstandingCount = period === "custom" ? filteredPendingApps.length : pendingApps.length;
+
+  const serviceRows = useMemo(() => {
+    if (period === "custom") {
+      const totals = new Map<string, number>();
+      let overall = 0;
+      for (const app of applications) {
+        if (!inDateRange(appCreatedAt(app), range.start, range.end)) continue;
+        const paid = appPaidGbp(app);
+        if (!paid) continue;
+        const name = app.service_name || "Other";
+        if (serviceFilter !== "all" && name !== serviceFilter) continue;
+        totals.set(name, (totals.get(name) || 0) + paid);
+        overall += paid;
+      }
+      return [...totals.entries()]
+        .map(([service, revenue]) => ({
+          service,
+          revenue,
+          share: overall > 0 ? (revenue / overall) * 100 : 0,
+        }))
+        .sort((a, b) => b.revenue - a.revenue);
     }
-    if (staffPeriod === "30d") {
-      return staffRevenueRows.filter((staff) => Number(staff.revenue_30d || 0) > 0);
+    return serviceRevenueBreakdown
+      .map((item) => ({
+        service: item.name,
+        share: Number(item.value || 0),
+        revenue: Number(item.amount || 0),
+      }))
+      .filter((row) => serviceFilter === "all" || row.service === serviceFilter);
+  }, [applications, period, range.end, range.start, serviceFilter, serviceRevenueBreakdown]);
+
+  const staffRevenueRows = useMemo(() => {
+    return staffOptions
+      .filter((staff) => staffFilter === "all" || String(staff.id) === staffFilter)
+      .sort((left, right) => Number(right.revenue_total || 0) - Number(left.revenue_total || 0));
+  }, [staffFilter, staffOptions]);
+
+  const conversion = adminKpiSnapshot?.conversion ?? healthMetrics?.conversion ?? "0%";
+  const activeFilterCount =
+    (period !== "month" ? 1 : 0) +
+    (statusFilter !== "all" ? 1 : 0) +
+    (serviceFilter !== "all" ? 1 : 0) +
+    (staffFilter !== "all" ? 1 : 0);
+
+  const clearFilters = useCallback(() => {
+    setPeriod("month");
+    setCustomFrom(defaultCustomFrom());
+    setCustomTo(defaultCustomTo());
+    setStatusFilter("all");
+    setServiceFilter("all");
+    setStaffFilter("all");
+    setSearch("");
+    setViewTab("overview");
+  }, []);
+
+  const applyPeriod = (next: PeriodKey) => {
+    setPeriod(next);
+    if (next === "custom") {
+      setCustomFrom((current) => current || defaultCustomFrom());
+      setCustomTo((current) => current || defaultCustomTo());
     }
-    return staffRevenueRows.filter((staff) => Number(staff.revenue_total || 0) > 0 || true);
-  }, [staffPeriod, staffRevenueRows]);
+  };
+
+  const applyStatusFilter = (next: StatusFilter) => {
+    setStatusFilter(next);
+    if (next === "pending") setViewTab("pending");
+    else if (next === "collected") setViewTab("overview");
+    else if (next === "refunds") setViewTab("overview");
+  };
+
+  const applyViewTab = (next: ViewTab) => {
+    setViewTab(next);
+    if (next === "pending") setStatusFilter("pending");
+    else if (statusFilter === "pending") setStatusFilter("all");
+  };
+
+  useEffect(() => {
+    if (isEmbedded) return;
+    const params = new URLSearchParams(searchParams.toString());
+    if (viewTab === "overview") params.delete("tab");
+    else params.set("tab", viewTab);
+    if (period !== "month") params.set("period", period);
+    else params.delete("period");
+    if (period === "custom") {
+      if (customFrom) params.set("from", customFrom);
+      else params.delete("from");
+      if (customTo) params.set("to", customTo);
+      else params.delete("to");
+    } else {
+      params.delete("from");
+      params.delete("to");
+    }
+    const qs = params.toString();
+    const next = qs ? `/admin/revenue?${qs}` : "/admin/revenue";
+    const current = `/admin/revenue${searchParams.toString() ? `?${searchParams.toString()}` : ""}`;
+    if (current !== next) {
+      router.replace(next, { scroll: false });
+    }
+  }, [customFrom, customTo, isEmbedded, period, router, searchParams, viewTab]);
+
+  useSetAdminPageChrome({
+    title: isOwnRevenue ? "My revenue" : "Revenue",
+    subtitle: periodLabel,
+    icon: TrendingUp,
+    search: {
+      value: search,
+      onChange: setSearch,
+      placeholder: "Search customer or case ref…",
+    },
+    activeFilterCount,
+    onClearFilters: clearFilters,
+    meta: loading ? "Loading…" : `${formatInr(collectedForPeriod)} collected`,
+    syncKey: `${isOwnRevenue}|${loading}|${period}|${customFrom}|${customTo}|${viewTab}|${statusFilter}|${serviceFilter}|${staffFilter}|${search}|${applications.length}`,
+    actions: (
+      <button
+        type="button"
+        onClick={() => void loadDashboard()}
+        disabled={loading}
+        className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-sm font-semibold text-[#102A43] hover:bg-[#F5F7FA] disabled:opacity-60"
+      >
+        <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+        Refresh
+      </button>
+    ),
+    filtersContent: (
+      <>
+        <label className="block text-sm">
+          <span className="text-xs font-semibold text-[#486581]">Period</span>
+          <select
+            value={period}
+            onChange={(e) => applyPeriod(e.target.value as PeriodKey)}
+            className={filterFieldClass}
+          >
+            {PERIOD_OPTIONS.map((option) => (
+              <option key={option.key} value={option.key}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {period === "custom" ? (
+          <>
+            <label className="block text-sm">
+              <span className="text-xs font-semibold text-[#486581]">From</span>
+              <input
+                type="date"
+                value={customFrom}
+                max={customTo || undefined}
+                onChange={(e) => {
+                  setCustomFrom(e.target.value);
+                  setPeriod("custom");
+                }}
+                className={filterFieldClass}
+              />
+            </label>
+            <label className="block text-sm">
+              <span className="text-xs font-semibold text-[#486581]">To</span>
+              <input
+                type="date"
+                value={customTo}
+                min={customFrom || undefined}
+                onChange={(e) => {
+                  setCustomTo(e.target.value);
+                  setPeriod("custom");
+                }}
+                className={filterFieldClass}
+              />
+            </label>
+          </>
+        ) : null}
+        <label className="block text-sm">
+          <span className="text-xs font-semibold text-[#486581]">Status</span>
+          <select
+            value={statusFilter}
+            onChange={(e) => applyStatusFilter(e.target.value as StatusFilter)}
+            className={filterFieldClass}
+          >
+            <option value="all">All money</option>
+            <option value="collected">Collected</option>
+            <option value="pending">Outstanding</option>
+            <option value="refunds">Refunds / disputes</option>
+          </select>
+        </label>
+        <label className="block text-sm">
+          <span className="text-xs font-semibold text-[#486581]">Service</span>
+          <select
+            value={serviceFilter}
+            onChange={(e) => setServiceFilter(e.target.value)}
+            className={filterFieldClass}
+          >
+            <option value="all">All services</option>
+            {serviceOptions.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {!isOwnRevenue ? (
+          <label className="block text-sm">
+            <span className="text-xs font-semibold text-[#486581]">Staff</span>
+            <select
+              value={staffFilter}
+              onChange={(e) => setStaffFilter(e.target.value)}
+              className={filterFieldClass}
+            >
+              <option value="all">All staff</option>
+              {staffOptions.map((staff) => (
+                <option key={staff.id} value={String(staff.id)}>
+                  {staff.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+      </>
+    ),
+  });
 
   if (isOwnRevenue) {
     const staffRevenue = staffKpiSnapshot;
+    const ownCollected =
+      period === "custom"
+        ? collectedForPeriod
+        : period === "today"
+          ? Number(staffRevenue?.revenue_today || 0)
+          : period === "last_30" || period === "month" || period === "week"
+            ? Number(staffRevenue?.revenue_30d || 0)
+            : Number(staffRevenue?.revenue_total || 0);
     return (
       <motion.div
         initial={{ opacity: 0, y: 10 }}
@@ -102,94 +573,46 @@ export default function RevenuePage() {
           {dashboardData?.staff_revenue_summary?.attribution_note ||
             "Revenue from cases where you are on the latest assigned task."}
         </p>
-
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <button
-            type="button"
-            onClick={() => setStaffPeriod("today")}
-            aria-pressed={staffPeriod === "today"}
-            className={`bg-white border rounded-[12px] p-3 text-left transition ${
-              staffPeriod === "today" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
-            }`}
-          >
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-3">
+            <p className="text-xs text-[#627D98]">Collected · {periodShortLabel}</p>
+            <p className="mt-1 text-lg font-heading font-semibold text-[#102A43]">{formatInr(ownCollected)}</p>
+          </div>
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-3">
             <p className="text-xs text-[#627D98]">Today</p>
             <p className="mt-1 text-lg font-heading font-semibold text-[#102A43]">
               {formatInr(Number(staffRevenue?.revenue_today || 0))}
             </p>
-          </button>
-          <button
-            type="button"
-            onClick={() => setStaffPeriod("30d")}
-            aria-pressed={staffPeriod === "30d"}
-            className={`bg-white border rounded-[12px] p-3 text-left transition ${
-              staffPeriod === "30d" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
-            }`}
-          >
-            <p className="text-xs text-[#627D98]">Last 30 days</p>
-            <p className="mt-1 text-lg font-heading font-semibold text-[#102A43]">
-              {formatInr(Number(staffRevenue?.revenue_30d || 0))}
-            </p>
-          </button>
-          <button
-            type="button"
-            onClick={() => setStaffPeriod("total")}
-            aria-pressed={staffPeriod === "total"}
-            className={`bg-white border rounded-[12px] p-3 text-left transition ${
-              staffPeriod === "total" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
-            }`}
-          >
+          </div>
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-3">
             <p className="text-xs text-[#627D98]">All time</p>
             <p className="mt-1 text-lg font-heading font-semibold text-[#102A43]">
               {formatInr(Number(staffRevenue?.revenue_total || 0))}
             </p>
-          </button>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 overflow-hidden">
-            <h2 className="text-[#102A43] font-heading font-semibold mb-2">My revenue (last 7 days)</h2>
-            <div className="h-[260px] w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={dailyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }} barCategoryGap="28%">
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                  <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
-                  <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
-                  <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
-                  <Bar dataKey="actual" fill="#009877" name="My revenue" radius={[6, 6, 0, 0]} maxBarSize={36} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 overflow-hidden">
-            <h2 className="text-[#102A43] font-heading font-semibold mb-2">My revenue split</h2>
-            {serviceRows.length === 0 ? (
-              <p className="text-sm text-[#627D98]">No attributed revenue yet.</p>
-            ) : (
-              <div className="space-y-2 text-sm text-[#486581]">
-                {serviceRows.map((row) => (
-                  <p key={row.service} className="flex flex-wrap items-baseline justify-between gap-2">
-                    <span className="min-w-0 break-words">{row.service}</span>
-                    <span className="shrink-0 font-semibold text-[#102A43]">
-                      {formatInr(row.revenue)} ({row.share.toFixed(1)}%)
-                    </span>
-                  </p>
-                ))}
-                <p className="pt-2 border-t border-[#E5EAF0] text-xs leading-relaxed">
-                  Order {formatInr(Number(staffRevenue?.order_revenue || 0))} · Assessment{" "}
-                  {formatInr(Number(staffRevenue?.audit_revenue || 0))} · Full payment{" "}
-                  {formatInr(Number(staffRevenue?.full_revenue || 0))}
-                </p>
-              </div>
-            )}
           </div>
         </div>
-
-        <Link href="/admin" className="text-sm font-semibold text-[#009877] hover:underline">
-          ← Back to dashboard
-        </Link>
+        <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 overflow-hidden">
+          <h2 className="text-[#102A43] font-heading font-semibold mb-2">My revenue (last 7 days)</h2>
+          <div className="h-[260px] w-full min-w-0">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={dailyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }} barCategoryGap="28%">
+                <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
+                <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
+                <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
+                <Bar dataKey="actual" fill="#009877" name="My revenue" radius={[6, 6, 0, 0]} maxBarSize={36} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
       </motion.div>
     );
   }
+
+  const showOverview = viewTab === "overview";
+  const showPending = viewTab === "pending" || statusFilter === "pending";
+  const showServices = viewTab === "services" || (showOverview && statusFilter !== "pending");
+  const showStaff = viewTab === "staff" || (showOverview && statusFilter === "all");
 
   return (
     <motion.div
@@ -198,172 +621,250 @@ export default function RevenuePage() {
       transition={{ duration: 0.35, ease: "easeOut" }}
       className="space-y-4 font-body max-w-[1300px] mx-auto"
     >
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <button
-          type="button"
-          onClick={() => setKpiFilter((current) => (current === "conversion" ? "all" : "conversion"))}
-          aria-pressed={kpiFilter === "conversion"}
-          className={`bg-white border-[0.5px] rounded-[12px] p-3 text-left transition ${
-            kpiFilter === "conversion" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
-          }`}
-        >
-          <p className="text-xs text-[#627D98]">Conversion</p>
-          <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2"><TrendingUp className="w-4 h-4 text-[#009877]" />{adminKpiSnapshot?.conversion ?? healthMetrics?.conversion ?? "0%"}</p>
-        </button>
-        <button
-          type="button"
-          onClick={() => setKpiFilter((current) => (current === "weekly" ? "all" : "weekly"))}
-          aria-pressed={kpiFilter === "weekly"}
-          className={`bg-white border-[0.5px] rounded-[12px] p-3 text-left transition ${
-            kpiFilter === "weekly" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
-          }`}
-        >
-          <p className="text-xs text-[#627D98]">Weekly collections</p>
-          <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2"><BarChart3 className="w-4 h-4 text-[#0B69B7]" />{formatInr(weeklyCollections)}</p>
-        </button>
-        <button
-          type="button"
-          onClick={() => setKpiFilter((current) => (current === "pending" ? "all" : "pending"))}
-          aria-pressed={kpiFilter === "pending"}
-          className={`bg-white border-[0.5px] rounded-[12px] p-3 text-left transition ${
-            kpiFilter === "pending" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
-          }`}
-        >
-          <p className="text-xs text-[#627D98]">Pending payments</p>
-          <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2"><Landmark className="w-4 h-4 text-[#9C4F17]" />{formatInr(Number(healthMetrics?.pending_payments || 0))}</p>
-        </button>
+      <div className="inline-flex flex-wrap rounded-[10px] border border-[#D9E1EA] bg-white p-1 gap-0.5">
+        {VIEW_TABS.map((tab) => {
+          const active = viewTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => applyViewTab(tab.id)}
+              className={`rounded-[8px] px-3.5 py-1.5 text-xs font-semibold transition ${
+                active ? "bg-[#009877] text-white shadow-sm" : "text-[#486581] hover:bg-[#F5F7FA]"
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <motion.div whileHover={{ y: -2 }} className="bg-white border-[0.5px] border-[#D9E1EA] rounded-[12px] p-4 shadow-sm overflow-hidden">
-          <h2 className="text-[#102A43] font-heading font-semibold mb-2">Daily Revenue vs Expected</h2>
-          <div className="h-[280px] w-full min-w-0">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={dailyRevenue} margin={{ top: 28, right: 16, left: 4, bottom: 8 }} barCategoryGap="22%" barGap={4}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
-                <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
-                <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
-                <Legend verticalAlign="top" height={24} wrapperStyle={{ fontSize: 12 }} />
-                <Bar dataKey="actual" fill="#33A1FD" name="Actual" radius={[6, 6, 0, 0]} maxBarSize={28} />
-                <Bar dataKey="expected" fill="#B87333" name="3-day avg" radius={[6, 6, 0, 0]} maxBarSize={28} />
-              </BarChart>
-            </ResponsiveContainer>
+      {showOverview ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <button
+            type="button"
+            onClick={() => applyStatusFilter(statusFilter === "collected" ? "all" : "collected")}
+            className={`bg-white border rounded-[12px] p-3 text-left transition ${
+              statusFilter === "collected" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
+            }`}
+          >
+            <p className="text-xs text-[#627D98]">Collected</p>
+            <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-[#0B69B7]" />
+              {formatInr(collectedForPeriod)}
+            </p>
+            <p className="mt-1 text-[11px] text-[#627D98]">{periodShortLabel}</p>
+          </button>
+          <button
+            type="button"
+            onClick={() => applyViewTab("pending")}
+            className={`bg-white border rounded-[12px] p-3 text-left transition ${
+              viewTab === "pending" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
+            }`}
+          >
+            <p className="text-xs text-[#627D98]">Outstanding now</p>
+            <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2">
+              <Landmark className="w-4 h-4 text-[#9C4F17]" />
+              {formatInr(outstandingAmount)}
+            </p>
+            <p className="mt-1 text-[11px] text-[#627D98]">
+              {outstandingCount} customers still to pay{period === "custom" ? " in this range" : ""}
+            </p>
+          </button>
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-3">
+            <p className="text-xs text-[#627D98]">Refunds / disputes</p>
+            <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-[#B42318]" />
+              {formatInr(refundsAmount)}
+            </p>
+            <p className="mt-1 text-[11px] text-[#627D98]">Live total</p>
           </div>
-        </motion.div>
-        <motion.div whileHover={{ y: -2 }} className="bg-white border-[0.5px] border-[#D9E1EA] rounded-[12px] p-4 shadow-sm overflow-hidden">
-          <h2 className="text-[#102A43] font-heading font-semibold mb-2">Monthly Trend</h2>
-          <div className="h-[280px] w-full min-w-0">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={monthlyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                <XAxis dataKey="month" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
-                <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
-                <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
-                <Line dataKey="revenue" stroke="#009877" strokeWidth={3} name="Revenue" dot={{ r: 3 }} />
-              </LineChart>
-            </ResponsiveContainer>
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-3">
+            <p className="text-xs text-[#627D98]">Conversion</p>
+            <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[#009877]" />
+              {conversion}
+            </p>
+            <p className="mt-1 text-[11px] text-[#627D98]">Paid cases ÷ leads</p>
           </div>
-        </motion.div>
-      </div>
+        </div>
+      ) : null}
 
-      <div className="bg-white border-[0.5px] border-[#D9E1EA] rounded-[12px] overflow-hidden">
-        <div className="px-4 py-3 border-b border-[#E5EAF0] flex items-center justify-between">
-          <h2 className="text-sm font-heading font-semibold text-[#102A43]">Service revenue split table</h2>
-          <span className="text-xs text-[#627D98]">Live data</span>
+      {showOverview && statusFilter !== "pending" ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 shadow-sm overflow-hidden">
+            <h2 className="text-[#102A43] font-heading font-semibold">Daily collections</h2>
+            <p className="text-xs text-[#627D98] mb-2">Last 7 days · expected = rolling 3-day average</p>
+            <div className="h-[260px] w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={dailyRevenue} margin={{ top: 28, right: 16, left: 4, bottom: 8 }} barCategoryGap="22%" barGap={4}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                  <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
+                  <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
+                  <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
+                  <Legend verticalAlign="top" height={24} wrapperStyle={{ fontSize: 12 }} />
+                  <Bar dataKey="actual" fill="#33A1FD" name="Collected" radius={[6, 6, 0, 0]} maxBarSize={28} />
+                  <Bar dataKey="expected" fill="#B87333" name="3-day avg" radius={[6, 6, 0, 0]} maxBarSize={28} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 shadow-sm overflow-hidden">
+            <h2 className="text-[#102A43] font-heading font-semibold">Monthly trend</h2>
+            <p className="text-xs text-[#627D98] mb-2">Last 6 months</p>
+            <div className="h-[260px] w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={monthlyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                  <XAxis dataKey="month" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
+                  <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
+                  <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
+                  <Line dataKey="revenue" stroke="#009877" strokeWidth={3} name="Revenue" dot={{ r: 3 }} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-[#F5F7FA] text-[#486581]">
-              <tr>
-                <th className="px-4 py-2.5 text-left">Service</th>
-                <th className="px-4 py-2.5 text-left">Share</th>
-                <th className="px-4 py-2.5 text-left">Revenue</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
-              {filteredServiceRows.length === 0 ? (
-                <tr>
-                  <td colSpan={3} className="px-4 py-8 text-center text-[#627D98]">
-                    No services match this KPI filter.
-                  </td>
-                </tr>
-              ) : (
-                filteredServiceRows.map((row) => (
-                  <tr key={row.service}>
-                    <td className="px-4 py-2.5">{row.service}</td>
-                    <td className="px-4 py-2.5">{row.share.toFixed(1)}%</td>
-                    <td className="px-4 py-2.5">{formatInr(row.revenue)}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      ) : null}
 
-      <div className="bg-white border-[0.5px] border-[#D9E1EA] rounded-[12px] p-4 shadow-sm">
-        <h2 className="text-[#102A43] font-heading font-semibold mb-1">Revenue by staff</h2>
-        <p className="text-xs text-[#627D98] mb-3">
-          {dashboardData?.staff_revenue_summary?.attribution_note ||
-            "Credited to the staff member on the latest assigned task per application."}
-        </p>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-[#F5F7FA] text-[#486581]">
-              <tr>
-                <th className="px-4 py-2.5 text-left">Staff</th>
-                <th className="px-4 py-2.5 text-left">Role</th>
-                <th className="px-4 py-2.5 text-left">Last 30 days</th>
-                <th className="px-4 py-2.5 text-left">All time</th>
-                <th className="px-4 py-2.5 text-left">Paid cases</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
-              {filteredStaffRows.length === 0 ? (
+      {showPending ? (
+        <div className="bg-white border border-[#D9E1EA] rounded-[12px] overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#E5EAF0] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-heading font-semibold text-[#102A43]">Customers still to pay</h2>
+              <p className="text-xs text-[#627D98] mt-0.5">
+                {period === "custom" ? "Outstanding in this range" : "Live outstanding"} · {filteredPendingApps.length}
+                {period === "custom" ? "" : ` of ${pendingApps.length}`} · {formatInr(period === "custom" ? filteredPendingAmount : pendingAmount)} due
+              </p>
+            </div>
+            <Link href="/admin/reports?type=pending_payments" className="text-xs font-semibold text-[#009877] hover:underline">
+              Full pending report →
+            </Link>
+          </div>
+          <div className="overflow-x-auto max-h-[460px]">
+            <table className="w-full text-sm">
+              <thead className="sticky top-0 bg-[#F5F7FA] text-[#486581]">
                 <tr>
-                  <td colSpan={5} className="px-4 py-4 text-[#627D98]">
-                    No staff revenue data yet.
-                  </td>
+                  <th className="px-4 py-2.5 text-left">Case</th>
+                  <th className="px-4 py-2.5 text-left">Customer</th>
+                  <th className="px-4 py-2.5 text-left">Service</th>
+                  <th className="px-4 py-2.5 text-left">Status</th>
+                  <th className="px-4 py-2.5 text-left">Amount due</th>
                 </tr>
-              ) : (
-                filteredStaffRows.map((staff) => (
-                  <tr key={staff.id}>
-                    <td className="px-4 py-2.5 font-medium text-[#102A43]">{staff.name}</td>
-                    <td className="px-4 py-2.5 capitalize">{String(staff.role || "").replace(/_/g, " ")}</td>
-                    <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_30d || 0))}</td>
-                    <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_total || 0))}</td>
-                    <td className="px-4 py-2.5">{staff.paid_cases_total ?? 0}</td>
+              </thead>
+              <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
+                {filteredPendingApps.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-8 text-center text-[#627D98]">
+                      No outstanding cases match these filters.
+                    </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  filteredPendingApps.slice(0, 100).map((app) => (
+                    <tr key={app.id} className="hover:bg-[#F8FCFF]">
+                      <td className="px-4 py-2.5 font-medium text-[#102A43]">{app.reference_number}</td>
+                      <td className="px-4 py-2.5">{app.customer_name || "—"}</td>
+                      <td className="px-4 py-2.5">{app.service_name || "—"}</td>
+                      <td className="px-4 py-2.5 capitalize">{String(app.application_status || "—").replace(/_/g, " ")}</td>
+                      <td className="px-4 py-2.5 font-semibold text-[#8D5E12]">
+                        {formatInr(Number(app.amount_due_pence || 0) / 100)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
-        {dashboardData?.staff_revenue_summary ? (
-          <p className="text-xs text-[#627D98] mt-3">
-            Unattributed (no task assignee): {formatInr(dashboardData.staff_revenue_summary.unattributed_revenue_total ?? 0)} all
-            time · {formatInr(dashboardData.staff_revenue_summary.unattributed_revenue_window ?? 0)} last 30 days
+      ) : null}
+
+      {showServices ? (
+        <div className="bg-white border border-[#D9E1EA] rounded-[12px] overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#E5EAF0] flex items-center justify-between">
+            <h2 className="text-sm font-heading font-semibold text-[#102A43]">Revenue by service</h2>
+            <span className="text-xs text-[#627D98]">{periodLabel}</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-[#F5F7FA] text-[#486581]">
+                <tr>
+                  <th className="px-4 py-2.5 text-left">Service</th>
+                  <th className="px-4 py-2.5 text-left">Share</th>
+                  <th className="px-4 py-2.5 text-left">Collected</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
+                {serviceRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="px-4 py-8 text-center text-[#627D98]">
+                      No service revenue for this filter.
+                    </td>
+                  </tr>
+                ) : (
+                  serviceRows.map((row) => (
+                    <tr key={row.service}>
+                      <td className="px-4 py-2.5">{row.service}</td>
+                      <td className="px-4 py-2.5">{row.share.toFixed(1)}%</td>
+                      <td className="px-4 py-2.5 font-semibold text-[#102A43]">{formatInr(row.revenue)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      {showStaff ? (
+        <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 shadow-sm">
+          <h2 className="text-[#102A43] font-heading font-semibold mb-1 inline-flex items-center gap-2">
+            <Users className="h-4 w-4 text-[#009877]" />
+            Revenue by staff
+          </h2>
+          <p className="text-xs text-[#627D98] mb-3">
+            {dashboardData?.staff_revenue_summary?.attribution_note ||
+              "Credited to the staff member on the latest assigned task."}
           </p>
-        ) : null}
-      </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-[#F5F7FA] text-[#486581]">
+                <tr>
+                  <th className="px-4 py-2.5 text-left">Staff</th>
+                  <th className="px-4 py-2.5 text-left">Role</th>
+                  <th className="px-4 py-2.5 text-left">Last 30 days</th>
+                  <th className="px-4 py-2.5 text-left">All time</th>
+                  <th className="px-4 py-2.5 text-left">Paid cases</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
+                {staffRevenueRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-4 text-[#627D98]">
+                      No staff revenue for this filter.
+                    </td>
+                  </tr>
+                ) : (
+                  staffRevenueRows.map((staff) => (
+                    <tr key={staff.id}>
+                      <td className="px-4 py-2.5 font-medium text-[#102A43]">{staff.name}</td>
+                      <td className="px-4 py-2.5 capitalize">{String(staff.role || "").replace(/_/g, " ")}</td>
+                      <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_30d || 0))}</td>
+                      <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_total || 0))}</td>
+                      <td className="px-4 py-2.5">{staff.paid_cases_total ?? 0}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
 
-      <div className="space-y-2">
-        <details className="bg-white border border-[#D9E1EA] rounded-[12px] p-3 group">
-          <summary className="list-none cursor-pointer text-sm font-heading font-semibold text-[#102A43] flex items-center justify-between">
-            Revenue insights
-            <span className="text-[#627D98] group-open:rotate-180 transition-transform">⌄</span>
-          </summary>
-          <p className="mt-2 text-sm text-[#486581]">OCI remains the strongest contributor. Weekend collections are softer, indicating opportunity for remarketing.</p>
-        </details>
-        <details className="bg-white border border-[#D9E1EA] rounded-[12px] p-3 group">
-          <summary className="list-none cursor-pointer text-sm font-heading font-semibold text-[#102A43] flex items-center justify-between">
-            CPA and marketing notes
-            <span className="text-[#627D98] group-open:rotate-180 transition-transform">⌄</span>
-          </summary>
-          <p className="mt-2 text-sm text-[#486581]">Current blended CPA is ₹1,240. Focus on higher-intent lead sources to improve conversion-to-cost ratio.</p>
-        </details>
-      </div>
+      {statusFilter === "refunds" ? (
+        <div className="rounded-[12px] border border-[#FECDCA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#9B1C1C]">
+          Refunds / disputes currently total {formatInr(refundsAmount)}. Acknowledge disputes within 4 business hours and retry failed payments at 15 min, 2 hr, and 24 hr.
+        </div>
+      ) : null}
     </motion.div>
   );
 }

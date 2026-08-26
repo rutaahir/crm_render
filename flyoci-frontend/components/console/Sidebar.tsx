@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { cn } from "@/lib/utils";
 import Image from "next/image";
 import { motion, AnimatePresence } from "framer-motion";
@@ -46,15 +46,14 @@ import {
   hasMyActiveCasesAccess,
 } from "@/lib/admin-auth";
 import { canAccessAdminRoute } from "@/lib/admin-console-nav";
+import { adminDashboardOpenHref, isDashboardEmbedRoute } from "@/components/console/DashboardEmbedPanel";
 import {
   BarChart3,
-  Briefcase,
   Users,
   KanbanSquare,
   PieChart,
   TriangleAlert,
   Landmark,
-  CreditCard,
   ReceiptText,
   Settings,
   ChevronLeft,
@@ -67,7 +66,6 @@ import {
   KeyRound,
   Logs,
   Bell,
-  Activity,
   UserCog,
   ClipboardList,
   FolderArchive,
@@ -296,6 +294,9 @@ export function Sidebar({
   setMobileOpen: (val: boolean) => void;
 }) {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const openHref = searchParams.get("open") || "";
+  const openPath = openHref.split("?")[0] || "";
   const { adminUser } = useAdminAuth();
 
   const role = adminUser?.role;
@@ -383,8 +384,6 @@ export function Sidebar({
         id: "team",
         label: "Team",
         items: [
-          { name: "Performance", href: "/admin/team-performance", icon: Activity },
-          { name: "Staff", href: "/admin/staff", icon: Briefcase },
           { name: "Case routing", href: "/admin/routing", icon: GitBranch },
           { name: "Services & Categories", href: "/admin/services", icon: Layers },
           { name: "Origin countries", href: "/admin/origin-countries", icon: Globe2 },
@@ -406,7 +405,6 @@ export function Sidebar({
         items: [
           { name: "Reports", href: "/admin/reports", icon: PieChart },
           { name: "Revenue", href: "/admin/revenue", icon: Landmark },
-          { name: "Billing", href: "/admin/billing", icon: CreditCard },
           { name: "Misc Charges", href: "/admin/misc-charges", icon: ReceiptText },
           { name: "Alerts", href: "/admin/alerts", icon: TriangleAlert },
         ],
@@ -670,10 +668,28 @@ export function Sidebar({
       collapsed && "lg:justify-center lg:px-0",
     );
 
-  const isItemActive = (href: string) =>
-    pathname === href ||
-    (href !== dashboardHref && href !== "/admin" && pathname?.startsWith(href)) ||
-    (href === dashboardHref && (pathname === "/admin" || pathname === "/admin/easyfly"));
+  const stayHome = dashboardHref === "/admin/easyfly" ? null : "/admin";
+  const navHref = (href: string) => {
+    if (!stayHome) return href;
+    if (href === dashboardHref || href === "/admin") return stayHome;
+    if (isDashboardEmbedRoute(href)) return adminDashboardOpenHref(href, stayHome);
+    return href;
+  };
+
+  const isItemActive = (href: string) => {
+    const isDash = href === dashboardHref || href === "/admin";
+    if (isDash) {
+      return (pathname === "/admin" || pathname === dashboardHref) && !openHref;
+    }
+    if (openPath) {
+      if (href === "/admin/easyfly") return openPath === href || openPath.startsWith("/admin/easyfly/");
+      return openPath === href || openPath.startsWith(`${href}/`);
+    }
+    return (
+      pathname === href ||
+      (href !== dashboardHref && href !== "/admin" && Boolean(pathname?.startsWith(href)))
+    );
+  };
 
   return (
     <>
@@ -783,7 +799,9 @@ export function Sidebar({
                                     <motion.div
                                       whileHover={{ x: collapsed ? 0 : 2 }}
                                       whileTap={{ scale: 0.99 }}
-                                      className={linkClass(Boolean(pathname?.startsWith("/admin/easyfly")))}
+                                      className={linkClass(Boolean(
+                                        pathname?.startsWith("/admin/easyfly") || openPath.startsWith("/admin/easyfly"),
+                                      ))}
                                       ref={triggerRef}
                                       onClick={() =>
                                         setEasyFlyOpen((v) => {
@@ -822,11 +840,11 @@ export function Sidebar({
                                             {easyFlySubItems.map((sub) => (
                                               <Link
                                                 key={sub.href}
-                                                href={sub.href}
+                                                href={navHref(sub.href)}
                                                 onClick={() => setMobileOpen(false)}
                                                 className={cn(
                                                   "flex items-center gap-2 px-2 py-2 rounded-[8px] transition-colors font-body text-sm",
-                                                  pathname === sub.href || pathname?.startsWith(sub.href)
+                                                  isItemActive(sub.href)
                                                     ? "bg-[#009877]/10 text-[#006F57] font-semibold"
                                                     : "text-slate-600 hover:bg-[#F5F7FA] hover:text-slate-900",
                                                 )}
@@ -862,7 +880,7 @@ export function Sidebar({
                                   {...itemHandle}
                                 >
                                   <Link
-                                    href={item.href}
+                                    href={navHref(item.href)}
                                     className={linkClass(isActive)}
                                     title={collapsed ? item.name : undefined}
                                     onClick={() => setMobileOpen(false)}
@@ -926,11 +944,11 @@ export function Sidebar({
               {easyFlySubItems.map((sub) => (
                 <Link
                   key={sub.href}
-                  href={sub.href}
+                  href={navHref(sub.href)}
                   onClick={() => setEasyFlyOpen(false)}
                   className={cn(
                     "flex items-center gap-2 px-3 py-2 transition-colors font-body text-sm mx-1 rounded-[8px]",
-                    pathname === sub.href || pathname?.startsWith(sub.href)
+                    isItemActive(sub.href)
                       ? "bg-[#009877]/10 text-[#006F57] font-semibold"
                       : "text-slate-600 hover:bg-[#F5F7FA] hover:text-slate-900",
                   )}

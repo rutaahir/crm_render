@@ -23,7 +23,6 @@ import {
   Plane,
   FolderArchive,
   UserCog,
-  CreditCard,
   Landmark,
   PieChart as PieChartIcon,
   Newspaper,
@@ -35,7 +34,8 @@ import {
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
 import { WorkloadView } from "@/components/console/workload/WorkloadView";
 import { KanbanView } from "@/components/console/kanban/KanbanView";
-import { canEmbedAdminHref, DashboardEmbedPanel } from "@/components/console/DashboardEmbedPanel";
+import { canEmbedAdminHref, DashboardEmbedPanel, adminDashboardOpenHref } from "@/components/console/DashboardEmbedPanel";
+import { labelForAdminHref } from "@/lib/admin-dash-open";
 import {
   XAxis,
   YAxis,
@@ -72,7 +72,7 @@ import {
   type AdminTaskItem,
 } from "@/lib/admin-auth";
 import toast from "react-hot-toast";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { SlideOverPanel } from "@/components/console/kanban/SlideOverPanel";
 import { useAdminCaseSlideOver } from "@/components/console/kanban/useAdminCaseSlideOver";
 import { subscribeOpenAdminCase } from "@/lib/admin-open-case";
@@ -178,6 +178,12 @@ function startOfToday() {
   return d;
 }
 
+function startOfThisMonth() {
+  const d = startOfToday();
+  d.setDate(1);
+  return d;
+}
+
 function daysAgo(n: number) {
   const d = startOfToday();
   d.setDate(d.getDate() - n);
@@ -244,44 +250,47 @@ function getPendingPaymentDetail(app: AdminApplication): {
 
 function matchesDashboardKpi(app: AdminApplication, kpi: DashboardKpiKey) {
   const created = appCreatedAt(app);
-  const status = String(app.application_status || "").toLowerCase();
   const auditStatus = String(app.audit_payment_status || "").toLowerCase();
   const pending = getPendingPaymentDetail(app);
+  const inThisMonth = Boolean(created && created >= startOfThisMonth());
 
   switch (kpi) {
     case "all":
       return true;
     case "leads":
-      return Boolean(created && created >= daysAgo(30));
+      return inThisMonth;
     case "today":
       return Boolean(created && created >= startOfToday());
     case "converted":
-      return isPaidApplication(app);
+      return isPaidApplication(app) && inThisMonth;
     case "revenue":
-      return isPaidApplication(app);
+      return isPaidApplication(app) && inThisMonth;
     case "audit":
-      return auditStatus === "paid" || auditStatus === "succeeded" || auditStatus === "complete";
+      return (
+        inThisMonth &&
+        (auditStatus === "paid" || auditStatus === "succeeded" || auditStatus === "complete")
+      );
     case "avg_ticket":
-      return isPaidApplication(app);
+      return isPaidApplication(app) && inThisMonth;
     case "pending":
-      // Match money still owed: amount due, unpaid audit, or quoted unpaid
+      // Current outstanding — who still owes (not limited to this month)
       return !isPaidApplication(app) && pending.amountPence > 0;
     default:
       return true;
   }
 }
 
-const KPI_LABELS: Record<Exclude<DashboardKpiKey, "all">, string> = {
-  leads: "Total Leads",
+const KPI_LABELS: Record<Exclude<DashboardKpiKey, "all" | "alerts">, string> = {
+  leads: "Total Leads (this month)",
   today: "Today's Leads",
-  converted: "Converted",
-  revenue: "Revenue ₹",
-  audit: "Audit ₹",
-  avg_ticket: "Avg ticket",
-  pending: "Pending pay",
+  converted: "Converted (this month)",
+  revenue: "Revenue (this month)",
+  audit: "Audit ₹ (this month)",
+  avg_ticket: "Avg ticket (this month)",
+  pending: "Pending pay (current)",
 };
 
-const KPI_DETAIL_LINKS: Record<Exclude<DashboardKpiKey, "all">, { href: string; label: string }> = {
+const KPI_DETAIL_LINKS: Record<Exclude<DashboardKpiKey, "all" | "alerts">, { href: string; label: string }> = {
   leads: { href: "/admin/reports?type=leads", label: "Leads report" },
   today: { href: "/admin/workload", label: "Open workload" },
   converted: { href: "/admin/reports?type=leads", label: "Conversion report" },
@@ -318,8 +327,7 @@ const CONSOLE_LINKS: Array<{
   {
     group: "Money",
     items: [
-      { href: "/admin/billing", label: "Billing", icon: CreditCard, hint: "Payments due" },
-      { href: "/admin/revenue", label: "Revenue", icon: Landmark, hint: "Collections" },
+      { href: "/admin/revenue", label: "Revenue", icon: Landmark, hint: "Collections & outstanding" },
       { href: "/admin/reports", label: "Reports", icon: PieChartIcon, hint: "All reports" },
       { href: "/admin/easyfly", label: "EasyFly", icon: Plane, hint: "Bookings" },
     ],
@@ -346,6 +354,8 @@ const CONSOLE_LINKS: Array<{
 
 export default function ConsoleDashboard() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const openHref = searchParams.get("open");
   const { adminUser, isBootstrapped } = useAdminAuth();
   const [activeKpi, setActiveKpi] = useState<DashboardKpiKey>("all");
   const [pendingServiceFilter, setPendingServiceFilter] = useState<string | null>(null);
@@ -375,7 +385,8 @@ export default function ConsoleDashboard() {
     setWorkloadFocusTab(null);
     setDashTab(tab);
     if (tab !== "cases") setCaseStatusFilter(null);
-  }, []);
+    if (searchParams.get("open")) router.replace("/admin", { scroll: false });
+  }, [router, searchParams]);
 
   // Workload / Pipeline tabs: prefer native in-page views (not generic embed).
   const openNativeDashTab = useCallback((tab: "workload" | "pipeline") => {
@@ -385,7 +396,8 @@ export default function ConsoleDashboard() {
     setEmbeddedPage(null);
     setWorkloadFocusTab(null);
     setDashTab(tab);
-  }, []);
+    if (searchParams.get("open")) router.replace("/admin", { scroll: false });
+  }, [router, searchParams]);
 
   const openAdminInDash = useCallback((href: string, label: string) => {
     setActiveKpi("all");
@@ -400,11 +412,7 @@ export default function ConsoleDashboard() {
     // Workload / Pipeline: stay on dashboard (native tabs for admins, embed for staff home).
     if (path === "/admin/workload" || path === "/admin/kanban") {
       if (ownRevenue) {
-        setEmbeddedPage({ href, label });
-        if (path === "/admin/workload") {
-          setWorkloadFocusTab(tabFromQuery);
-          setWorkloadFocusNonce((n) => n + 1);
-        }
+        router.replace(adminDashboardOpenHref(href), { scroll: false });
         return;
       }
       setEmbeddedPage(null);
@@ -415,15 +423,15 @@ export default function ConsoleDashboard() {
         setWorkloadFocusTab(null);
       }
       setDashTab(path === "/admin/workload" ? "workload" : "pipeline");
+      if (searchParams.get("open")) router.replace("/admin", { scroll: false });
       return;
     }
     if (canEmbedAdminHref(href)) {
-      setDashTab("ops");
-      setEmbeddedPage({ href, label });
+      router.replace(adminDashboardOpenHref(href), { scroll: false });
       return;
     }
-    router.push(href);
-  }, [router, dashboardData, adminUser?.role]);
+    router.push(adminDashboardOpenHref(href));
+  }, [adminUser?.role, dashboardData, router, searchParams]);
 
   const {
     selectedCase,
@@ -448,6 +456,22 @@ export default function ConsoleDashboard() {
       });
     });
   }, [openCaseByApplicationId, embeddedPage?.href]);
+
+  useEffect(() => {
+    if (!openHref) {
+      setEmbeddedPage(null);
+      return;
+    }
+    setActiveKpi("all");
+    setPendingServiceFilter(null);
+    setCaseStatusFilter(null);
+    setEmbeddedPage({ href: openHref, label: labelForAdminHref(openHref) });
+  }, [openHref]);
+
+  useEffect(() => {
+    if (!embeddedPage) return;
+    document.getElementById("admin-main-scroll")?.scrollTo({ top: 0, behavior: "auto" });
+  }, [embeddedPage?.href]);
 
   const [applications, setApplications] = useState<AdminApplication[]>([]);
   const [taskItems, setTaskItems] = useState<AdminTaskItem[]>([]);
@@ -560,6 +584,9 @@ export default function ConsoleDashboard() {
     avg_ticket_size: dashboardData?.kpi_snapshot?.avg_ticket_size ?? 0,
   };
   const dailyRevenue = dashboardData?.daily_revenue ?? [];
+  const monthlyRevenue = dashboardData?.monthly_revenue ?? [];
+  const thisMonthRevenue =
+    monthlyRevenue.length > 0 ? Number(monthlyRevenue[monthlyRevenue.length - 1]?.revenue || 0) : 0;
   const serviceRevenueBreakdown = dashboardData?.service_revenue_breakdown ?? [];
   const pipelineOverview = dashboardData?.pipeline_overview ?? [];
   const failedLogins = dashboardData?.failed_logins ?? 0;
@@ -806,6 +833,20 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
     return displayedApplications.reduce((sum, app) => sum + getPendingPaymentDetail(app).amountPence, 0);
   }, [activeKpi, displayedApplications]);
 
+  const thisMonthApps = useMemo(
+    () => applications.filter((app) => {
+      const created = appCreatedAt(app);
+      return Boolean(created && created >= startOfThisMonth());
+    }),
+    [applications],
+  );
+  const thisMonthLeads = thisMonthApps.length;
+  const thisMonthConverted = thisMonthApps.filter(isPaidApplication).length;
+  const thisMonthConversion =
+    thisMonthLeads > 0 ? `${((thisMonthConverted / thisMonthLeads) * 100).toFixed(1)}%` : "0%";
+  const thisMonthAvgTicket =
+    thisMonthConverted > 0 && thisMonthRevenue > 0 ? thisMonthRevenue / thisMonthConverted : kpiSnapshot.avg_ticket_size;
+
   const recentApplications = useMemo(
     () =>
       [...applications]
@@ -941,7 +982,8 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
 
   const toggleKpi = (key: Exclude<DashboardKpiKey, "all">) => {
     setPendingServiceFilter(null);
-    setEmbeddedPage(null);
+    if (searchParams.get("open")) router.replace("/admin", { scroll: false });
+    else setEmbeddedPage(null);
     setActiveKpi((current) => {
       const next = current === key ? "all" : key;
       if (next === "alerts") {
@@ -958,11 +1000,11 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
   };
 
   useSetAdminPageChrome({
-    title: isOwnRevenueDashboard ? "My Dashboard" : "FlyOCI Console",
+    title: isOwnRevenueDashboard ? "My Dashboard" : embeddedPage ? embeddedPage.label : "FlyOCI Console",
     subtitle: isOwnRevenueDashboard
       ? "Your assigned cases"
       : embeddedPage
-        ? `Open on dashboard · ${embeddedPage.label}`
+        ? "Opened on this dashboard"
         : dashTab !== "overview"
           ? DASH_TABS.find((t) => t.id === dashTab)?.label
           : `${roleLabel} · site overview`,
@@ -982,7 +1024,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               : undefined,
     actions: (
       <>
-        {!isOwnRevenueDashboard ? (
+        {!isOwnRevenueDashboard && !embeddedPage ? (
           <>
             <button
               type="button"
@@ -1033,10 +1075,10 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
             </button>
             <button
               type="button"
-              onClick={() => openAdminInDash("/admin/billing", "Billing")}
+              onClick={() => openAdminInDash("/admin/revenue?tab=pending", "Revenue")}
               className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#102A43] hover:bg-[#F5F7FA]"
             >
-              Billing
+              Revenue
             </button>
           </>
         ) : null}
@@ -1270,7 +1312,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
             <div className="flex flex-wrap items-center gap-1 rounded-[10px] border border-[#D9E1EA] bg-white p-1">
               <button
                 type="button"
-                onClick={() => setEmbeddedPage(null)}
+                onClick={() => router.replace("/admin", { scroll: false })}
                 className="rounded-[8px] px-3 py-1.5 text-xs font-semibold text-[#486581] hover:bg-[#F5F7FA]"
               >
                 My dashboard
@@ -1434,7 +1476,24 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         documentsError={documentsError}
         onStageResolved={handleStageResolved}
       />
-      {isFounderView ? (
+      {embeddedPage ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => router.replace("/admin", { scroll: false })}
+              className="rounded-[8px] border border-[#D9E1EA] bg-white px-3 py-1.5 text-xs font-semibold text-[#486581] hover:bg-[#F5F7FA]"
+            >
+              ← Dashboard
+            </button>
+            <span className="rounded-[8px] bg-[#009877] px-3 py-1.5 text-xs font-semibold text-white">
+              {embeddedPage.label}
+            </span>
+          </div>
+          <DashboardEmbedPanel href={embeddedPage.href} />
+        </div>
+      ) : null}
+      {isFounderView && !embeddedPage ? (
         <button
           type="button"
           onClick={() => openAdminInDash("/admin/workload?tab=reassigns", "Workload")}
@@ -1468,12 +1527,12 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           </div>
         </button>
       ) : null}
-      {!isOwnRevenueDashboard && (
+      {!isOwnRevenueDashboard && !embeddedPage && (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-8 gap-2">
           <StatCard
             title="Total Leads"
-            value={kpiSnapshot.total_leads}
-            trend="30d"
+            value={thisMonthLeads}
+            trend="This month"
             isPositive={true}
             icon={Users}
             colorClass="text-[#009877]"
@@ -1484,7 +1543,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           <StatCard
             title="Today's Leads"
             value={kpiSnapshot.todays_leads}
-            trend="Live"
+            trend="Today"
             isPositive={true}
             icon={Briefcase}
             colorClass="text-[#33A1FD]"
@@ -1494,8 +1553,8 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           />
           <StatCard
             title="Converted"
-            value={kpiSnapshot.converted}
-            trend={kpiSnapshot.conversion}
+            value={thisMonthConverted}
+            trend={thisMonthConversion}
             isPositive={true}
             icon={SearchCheck}
             colorClass="text-[#009877]"
@@ -1505,8 +1564,8 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           />
           <StatCard
             title="Revenue ₹"
-            value={`₹${kpiSnapshot.revenue_today.toLocaleString("en-IN")}`}
-            trend="Today"
+            value={`₹${thisMonthRevenue.toLocaleString("en-IN")}`}
+            trend="This month"
             isPositive={true}
             icon={IndianRupee}
             colorClass="text-[#B87333]"
@@ -1527,8 +1586,8 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           />
           <StatCard
             title="Avg ticket"
-            value={`₹${kpiSnapshot.avg_ticket_size.toLocaleString("en-IN")}`}
-            trend="Rolling"
+            value={`₹${Math.round(thisMonthAvgTicket).toLocaleString("en-IN")}`}
+            trend="This month"
             isPositive={true}
             icon={Banknote}
             colorClass="text-[#33A1FD]"
@@ -1539,7 +1598,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           <StatCard
             title="Pending pay"
             value={`₹${kpiSnapshot.pending_payments.toLocaleString("en-IN")}`}
-            trend="Attention"
+            trend="Current · click list"
             isPositive={false}
             icon={Clock}
             colorClass="text-[#DC2626]"
@@ -1561,13 +1620,13 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         </div>
       )}
 
-      {!isOwnRevenueDashboard && activeKpi === "all" ? (
+      {!isOwnRevenueDashboard && !embeddedPage && activeKpi === "all" ? (
         <p className="-mt-2 text-[11px] text-[#829AB1]">
-          Click a KPI to filter cases or expand alerts · use tabs below for Cases, Money, and Ops shortcuts
+          Default metrics = this calendar month · click Pending pay to list who still owes · Last 30 days is in Reports filters
         </p>
       ) : null}
 
-      {!isOwnRevenueDashboard && activeKpi === "all" ? (
+      {!isOwnRevenueDashboard && !embeddedPage && activeKpi === "all" ? (
         <div className="rounded-[10px] border border-[#F0D2A8] bg-[#FFFBF5] p-3.5">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1626,16 +1685,19 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         </div>
       ) : null}
 
-      {!isOwnRevenueDashboard && activeKpi !== "all" && activeKpi !== "alerts" ? (
+      {!isOwnRevenueDashboard && !embeddedPage && activeKpi !== "all" && activeKpi !== "alerts" ? (
         <section className="rounded-[12px] border border-[#D9E1EA] bg-white overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF0] px-4 py-3">
             <div>
               <h2 className="text-sm font-heading font-semibold text-[#102A43]">
-                {KPI_LABELS[activeKpi]} · filtered applications
+                {activeKpi === "pending"
+                  ? "Customers with payment pending"
+                  : `${KPI_LABELS[activeKpi]} · filtered applications`}
               </h2>
               <p className="text-xs text-[#627D98] mt-0.5">
-                Showing {displayedApplications.length} of {applications.length}
-                {activeKpi === "pending" ? ` · total due ${formatInr(pendingFilterTotal / 100)}` : ""}
+                {activeKpi === "pending"
+                  ? `Who still owes · ${displayedApplications.length} cases · total due ${formatInr(pendingFilterTotal / 100)}`
+                  : `Showing ${displayedApplications.length} of ${applications.length}`}
                 {pendingServiceFilter ? ` · ${pendingServiceFilter}` : ""}
                 {" · "}
                 {pendingServiceFilter
@@ -1657,10 +1719,10 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               {activeKpi === "pending" ? (
                 <button
                   type="button"
-                  onClick={() => openAdminInDash("/admin/billing", "Billing")}
+                  onClick={() => openAdminInDash("/admin/revenue?tab=pending", "Revenue")}
                   className="text-xs font-semibold text-[#0B69B7] hover:underline"
                 >
-                  Open billing →
+                  Open outstanding →
                 </button>
               ) : null}
               <button
@@ -1792,7 +1854,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         </section>
       ) : null}
 
-      {!isOwnRevenueDashboard && activeKpi === "alerts" ? (
+      {!isOwnRevenueDashboard && !embeddedPage && activeKpi === "alerts" ? (
         <section className="rounded-[12px] border border-[#D9E1EA] bg-white overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF0] px-4 py-3">
             <div>
@@ -1917,11 +1979,11 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         </section>
       ) : null}
 
-      {!isOwnRevenueDashboard && activeKpi === "all" ? (
+      {!isOwnRevenueDashboard && !embeddedPage && activeKpi === "all" ? (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center gap-1 rounded-[10px] border border-[#D9E1EA] bg-white p-1">
             {DASH_TABS.map((tab) => {
-              const active = !embeddedPage && dashTab === tab.id;
+              const active = dashTab === tab.id;
               return (
                 <button
                   key={tab.id}
@@ -1939,30 +2001,12 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                 </button>
               );
             })}
-            {embeddedPage ? (
-              <span className="rounded-[8px] bg-[#0B69B7] px-3 py-1.5 text-xs font-semibold text-white shadow-sm">
-                {embeddedPage.label}
-              </span>
-            ) : null}
             <p className="ml-auto hidden px-2 text-[11px] text-[#829AB1] sm:block">
               Tabs and shortcuts open here — no page redirect
             </p>
           </div>
 
-          {embeddedPage ? (
-            <div className="space-y-3">
-              <button
-                type="button"
-                onClick={() => setEmbeddedPage(null)}
-                className="text-sm font-semibold text-[#0B69B7] hover:underline"
-              >
-                ← Back to {DASH_TABS.find((t) => t.id === dashTab)?.label || "dashboard"}
-              </button>
-              <DashboardEmbedPanel href={embeddedPage.href} />
-            </div>
-          ) : null}
-
-          {!embeddedPage && dashTab === "overview" ? (
+          {dashTab === "overview" ? (
             <>
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
                 <div className="rounded-[10px] border border-[#D9E1EA] bg-white p-3.5 lg:col-span-8">
@@ -2403,14 +2447,14 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
                 {[
                   {
-                    label: "Pending pay",
+                    label: "Pending pay (current)",
                     value: formatInr(kpiSnapshot.pending_payments),
                     href: "/admin/reports?type=pending_payments",
                     action: () => toggleKpi("pending"),
                   },
                   {
-                    label: "Revenue today",
-                    value: formatInr(kpiSnapshot.revenue_today),
+                    label: "Revenue (this month)",
+                    value: formatInr(thisMonthRevenue),
                     href: "/admin/reports?type=revenue",
                     action: () => toggleKpi("revenue"),
                   },
@@ -2421,8 +2465,8 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                     action: () => toggleKpi("audit"),
                   },
                   {
-                    label: "Avg ticket",
-                    value: formatInr(kpiSnapshot.avg_ticket_size),
+                    label: "Avg ticket (this month)",
+                    value: formatInr(thisMonthAvgTicket),
                     href: "/admin/revenue",
                     action: () => toggleKpi("avg_ticket"),
                   },
@@ -2459,10 +2503,10 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                     <h2 className="text-sm font-heading font-semibold text-[#102A43]">Pending by service</h2>
                     <button
                       type="button"
-                      onClick={() => openAdminInDash("/admin/billing", "Billing")}
+                      onClick={() => openAdminInDash("/admin/revenue?tab=pending", "Revenue")}
                       className="text-xs font-semibold text-[#0B69B7] hover:underline"
                     >
-                      Billing →
+                      Outstanding →
                     </button>
                   </div>
                   {pendingByService.length === 0 ? (
@@ -2523,8 +2567,8 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               </div>
 
               <div className="flex flex-wrap gap-2">
-                <button type="button" onClick={() => openAdminInDash("/admin/billing", "Billing")} className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#009877] px-3 py-2 text-xs font-semibold text-white hover:bg-[#007B61]">
-                  <CreditCard className="h-3.5 w-3.5" /> Billing
+                <button type="button" onClick={() => openAdminInDash("/admin/revenue?tab=pending", "Revenue")} className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#009877] px-3 py-2 text-xs font-semibold text-white hover:bg-[#007B61]">
+                  <Landmark className="h-3.5 w-3.5" /> Outstanding
                 </button>
                 <button type="button" onClick={() => openAdminInDash("/admin/revenue", "Revenue")} className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#D9E1EA] bg-white px-3 py-2 text-xs font-semibold text-[#102A43] hover:bg-[#F5F7FA]">
                   <Landmark className="h-3.5 w-3.5" /> Revenue
@@ -2638,7 +2682,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         </div>
       )}
 
-      {!isFounderView && !isOpsView && !isOwnRevenueDashboard && (
+      {!isFounderView && !isOpsView && !isOwnRevenueDashboard && !embeddedPage && (
         <div className="bg-white rounded-[10px] border-[0.5px] border-[#D9E1EA] px-4 py-3">
           <p className="text-sm text-[#486581]">
             Read-only mode active for this role. Strategic reports remain restricted to Admin / CEO and

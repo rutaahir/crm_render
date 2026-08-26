@@ -2183,7 +2183,7 @@ export const confirmStaffForgotPassword = async (token: string, newPassword: str
   await parseApiResponse(response);
 };
 
-export type TeamPerformancePeriod = "day" | "week" | "month" | "all";
+export type TeamPerformancePeriod = "day" | "week" | "month" | "last_30" | "all";
 
 export const getAdminDashboardOverview = async (options?: { teamPeriod?: TeamPerformancePeriod }) => {
   const params = new URLSearchParams();

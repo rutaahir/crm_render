@@ -96,7 +96,8 @@ function HomeFeeCard({ service, auditFee }: { service: CatalogService; auditFee:
 
 /** Home Our Services and Fees — driven by GET /public/pricing + homepage settings. */
 export function ServiceFees() {
-  const { services, loading, fromFallback, auditFee } = usePublicPricing();
+  // Force refresh so admin featured-service toggles show promptly on homepage.
+  const { services, loading, fromFallback, auditFee } = usePublicPricing({ force: true });
   const [settings, setSettings] = useState<PublicHomepageSettings>({
     pricing_preview_count: 6,
     pricing_title: "Our services & fees",
@@ -116,7 +117,8 @@ export function ServiceFees() {
   const eligible = services.filter((s) => s.serviceType !== "document_audit");
   const featured = eligible.filter((s) => s.showOnHomepage);
   const pool = featured.length > 0 ? featured : eligible;
-  const homeServices = pool.slice(0, Math.max(1, settings.pricing_preview_count || 6));
+  const previewCount = Math.max(1, Math.min(24, Number(settings.pricing_preview_count) || 6));
+  const homeServices = pool.slice(0, previewCount);
 
   return (
     <section className="bg-transparent">
@@ -137,7 +139,7 @@ export function ServiceFees() {
 
         {loading ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 md:gap-4">
-            {Array.from({ length: Math.min(6, settings.pricing_preview_count || 6) }).map((_, i) => (
+            {Array.from({ length: Math.min(6, previewCount) }).map((_, i) => (
               <FeeCardSkeleton key={i} />
             ))}
           </div>

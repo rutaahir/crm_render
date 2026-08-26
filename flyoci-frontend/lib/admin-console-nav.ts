@@ -26,7 +26,7 @@ export const ADMIN_ROUTE_MODULE_KEY: Record<string, string> = {
   "/admin/alerts": "alerts",
   "/admin/team": "team",
   "/admin/revenue": "revenue",
-  "/admin/billing": "billing",
+  "/admin/billing": "revenue",
   "/admin/misc-charges": "billing",
   "/admin/settings": "settings",
   "/admin/security": "settings",

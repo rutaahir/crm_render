@@ -24,15 +24,16 @@ type UsePublicPricingState = {
  * Shared public pricing hook. Uses module-level session cache so multiple
  * components (home, pricing, services listing) share one network request.
  */
-export function usePublicPricing(): UsePublicPricingState {
+export function usePublicPricing(options?: { force?: boolean }): UsePublicPricingState {
   const [services, setServices] = useState<CatalogService[]>([]);
   const [loading, setLoading] = useState(true);
   const [fromFallback, setFromFallback] = useState(false);
+  const force = Boolean(options?.force);
 
   useEffect(() => {
     let cancelled = false;
 
-    void fetchPublicPricing().then((result) => {
+    void fetchPublicPricing({ force }).then((result) => {
       if (cancelled) return;
       setServices(result.services);
       setFromFallback(result.fromFallback);
@@ -42,7 +43,7 @@ export function usePublicPricing(): UsePublicPricingState {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [force]);
 
   const assessmentFee = getAssessmentFeeGbp(services);
 

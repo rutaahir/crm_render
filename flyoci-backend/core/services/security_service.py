@@ -212,16 +212,25 @@ def upsert_staff_idle_alert(staff_user: StaffUser, idle_minutes: int) -> AdminAl
     """Create or refresh a staff idle alert for admins and ops managers."""
     key = f"{STAFF_IDLE_ALERT_PREFIX}{staff_user.id}"
     priority = get_staff_idle_priority(idle_minutes)
+    staff_name = (staff_user.full_name or staff_user.username or staff_user.email or f"Staff #{staff_user.id}").strip()
+    staff_role = str(getattr(staff_user, "role", "") or "")
+    message = f"{staff_name} has been idle for {idle_minutes} minutes."
+    metadata = {
+        "staff_id": staff_user.id,
+        "staff_name": staff_name,
+        "staff_role": staff_role,
+        "idle_minutes": idle_minutes,
+    }
     alert, created = AdminAlert.objects.get_or_create(
         key=key,
         defaults={
             "alert_type": "staff_idle",
             "severity": priority,
             "status": "open",
-            "title": "Staff inactivity detected",
-            "message": f"{staff_user.full_name} has been idle for {idle_minutes} minutes.",
-            "source_reference": f"staff_id:{staff_user.id}",
-            "metadata": {"staff_id": staff_user.id, "idle_minutes": idle_minutes},
+            "title": f"Staff idle: {staff_name}",
+            "message": message,
+            "source_reference": f"staff:{staff_name}",
+            "metadata": metadata,
             "occurrences": 1,
             "first_seen_at": timezone.now(),
             "last_seen_at": timezone.now(),
@@ -229,12 +238,26 @@ def upsert_staff_idle_alert(staff_user: StaffUser, idle_minutes: int) -> AdminAl
     )
     if not created:
         alert.severity = priority
-        alert.message = f"{staff_user.full_name} has been idle for {idle_minutes} minutes."
-        alert.metadata = {"staff_id": staff_user.id, "idle_minutes": idle_minutes}
+        alert.title = f"Staff idle: {staff_name}"
+        alert.message = message
+        alert.source_reference = f"staff:{staff_name}"
+        alert.metadata = metadata
         alert.status = "open"
         alert.last_seen_at = timezone.now()
         alert.occurrences = (alert.occurrences or 0) + 1
-        alert.save(update_fields=["severity", "message", "metadata", "status", "last_seen_at", "occurrences", "updated_at"])
+        alert.save(
+            update_fields=[
+                "severity",
+                "title",
+                "message",
+                "source_reference",
+                "metadata",
+                "status",
+                "last_seen_at",
+                "occurrences",
+                "updated_at",
+            ]
+        )
     return alert
 
 

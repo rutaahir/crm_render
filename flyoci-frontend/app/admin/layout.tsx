@@ -160,6 +160,7 @@ import { Toaster } from "react-hot-toast";
 import { AdminAuthProvider, useAdminAuth } from "@/context/AdminAuthContext";
 import { getAdminMyPermissions, getConsoleHomePath, getPostLoginPath } from "@/lib/admin-auth";
 import { canAccessAdminPathname } from "@/lib/admin-console-nav";
+import { adminDashboardOpenHref, isDashboardEmbedRoute } from "@/components/console/DashboardEmbedPanel";
 
 export default function ConsoleLayout({
   children,
@@ -269,6 +270,24 @@ function AdminLayoutContent({ children }: { children: React.ReactNode }) {
     };
   }, [adminUser, isPublicAdminAuthRoute, pathname, router]);
 
+  useEffect(() => {
+    if (!isBootstrapped || !isAuthenticated || isPublicAdminAuthRoute) return;
+    if ((adminUser?.access_scope ?? "all") === "easyfly_only") return;
+    if (!pathname || !isDashboardEmbedRoute(pathname)) return;
+    if (adminUser?.role !== "admin" && !accessChecked) return;
+    const qs = typeof window !== "undefined" ? window.location.search : "";
+    router.replace(adminDashboardOpenHref(`${pathname}${qs}`));
+  }, [
+    accessChecked,
+    adminUser?.access_scope,
+    adminUser?.role,
+    isAuthenticated,
+    isBootstrapped,
+    isPublicAdminAuthRoute,
+    pathname,
+    router,
+  ]);
+
   if (!isBootstrapped) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F5F7FA]">
@@ -285,9 +304,21 @@ function AdminLayoutContent({ children }: { children: React.ReactNode }) {
   }
 
   const adminAccessReady = accessChecked || adminUser?.role === "admin";
+  const stayOnDashboard =
+    !isPublicAdminAuthRoute &&
+    (adminUser?.access_scope ?? "all") !== "easyfly_only" &&
+    Boolean(pathname && isDashboardEmbedRoute(pathname));
 
   // Block render until access check completes — prevents flash of unauthorized page
   if (!adminAccessReady && !isPublicAdminAuthRoute) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F5F7FA]">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#D9E1EA] border-t-[#009877]" />
+      </div>
+    );
+  }
+
+  if (stayOnDashboard) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F5F7FA]">
         <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#D9E1EA] border-t-[#009877]" />
@@ -320,7 +351,7 @@ function AdminLayoutContent({ children }: { children: React.ReactNode }) {
             setMobileOpen={setMobileOpen}
           />
 
-          <div className="flex-1 min-w-0 h-dvh overflow-y-auto overflow-x-hidden flex flex-col">
+          <div id="admin-main-scroll" className="flex-1 min-w-0 h-dvh overflow-y-auto overflow-x-hidden flex flex-col">
             <TopHeader
               mobileOpen={mobileOpen}
               onToggleMobileNav={() => setMobileOpen((v) => !v)}

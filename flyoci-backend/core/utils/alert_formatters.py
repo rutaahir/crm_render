@@ -17,6 +17,206 @@ TASK_TYPE_LABEL_MAP = {
 }
 
 
+def _resolve_staff_display_name(
+    metadata: dict[str, Any],
+    *,
+    alert_message: str = "",
+    fallback: str = "",
+) -> str:
+    """Resolve staff display name from metadata, DB lookup, or stored alert body."""
+    for key in ("staff_name", "assigned_staff_name", "actor_staff_name", "idle_staff_name"):
+        name = _safe_text(metadata.get(key))
+        if name and name.lower() not in {"staff", "staff member"}:
+            return name
+
+    staff_id = metadata.get("staff_id") or metadata.get("assigned_staff_id")
+    if staff_id is not None:
+        try:
+            from core.models import StaffUser
+
+            staff = StaffUser.objects.filter(id=int(staff_id)).only("full_name", "username", "email").first()
+            if staff:
+                resolved = (
+                    (staff.full_name or "").strip()
+                    or (staff.username or "").strip()
+                    or (getattr(staff, "email", "") or "").strip()
+                )
+                if resolved:
+                    return resolved
+        except (TypeError, ValueError):
+            pass
+
+    body = _safe_text(alert_message)
+    if "has been idle" in body.lower():
+        parsed = body.split(" has been idle", 1)[0].strip()
+        if parsed:
+            return parsed
+    if body.lower().startswith("staff idle:"):
+        parsed = body.split(":", 1)[1].strip().split("—")[0].strip()
+        if parsed:
+            return parsed
+
+    fallback_name = _safe_text(fallback)
+    if fallback_name and fallback_name.lower() not in {"system", "staff"}:
+        return fallback_name
+    return "Unknown staff"
+
+
+def _resolve_customer_display_name(metadata: dict[str, Any], *, alert_message: str = "") -> str:
+    """Resolve customer/applicant name from metadata or application id."""
+    for key in ("customer_name", "applicant_name", "client_name"):
+        name = _safe_text(metadata.get(key))
+        if name:
+            return name
+
+    application_id = metadata.get("application_id")
+    if application_id is not None:
+        try:
+            from core.models import Application
+            from core.utils.customer_name import resolve_application_customer_name
+
+            app = Application.objects.filter(id=int(application_id)).first()
+            if app:
+                return resolve_application_customer_name(app) or ""
+        except (TypeError, ValueError):
+            pass
+
+    body = _safe_text(alert_message)
+    for prefix in ("Customer:", "Applicant:"):
+        if prefix.lower() in body.lower():
+            # best-effort parse
+            pass
+    return ""
+
+
+def _resolve_file_reference(metadata: dict[str, Any], reference: str = "") -> str:
+    """Best available file / case reference for display."""
+    return (
+        _safe_text(metadata.get("file_number"))
+        or _safe_text(metadata.get("file_reference"))
+        or _safe_text(metadata.get("application_reference"))
+        or _safe_text(metadata.get("reference"))
+        or _safe_text(reference)
+        or "Unknown file"
+    )
+
+
+def _format_case_identity_line(
+    metadata: dict[str, Any],
+    reference: str = "",
+    *,
+    alert_message: str = "",
+) -> str:
+    """Customer + file number line used across payment/correction alerts."""
+    file_ref = _resolve_file_reference(metadata, reference)
+    if file_ref.startswith("staff_id:") or file_ref.startswith("stage:"):
+        file_ref = _safe_text(metadata.get("file_number")) or _safe_text(metadata.get("application_reference")) or ""
+    customer = _resolve_customer_display_name(metadata, alert_message=alert_message)
+    if customer and file_ref:
+        return f"{customer} — File {file_ref}"
+    if customer:
+        return customer
+    if file_ref:
+        return f"File {file_ref}"
+    return "Case details unavailable"
+
+
+def _format_staff_idle_message(
+    metadata: dict[str, Any],
+    *,
+    alert_message: str = "",
+    actor: str = "",
+    concise: bool = False,
+) -> str:
+    staff_name = _resolve_staff_display_name(metadata, alert_message=alert_message, fallback=actor)
+    idle_minutes = metadata.get("idle_minutes")
+    role = _safe_text(metadata.get("staff_role") or metadata.get("role"))
+    role_bit = f" ({humanize(role)})" if role else ""
+    if idle_minutes not in (None, ""):
+        detail = f"{staff_name}{role_bit} has been idle for {idle_minutes} minutes"
+    else:
+        detail = f"{staff_name}{role_bit} is idle"
+    if concise:
+        return f"Staff idle: {staff_name}{role_bit}" + (
+            f" — {idle_minutes} min" if idle_minutes not in (None, "") else ""
+        )
+    return detail
+
+
+def _format_correction_message(
+    metadata: dict[str, Any],
+    reference: str = "",
+    *,
+    title: str = "",
+    alert_message: str = "",
+    concise: bool = False,
+) -> str:
+    sample_refs = metadata.get("sample_references")
+    sample_cases = metadata.get("sample_cases")
+    stale_count = metadata.get("stale_count")
+
+    if isinstance(sample_cases, list) and sample_cases:
+        lines = []
+        for item in sample_cases[:5]:
+            if not isinstance(item, dict):
+                continue
+            ref = _safe_text(item.get("file_number") or item.get("reference"))
+            customer = _safe_text(item.get("customer_name"))
+            if customer and ref:
+                lines.append(f"{customer} ({ref})")
+            elif ref:
+                lines.append(ref)
+            elif customer:
+                lines.append(customer)
+        listed = ", ".join(lines)
+        count = stale_count or len(sample_cases)
+        prefix = f"{count} customer(s) pending re-upload"
+        if listed:
+            return f"{prefix}: {listed}" if concise else f"{prefix}. Cases: {listed}."
+        return prefix
+
+    if isinstance(sample_refs, list) and sample_refs:
+        refs = ", ".join(_safe_text(r) for r in sample_refs[:5] if _safe_text(r))
+        count = stale_count or len(sample_refs)
+        prefix = f"{count} customer(s) pending re-upload"
+        return f"{prefix}: {refs}" if refs else prefix
+
+    identity = _format_case_identity_line(metadata, reference, alert_message=alert_message)
+    threshold = metadata.get("threshold_hours")
+    wait_bit = f" after {threshold}h" if threshold not in (None, "") else ""
+    if concise:
+        return f"Pending re-upload — {identity}{wait_bit}"
+    if alert_message and identity.split("—")[-1].strip() in alert_message:
+        # Prefer enriched identity while keeping context
+        return f"Pending customer re-upload — {identity}{wait_bit}."
+    title_text = _safe_text(title)
+    if title_text and "pending" in title_text.lower():
+        return f"{title_text} — {identity}{wait_bit}."
+    return f"Pending customer re-upload — {identity}{wait_bit}."
+
+
+def _format_payment_pending_message(
+    metadata: dict[str, Any],
+    reference: str = "",
+    *,
+    title: str = "",
+    alert_message: str = "",
+    concise: bool = False,
+) -> str:
+    identity = _format_case_identity_line(metadata, reference, alert_message=alert_message)
+    flow = _safe_text(metadata.get("payment_flow") or metadata.get("payment_type"))
+    flow_bit = f" ({humanize(flow)} payment)" if flow else ""
+    if concise:
+        return f"Payment pending — {identity}{flow_bit}"
+    body = _safe_text(alert_message)
+    if body and identity not in body:
+        return f"{body} — {identity}"
+    if body:
+        return body
+    title_text = _safe_text(title) or "Payment pending"
+    return f"{title_text} — {identity}{flow_bit}."
+
+
 def resolve_task_display_label(metadata: dict[str, Any]) -> str:
     """Readable task name for bell notifications (never generic 'task')."""
     task_label = _safe_text(metadata.get("task_label"))
@@ -420,6 +620,38 @@ def _task_file_notification_line(
     return f"{base}{suffix}" if suffix else base
 
 
+def _format_sla_case_samples(metadata: dict[str, Any], *, limit: int = 4) -> str:
+    """Build 'Customer (FO-xxx), …' from sample_cases / examples / breached_references."""
+    samples = metadata.get("sample_cases") or metadata.get("examples")
+    lines: list[str] = []
+    if isinstance(samples, list):
+        for item in samples[:limit]:
+            if isinstance(item, dict):
+                customer = _safe_text(item.get("customer_name"))
+                ref = _safe_text(
+                    item.get("file_number")
+                    or item.get("reference_number")
+                    or item.get("reference")
+                )
+                if customer and ref:
+                    lines.append(f"{customer} ({ref})")
+                elif ref:
+                    lines.append(f"File {ref}")
+                elif customer:
+                    lines.append(customer)
+            elif _safe_text(item):
+                lines.append(f"File {_safe_text(item)}")
+    if not lines:
+        refs = metadata.get("breached_references")
+        if isinstance(refs, list):
+            lines = [f"File {_safe_text(r)}" for r in refs[:limit] if _safe_text(r)]
+    if not lines:
+        identity = _format_case_identity_line(metadata, _metadata_reference(metadata))
+        if identity and identity != "Case details unavailable":
+            return identity
+    return ", ".join(lines)
+
+
 def _format_sla_breach_message(
     *,
     metadata: dict[str, Any],
@@ -429,19 +661,21 @@ def _format_sla_breach_message(
     concise: bool = False,
 ) -> str:
     """Build a specific SLA / overdue message instead of generic system activity."""
-    if title and not metadata.get("breach_kind"):
+    breach_kind = _safe_lower(metadata.get("breach_kind"))
+    samples = _format_sla_case_samples(metadata)
+    # Prefer rich sample details over a bare title when available.
+    if title and not breach_kind and not samples and not metadata.get("examples") and not metadata.get("breached_count"):
         cleaned_title = _safe_text(title)
         if cleaned_title and concise:
-            if reference and reference not in cleaned_title:
+            if reference and reference not in cleaned_title and not str(reference).startswith("stage:"):
                 return f"{cleaned_title} — {reference}"
             return cleaned_title
 
-    if body and not metadata.get("breach_kind"):
+    if body and not breach_kind and not samples and not metadata.get("examples"):
         first_line = body.split("\n", 1)[0].strip()
         if first_line:
             return first_line if concise else body.strip()
 
-    breach_kind = _safe_lower(metadata.get("breach_kind"))
     ref = reference or _metadata_reference(metadata)
     stage = humanize(metadata.get("stage") or "")
     stage_alert = humanize(metadata.get("stage_alert_name") or "")
@@ -453,13 +687,14 @@ def _format_sla_breach_message(
         overdue_label = f"{overdue_hours}h overdue" if overdue_hours not in (None, "") else "overdue"
         required_action = _safe_text(metadata.get("required_action"))
         overdue_lbl = overdue_stage_label(metadata.get("overdue_stage"))
+        identity = _format_case_identity_line(metadata, ref)
         if concise:
             if required_action:
-                return f"{overdue_lbl}: {required_action} — {ref} ({overdue_label})"
-            return _task_file_notification_line(metadata, ref, suffix=f" — {overdue_lbl} {overdue_label}")
+                return f"{overdue_lbl}: {required_action} — {identity} ({overdue_label})"
+            return f"{overdue_lbl}: {identity} ({overdue_label})"
         return (
             f"{overdue_lbl}: {required_action or 'Review overdue case'} for "
-            f"{_task_file_notification_line(metadata, ref)}. Deadline passed ({overdue_label})."
+            f"{identity}. Deadline passed ({overdue_label})."
         )
 
     if breach_kind == "staff_overdue":
@@ -467,37 +702,44 @@ def _format_sla_breach_message(
         count = metadata.get("overdue_count") or 1
         required_action = _safe_text(metadata.get("required_action"))
         overdue_lbl = overdue_stage_label(metadata.get("overdue_stage"))
+        sample_bit = f" — {samples}" if samples else ""
         if concise:
-            return f"{overdue_lbl}: {staff_name} — {required_action or f'{count} overdue case(s)'}"
+            return f"{overdue_lbl}: {staff_name} — {required_action or f'{count} overdue case(s)'}{sample_bit}"
         return (
             f"{overdue_lbl}: {staff_name} has {count} overdue case(s). "
             f"Required action: {required_action or 'Clear overdue tasks'}."
+            + (f" Cases: {samples}." if samples else "")
         )
 
-    if breach_kind == "stage_aging":
+    if breach_kind in {"stage_aging", "stage_aging_summary"}:
         label = stage_alert or stage or "Stage"
-        count = metadata.get("breached_references")
-        count_n = len(count) if isinstance(count, list) else 1
+        count = metadata.get("breached_references") or metadata.get("examples") or metadata.get("sample_cases")
+        count_n = len(count) if isinstance(count, list) else int(metadata.get("breached_count") or 1)
+        sample_bit = samples or _task_file_notification_line(metadata, ref)
         if concise:
             if count_n > 1:
-                return f"{label} SLA exceeded ({threshold_label}) — {count_n} files"
-            return f"{label} SLA exceeded ({threshold_label}) — {_task_file_notification_line(metadata, ref)}"
+                return f"{label} SLA exceeded ({threshold_label}) — {count_n} cases: {sample_bit}"
+            return f"{label} SLA exceeded ({threshold_label}) — {sample_bit}"
         return (
             f"{label} SLA exceeded ({threshold_label}) in {stage or 'pipeline'}. "
-            f"{_task_file_notification_line(metadata, ref)}. "
-            f"{count_n} assigned case(s) need attention."
+            f"{count_n} case(s): {sample_bit}."
         )
 
     if breach_kind == "stage_aging_unassigned":
+        sample_bit = samples or _task_file_notification_line(metadata, ref)
         if concise:
-            return f"Unassigned {stage_alert or 'stage'} SLA — {_task_file_notification_line(metadata, ref)}"
-        return f"Case past {stage_alert or 'stage'} SLA with no assigned staff. {_task_file_notification_line(metadata, ref)}."
+            return f"Unassigned {stage_alert or 'stage'} SLA — {sample_bit}"
+        return f"Case past {stage_alert or 'stage'} SLA with no assigned staff. Cases: {sample_bit}."
 
     breached_count = metadata.get("breached_count")
     if breached_count:
+        sample_bit = f": {samples}" if samples else ""
         if concise:
-            return f"{humanize(stage or stage_alert or 'Pipeline')} SLA breach — {breached_count} case(s)"
-        return f"{breached_count} case(s) exceeded {stage or 'pipeline'} stage SLA ({threshold_label})."
+            return f"{humanize(stage or stage_alert or 'Pipeline')} SLA breach — {breached_count} case(s){sample_bit}"
+        return (
+            f"{breached_count} case(s) exceeded {stage or 'pipeline'} stage SLA ({threshold_label})"
+            f"{sample_bit}."
+        )
 
     if metadata.get("count"):
         count = metadata.get("count")
@@ -507,15 +749,20 @@ def _format_sla_breach_message(
             action_text = ", ".join(str(item) for item in actions[:3])
         elif actions:
             action_text = str(actions)
+        sample_bit = f" — {samples}" if samples else ""
         if concise:
             return (
-                f"High-priority overdue — {action_text}"
+                f"High-priority overdue — {action_text}{sample_bit}"
                 if action_text
-                else f"High-priority tasks overdue — {count} task(s)"
+                else f"High-priority tasks overdue — {count} task(s){sample_bit}"
             )
         if action_text:
-            return f"{count} high/urgent task(s) passed their deadline. Required action: {action_text}."
+            return f"{count} high/urgent task(s) passed their deadline. Required action: {action_text}.{(' Cases: ' + samples + '.') if samples else ''}"
         return f"{count} high/urgent task(s) passed their deadline."
+
+    if samples:
+        title_text = _safe_text(title) or "SLA breach"
+        return f"{title_text} — {samples}"
 
     if title:
         return _safe_text(title)
@@ -607,6 +854,32 @@ def format_alert_message(
         )
         return f"{task_label} {humanize(status_value)} — {actor_name} — {file_ref}"
 
+    if action_type == "staff_idle":
+        return _format_staff_idle_message(
+            metadata,
+            alert_message=_extract_field(alert, ("message",)),
+            actor=actor,
+            concise=False,
+        )
+
+    if action_type == "correction":
+        return _format_correction_message(
+            metadata,
+            reference,
+            title=_extract_field(alert, ("title",)),
+            alert_message=_extract_field(alert, ("message",)),
+            concise=False,
+        )
+
+    if action_type == "payment_pending":
+        return _format_payment_pending_message(
+            metadata,
+            reference,
+            title=_extract_field(alert, ("title",)),
+            alert_message=_extract_field(alert, ("message",)),
+            concise=False,
+        )
+
     stored_body = _extract_field(alert, ("message",))
     if stored_body and action_type not in {"", "system"}:
         return stored_body.split("\n", 1)[0].strip()
@@ -694,13 +967,39 @@ def format_notification_message(
         return _truncate_message(message, max_len=140)
 
     if action_type == "payment_pending":
-        return _truncate_message(f"Payment issue — {reference}")
+        return _truncate_message(
+            _format_payment_pending_message(
+                metadata,
+                reference,
+                title=_extract_field(alert, ("title",)),
+                alert_message=_extract_field(alert, ("message",)),
+                concise=True,
+            ),
+            max_len=140,
+        )
 
     if action_type == "correction":
-        return _truncate_message(f"Correction pending — {reference}")
+        return _truncate_message(
+            _format_correction_message(
+                metadata,
+                reference,
+                title=_extract_field(alert, ("title",)),
+                alert_message=_extract_field(alert, ("message",)),
+                concise=True,
+            ),
+            max_len=160,
+        )
 
     if action_type == "staff_idle":
-        return _truncate_message(f"Staff idle alert — {actor}")
+        return _truncate_message(
+            _format_staff_idle_message(
+                metadata,
+                alert_message=_extract_field(alert, ("message",)),
+                actor=actor,
+                concise=True,
+            ),
+            max_len=140,
+        )
 
     if action_type == "staff_leave_express":
         return _truncate_message(f"Express tickets on leave — {actor}", max_len=140)

@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft } from "lucide-react";
+import { X } from "lucide-react";
 import {
   formatTaskStatusLabel,
   formatTaskTypeLabel,
@@ -28,6 +28,12 @@ export type StaffWorkloadSummary = {
   slaBreach: number;
 };
 
+export type StaffOption = {
+  id: number;
+  name: string;
+  role?: string;
+};
+
 type StaffWorkloadSlideOverProps = {
   isOpen: boolean;
   onClose: () => void;
@@ -37,10 +43,13 @@ type StaffWorkloadSlideOverProps = {
   /** All tasks for this staff (for sidebar KPI counts). */
   allTasks?: AdminTaskItem[];
   internalNotes?: AdminStaffInternalMessage[];
+  /** Staff list for the header dropdown. */
+  staffOptions?: StaffOption[];
+  onSelectStaff?: (staffId: number) => void;
 };
 
 type PanelTab = "tasks" | "notes";
-type SidebarListFilter = "all" | "assigned" | "pending" | "completed";
+type CaseListFilter = "assigned" | "pending" | "done" | "completed";
 
 function formatDateOnly(value?: string | null) {
   if (!value) return "—";
@@ -56,6 +65,50 @@ function formatDateTime(value?: string | null) {
 
 function formatTaskName(task: AdminTaskItem) {
   return formatTaskTypeLabel(task);
+}
+
+function parseTimestamp(value?: string | null) {
+  if (!value) return null;
+  const parsed = new Date(value).getTime();
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function formatDuration(ms: number) {
+  const totalMinutes = Math.max(0, Math.round(Math.abs(ms) / 60000));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours >= 48) {
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return remHours ? `${days}d ${remHours}h` : `${days}d`;
+  }
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  return `${minutes}m`;
+}
+
+function slaForTask(task: AdminTaskItem) {
+  const created = parseTimestamp(task.created_at);
+  const finished = parseTimestamp(task.completed_at) || parseTimestamp(task.updated_at);
+  const deadline = parseTimestamp(task.deadline);
+  const done = isCompleted(task);
+  const end = done ? finished ?? Date.now() : Date.now();
+  const elapsedMs = created != null ? end - created : null;
+  const remainingMs = deadline != null ? deadline - end : null;
+  const met = deadline != null && done && finished != null ? finished <= deadline : null;
+  const breached = deadline != null && (done ? met === false : Date.now() > deadline);
+
+  return {
+    elapsedLabel: elapsedMs != null ? formatDuration(elapsedMs) : "—",
+    remainingLabel:
+      remainingMs == null
+        ? "No SLA"
+        : remainingMs >= 0
+          ? `${formatDuration(remainingMs)} left`
+          : `${formatDuration(remainingMs)} over`,
+    met,
+    breached,
+    deadlineLabel: formatDateTime(task.deadline),
+  };
 }
 
 function staffActivitySummary(task: AdminTaskItem) {
@@ -80,12 +133,19 @@ function loadStatusStyles(status: string) {
   return "bg-[#E6F7F2] text-[#006F57] border-[#B7EBD8]";
 }
 
-function isPending(task: AdminTaskItem) {
-  return isTaskPending(task);
-}
-
 function isCompleted(task: AdminTaskItem) {
   return isTaskCompleted(task);
+}
+
+/** Actionable assigned work — currently on the desk, not waiting. */
+function isAssignedOpen(task: AdminTaskItem) {
+  const status = getTaskEffectiveStatus(task);
+  return status === "new" || status === "in_progress";
+}
+
+/** Waiting / blocked — not the same as assigned open work. */
+function isWaitingPending(task: AdminTaskItem) {
+  return getTaskEffectiveStatus(task) === "blocked";
 }
 
 export function StaffWorkloadSlideOver({
@@ -95,10 +155,12 @@ export function StaffWorkloadSlideOver({
   tasks,
   allTasks,
   internalNotes = [],
+  staffOptions,
+  onSelectStaff,
 }: StaffWorkloadSlideOverProps) {
   const [activeTab, setActiveTab] = useState<PanelTab>("tasks");
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
-  const [listFilter, setListFilter] = useState<SidebarListFilter>("all");
+  const [listFilter, setListFilter] = useState<CaseListFilter>("assigned");
   const [mounted, setMounted] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -119,19 +181,26 @@ export function StaffWorkloadSlideOver({
 
   const kpiCounts = useMemo(() => {
     return {
-      assigned: sourceTasks.length,
-      pending: sourceTasks.filter(isPending).length,
+      assigned: sourceTasks.filter(isAssignedOpen).length,
+      pending: sourceTasks.filter(isWaitingPending).length,
+      done: sourceTasks.filter(isCompleted).length,
       completed: sourceTasks.filter(isCompleted).length,
     };
   }, [sourceTasks]);
 
   const filteredListTasks = useMemo(() => {
     let list = tasks;
-    if (listFilter === "pending") list = tasks.filter(isPending);
-    else if (listFilter === "completed") list = tasks.filter(isCompleted);
+    if (listFilter === "assigned") list = tasks.filter(isAssignedOpen);
+    else if (listFilter === "pending") list = tasks.filter(isWaitingPending);
+    else if (listFilter === "done" || listFilter === "completed") list = tasks.filter(isCompleted);
     return [...list].sort((a, b) => {
-      const pendingA = isPending(a) ? 0 : 1;
-      const pendingB = isPending(b) ? 0 : 1;
+      if (listFilter === "completed" || listFilter === "done") {
+        const aTime = parseTimestamp(a.completed_at) || parseTimestamp(a.updated_at) || 0;
+        const bTime = parseTimestamp(b.completed_at) || parseTimestamp(b.updated_at) || 0;
+        return bTime - aTime;
+      }
+      const pendingA = isTaskPending(a) ? 0 : 1;
+      const pendingB = isTaskPending(b) ? 0 : 1;
       if (pendingA !== pendingB) return pendingA - pendingB;
       return compareExpressFirst(a, b);
     });
@@ -145,37 +214,33 @@ export function StaffWorkloadSlideOver({
     if (!isOpen) {
       setSelectedTaskId(null);
       setActiveTab("tasks");
-      setListFilter("all");
+      setListFilter("assigned");
     }
   }, [isOpen]);
 
   useEffect(() => {
     setSelectedTaskId(null);
     setActiveTab("tasks");
-    setListFilter("all");
+    setListFilter("assigned");
     scrollToTop();
   }, [staff?.id]);
 
   useEffect(() => {
-    if (selectedTaskId && !tasks.some((t) => t.id === selectedTaskId)) {
+    if (selectedTaskId && !tasks.some((t) => t.id === selectedTaskId) && !sourceTasks.some((t) => t.id === selectedTaskId)) {
       setSelectedTaskId(null);
       scrollToTop();
     }
-  }, [tasks, selectedTaskId]);
+  }, [tasks, selectedTaskId, sourceTasks]);
 
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (selectedTaskId) {
-        handleBackToList();
-      } else {
-        onClose();
-      }
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isOpen, onClose, selectedTaskId]);
+  }, [isOpen, onClose]);
 
   if (!mounted || !isOpen || !staff) return null;
 
@@ -183,238 +248,296 @@ export function StaffWorkloadSlideOver({
     ? tasks.find((t) => t.id === selectedTaskId) ?? sourceTasks.find((t) => t.id === selectedTaskId) ?? null
     : null;
 
-  const backLabel = selectedTaskId ? `Back to ${staff.name}'s tasks` : "Back to workload";
-  const pending = filteredListTasks.filter(isPending);
-  const done = filteredListTasks.filter(isCompleted);
-  const other = filteredListTasks.filter((t) => !isPending(t) && !isCompleted(t));
+  const dropdownStaff = staffOptions?.length
+    ? staffOptions
+    : [{ id: staff.id, name: staff.name, role: staff.role }];
 
   const handleClose = () => {
     setSelectedTaskId(null);
     onClose();
   };
 
-  const handleBackToList = () => {
-    setSelectedTaskId(null);
-    scrollToTop();
-  };
-
-  const handleBack = () => {
-    if (selectedTaskId) {
-      handleBackToList();
-    } else {
-      handleClose();
-    }
-  };
-
   const handleSelectTask = (taskId: number) => {
     setSelectedTaskId(taskId);
+  };
+
+  const handleListFilter = (filter: CaseListFilter) => {
+    setListFilter(filter);
+    setSelectedTaskId(null);
+    setActiveTab("tasks");
     scrollToTop();
   };
 
-  const handleListFilter = (filter: SidebarListFilter) => {
-    setListFilter((current) => (current === filter ? "all" : filter));
-    setSelectedTaskId(null);
-    scrollToTop();
-  };
+  const kpiTabs: Array<{ key: CaseListFilter; label: string; hint: string; value: number; tone: string }> = [
+    { key: "assigned", label: "Assigned", hint: "New & in progress", value: kpiCounts.assigned, tone: "text-[#0B69B7]" },
+    { key: "pending", label: "Pending", hint: "Waiting / blocked", value: kpiCounts.pending, tone: "text-[#9C4F17]" },
+    { key: "done", label: "Done", hint: "Finished tasks", value: kpiCounts.done, tone: "text-[#006F57]" },
+    { key: "completed", label: "Completed", hint: "With SLA timer", value: kpiCounts.completed, tone: "text-[#065F46]" },
+  ];
 
   return createPortal(
-    <div className="fixed inset-0 z-[200] flex font-body">
+    <div className="fixed inset-0 z-[200] flex items-center justify-center p-3 sm:p-6 font-body">
       <button
         type="button"
         aria-label="Close panel"
-        className="hidden sm:block flex-1 bg-[#102A43]/40"
+        className="absolute inset-0 bg-[#102A43]/50"
         onClick={handleClose}
       />
-      <aside className="ml-auto w-full max-w-full sm:max-w-[520px] shrink-0 h-[100dvh] max-h-[100dvh] min-h-0 bg-white shadow-2xl flex flex-col border-l border-[#D9E1EA] overflow-hidden">
-        <div className="shrink-0 sticky top-0 z-30 bg-white border-b border-[#E5EAF0] px-4 pt-4 pb-3 shadow-sm">
-          <button
-            type="button"
-            onClick={handleBack}
-            className="w-full flex items-center justify-center gap-2 rounded-[10px] bg-[#009877] px-4 py-3 text-sm font-heading font-semibold text-white hover:bg-[#007B61] transition-colors"
-          >
-            <ChevronLeft className="w-5 h-5 shrink-0" />
-            <span className="truncate">{backLabel}</span>
-          </button>
-        </div>
+      <div className="relative z-10 flex h-[min(92dvh,920px)] w-full max-w-6xl flex-col overflow-hidden rounded-[16px] border border-[#D9E1EA] bg-white shadow-[0_24px_64px_rgba(15,42,67,0.28)]">
+        <div className="shrink-0 border-b border-[#E5EAF0] px-4 py-3 sm:px-5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-[#627D98]">Staff cases</p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <label className="sr-only" htmlFor="staff-case-select">
+                  Choose staff
+                </label>
+                <select
+                  id="staff-case-select"
+                  value={staff.id}
+                  onChange={(event) => onSelectStaff?.(Number(event.target.value))}
+                  disabled={!onSelectStaff || dropdownStaff.length < 2}
+                  className="max-w-full rounded-[10px] border border-[#D9E1EA] bg-white px-3 py-2 text-sm font-semibold text-[#102A43] outline-none focus:border-[#009877] focus:ring-2 focus:ring-[#009877]/20 disabled:bg-[#F8FAFC]"
+                >
+                  {dropdownStaff.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.name}
+                      {option.role ? ` · ${String(option.role).replace(/_/g, " ")}` : ""}
+                    </option>
+                  ))}
+                </select>
+                <span
+                  className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${loadStatusStyles(staff.loadStatus)}`}
+                >
+                  {staff.loadStatus}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleClose}
+              className="rounded-[8px] border border-[#D9E1EA] p-1.5 text-[#486581] hover:bg-[#F8FAFC]"
+              aria-label="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-        <div className="shrink-0 bg-white border-b border-[#E5EAF0] px-5 py-4">
-          <div className="min-w-0">
-            <p
-              className={`font-heading font-semibold text-[#102A43] leading-snug ${
-                selectedTask ? "text-xl" : "text-lg"
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {kpiTabs.map((kpi) => {
+              const active = listFilter === kpi.key;
+              return (
+                <button
+                  key={kpi.key}
+                  type="button"
+                  onClick={() => handleListFilter(kpi.key)}
+                  className={`rounded-[10px] border px-3 py-2 text-left transition-colors ${
+                    active
+                      ? "border-[#009877] bg-[#009877]/10 ring-1 ring-[#009877]/25"
+                      : "border-[#D9E1EA] bg-[#F8FAFC] hover:border-[#33A1FD]/40"
+                  }`}
+                >
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-[#627D98]">{kpi.label}</p>
+                  <p className={`text-lg font-semibold leading-tight ${kpi.tone}`}>{kpi.value}</p>
+                  <p className="text-[10px] text-[#829AB1]">{kpi.hint}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          {staff.slaBreach > 0 ? (
+            <p className="mt-2 text-xs font-medium text-[#B42318]">
+              {staff.slaBreach} overdue open task(s)
+            </p>
+          ) : null}
+
+          <div className="mt-3 flex border-b border-[#E5EAF0]">
+            <button
+              type="button"
+              onClick={() => setActiveTab("tasks")}
+              className={`px-4 py-2 text-sm font-semibold border-b-2 -mb-px ${
+                activeTab === "tasks"
+                  ? "border-[#009877] text-[#006F57]"
+                  : "border-transparent text-[#627D98]"
               }`}
             >
-              {selectedTask ? formatTaskName(selectedTask) : staff.name}
-            </p>
-            <p className="text-sm text-[#627D98] capitalize mt-1.5 break-all">
-              {selectedTask
-                ? selectedTask.application_reference || `Task #${selectedTask.id}`
-                : String(staff.role).replace(/_/g, " ")}
-            </p>
-            {!selectedTask ? (
-              <span
-                className={`inline-block mt-2.5 text-[10px] font-semibold uppercase rounded-full border px-2 py-0.5 ${loadStatusStyles(staff.loadStatus)}`}
-              >
-                {staff.loadStatus}
-              </span>
-            ) : null}
+              Cases ({filteredListTasks.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("notes")}
+              className={`px-4 py-2 text-sm font-semibold border-b-2 -mb-px ${
+                activeTab === "notes"
+                  ? "border-[#009877] text-[#006F57]"
+                  : "border-transparent text-[#627D98]"
+              }`}
+            >
+              Notes ({internalNotes.length})
+            </button>
           </div>
         </div>
 
-        {!selectedTask ? (
-          <>
-            <div className="shrink-0 grid grid-cols-3 gap-2 px-5 py-3 border-b border-[#E5EAF0] bg-white">
-              {(
-                [
-                  { key: "assigned" as const, label: "Assigned", value: kpiCounts.assigned, tone: "text-[#0B69B7]" },
-                  { key: "pending" as const, label: "Pending", value: kpiCounts.pending, tone: "text-[#9C4F17]" },
-                  { key: "completed" as const, label: "Done", value: kpiCounts.completed, tone: "text-[#006F57]" },
-                ] as const
-              ).map((kpi) => {
-                const active =
-                  listFilter === kpi.key || (listFilter === "all" && kpi.key === "assigned");
-                return (
-                  <button
-                    key={kpi.key}
-                    type="button"
-                    onClick={() => handleListFilter(kpi.key)}
-                    className={`rounded-[10px] border px-3 py-2 text-center transition-colors ${
-                      active
-                        ? "border-[#009877] bg-[#009877]/10 ring-1 ring-[#009877]/25"
-                        : "border-[#D9E1EA] bg-[#F8FAFC] hover:border-[#33A1FD]/40"
-                    }`}
-                  >
-                    <p className="text-[10px] text-[#627D98]">{kpi.label}</p>
-                    <p className={`text-lg font-semibold leading-tight ${kpi.tone}`}>{kpi.value}</p>
-                  </button>
-                );
-              })}
-            </div>
-
-            {staff.slaBreach > 0 ? (
-              <p className="shrink-0 px-5 py-2 text-xs font-medium text-[#B42318] bg-[#FEE4E2]/50">
-                {staff.slaBreach} overdue task(s)
+        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+          <div
+            ref={scrollRef}
+            className="min-h-0 flex-1 overflow-y-auto overflow-x-auto overscroll-contain px-4 py-4 sm:px-5 [scrollbar-gutter:stable]"
+          >
+            {activeTab === "notes" ? (
+              internalNotes.length === 0 ? (
+                <p className="text-sm text-[#627D98]">No internal notes for this staff member.</p>
+              ) : (
+                <div className="space-y-2">
+                  {internalNotes.map((note) => (
+                    <div key={note.id} className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] px-3 py-2">
+                      <p className="text-xs font-semibold text-[#102A43]">{note.application_reference}</p>
+                      <p className="text-[11px] text-[#627D98] mt-0.5">
+                        {note.sender_name} · {note.created_at ? formatDateTime(note.created_at) : ""}
+                      </p>
+                      <p className="text-sm text-[#334E68] mt-1 whitespace-pre-wrap">{note.message_text}</p>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : filteredListTasks.length === 0 ? (
+              <p className="text-sm text-[#627D98]">
+                No {listFilter} cases for {staff.name}.
               </p>
-            ) : null}
-
-            <div className="shrink-0 flex border-b border-[#E5EAF0] bg-white">
-              <button
-                type="button"
-                onClick={() => setActiveTab("tasks")}
-                className={`flex-1 px-4 py-2.5 text-sm font-semibold border-b-2 -mb-px ${
-                  activeTab === "tasks"
-                    ? "border-[#009877] text-[#006F57]"
-                    : "border-transparent text-[#627D98]"
-                }`}
-              >
-                Tasks ({filteredListTasks.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("notes")}
-                className={`flex-1 px-4 py-2.5 text-sm font-semibold border-b-2 -mb-px ${
-                  activeTab === "notes"
-                    ? "border-[#009877] text-[#006F57]"
-                    : "border-transparent text-[#627D98]"
-                }`}
-              >
-                Notes ({internalNotes.length})
-              </button>
-            </div>
-          </>
-        ) : null}
-
-        <div
-          ref={scrollRef}
-          className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-5 pt-5 pb-8 [scrollbar-gutter:stable]"
-        >
-          {selectedTask ? (
-            <TaskDetailView task={selectedTask} staffName={staff.name} />
-          ) : activeTab === "notes" ? (
-            internalNotes.length === 0 ? (
-              <p className="text-sm text-[#627D98]">No internal notes for this staff member.</p>
+            ) : listFilter === "completed" ? (
+              <CompletedSlaTable
+                tasks={filteredListTasks}
+                selectedTaskId={selectedTaskId}
+                onSelect={handleSelectTask}
+              />
             ) : (
               <div className="space-y-2">
-                {internalNotes.map((note) => (
-                  <div key={note.id} className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] px-3 py-2">
-                    <p className="text-xs font-semibold text-[#102A43]">{note.application_reference}</p>
-                    <p className="text-[11px] text-[#627D98] mt-0.5">
-                      {note.sender_name} · {note.created_at ? formatDateTime(note.created_at) : ""}
-                    </p>
-                    <p className="text-sm text-[#334E68] mt-1 whitespace-pre-wrap">{note.message_text}</p>
-                  </div>
+                <p className="text-xs text-[#627D98]">
+                  {listFilter === "assigned"
+                    ? "Assigned = new and in-progress work. Pending is waiting/blocked only."
+                    : listFilter === "pending"
+                      ? "Pending = waiting or blocked. These are not counted as assigned open work."
+                      : "Finished tasks. Open Completed for SLA timers."}
+                </p>
+                {filteredListTasks.map((task) => (
+                  <TaskListRow
+                    key={task.id}
+                    task={task}
+                    selected={selectedTaskId === task.id}
+                    onClick={() => handleSelectTask(task.id)}
+                  />
                 ))}
               </div>
-            )
-          ) : filteredListTasks.length === 0 ? (
-            <p className="text-sm text-[#627D98]">
-              No tasks match this filter for {staff.name}.
-              {listFilter !== "all" ? (
-                <button
-                  type="button"
-                  onClick={() => setListFilter("all")}
-                  className="block mt-2 text-[#0B69B7] font-semibold hover:underline"
-                >
-                  Show all tasks
-                </button>
-              ) : null}
-            </p>
-          ) : (
-            <div className="space-y-4">
-              <p className="text-xs text-[#627D98]">
-                {listFilter !== "all"
-                  ? `Showing ${listFilter} tasks · click KPI again to reset`
-                  : "Click a task for full details"}
-              </p>
+            )}
+          </div>
 
-              {pending.length > 0 ? (
-                <TaskSection title={`Open (${pending.length})`} tasks={pending} onSelect={handleSelectTask} />
-              ) : null}
-              {other.length > 0 ? (
-                <TaskSection title={`Other (${other.length})`} tasks={other} onSelect={handleSelectTask} />
-              ) : null}
-              {done.length > 0 ? (
-                <TaskSection title={`Completed (${done.length})`} tasks={done} onSelect={handleSelectTask} />
-              ) : null}
-            </div>
-          )}
+          <aside className="hidden min-h-0 w-full max-w-full shrink-0 overflow-y-auto border-t border-[#E5EAF0] bg-[#F8FAFC] lg:block lg:w-[360px] lg:border-l lg:border-t-0">
+            {selectedTask ? (
+              <div className="p-4">
+                <TaskDetailView task={selectedTask} staffName={staff.name} />
+              </div>
+            ) : (
+              <p className="p-5 text-sm text-[#627D98]">Select a case to see details here.</p>
+            )}
+          </aside>
         </div>
-      </aside>
+
+        {selectedTask ? (
+          <div className="max-h-[45%] overflow-y-auto border-t border-[#E5EAF0] bg-[#F8FAFC] p-4 lg:hidden">
+            <TaskDetailView task={selectedTask} staffName={staff.name} />
+          </div>
+        ) : null}
+      </div>
     </div>,
     document.body,
   );
 }
 
-function TaskSection({
-  title,
+function CompletedSlaTable({
   tasks,
+  selectedTaskId,
   onSelect,
 }: {
-  title: string;
   tasks: AdminTaskItem[];
+  selectedTaskId: number | null;
   onSelect: (id: number) => void;
 }) {
   return (
-    <section>
-      <h3 className="text-xs font-semibold text-[#627D98] uppercase tracking-wide mb-2">{title}</h3>
-      <div className="space-y-2">
-        {tasks.map((task) => (
-          <TaskListRow key={task.id} task={task} onClick={() => onSelect(task.id)} />
-        ))}
-      </div>
-    </section>
+    <div className="overflow-x-auto rounded-[10px] border border-[#D9E1EA]">
+      <table className="min-w-full text-sm">
+        <thead className="bg-[#F5F7FA] text-[#486581]">
+          <tr>
+            <th className="px-3 py-2 text-left text-xs font-semibold">Case</th>
+            <th className="px-3 py-2 text-left text-xs font-semibold">Task</th>
+            <th className="px-3 py-2 text-left text-xs font-semibold">Completed</th>
+            <th className="px-3 py-2 text-left text-xs font-semibold">Turnaround</th>
+            <th className="px-3 py-2 text-left text-xs font-semibold">Deadline</th>
+            <th className="px-3 py-2 text-left text-xs font-semibold">SLA</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-[#E5EAF0]">
+          {tasks.map((task) => {
+            const sla = slaForTask(task);
+            const selected = selectedTaskId === task.id;
+            return (
+              <tr
+                key={task.id}
+                className={`cursor-pointer ${selected ? "bg-[#EFF7FF]" : "hover:bg-[#F8FCFF]"}`}
+                onClick={() => onSelect(task.id)}
+              >
+                <td className="px-3 py-2">
+                  <p className="font-semibold text-[#102A43]">{task.application_reference || `Task #${task.id}`}</p>
+                  <p className="text-[11px] text-[#627D98]">{task.customer_name || "—"}</p>
+                </td>
+                <td className="px-3 py-2 text-xs text-[#334E68]">
+                  <span className="inline-flex items-center gap-1.5">
+                    {taskIsExpress(task) ? <ExpressBadge compact /> : null}
+                    {formatTaskName(task)}
+                  </span>
+                </td>
+                <td className="px-3 py-2 text-xs text-[#334E68]">{formatDateTime(task.completed_at || task.updated_at)}</td>
+                <td className="px-3 py-2 text-xs font-semibold text-[#102A43]">{sla.elapsedLabel}</td>
+                <td className="px-3 py-2 text-xs text-[#334E68]">{sla.deadlineLabel}</td>
+                <td className="px-3 py-2">
+                  <span
+                    className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                      sla.met === true
+                        ? "border-[#6EE7B7] bg-[#D1FAE5] text-[#065F46]"
+                        : sla.breached
+                          ? "border-[#FECACA] bg-[#FEF2F2] text-[#B42318]"
+                          : "border-[#D9E1EA] bg-white text-[#486581]"
+                    }`}
+                  >
+                    {sla.met === true ? "Met" : sla.breached ? "Breached" : sla.remainingLabel}
+                  </span>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
-function TaskListRow({ task, onClick }: { task: AdminTaskItem; onClick: () => void }) {
+function TaskListRow({
+  task,
+  selected,
+  onClick,
+}: {
+  task: AdminTaskItem;
+  selected?: boolean;
+  onClick: () => void;
+}) {
+  const sla = slaForTask(task);
   return (
     <button
       type="button"
       onClick={onClick}
       className={`w-full text-left rounded-[10px] border px-3 py-2.5 transition-colors ${
-        taskIsExpress(task)
-          ? "border-[#C2410C]/40 bg-[#FFF7ED] hover:border-[#C2410C]/70"
-          : "border-[#D9E1EA] bg-white hover:border-[#33A1FD]/50 hover:bg-[#F8FAFC]"
+        selected
+          ? "border-[#009877] bg-[#009877]/8 ring-1 ring-[#009877]/20"
+          : taskIsExpress(task)
+            ? "border-[#C2410C]/40 bg-[#FFF7ED] hover:border-[#C2410C]/70"
+            : "border-[#D9E1EA] bg-white hover:border-[#33A1FD]/50 hover:bg-[#F8FAFC]"
       }`}
     >
       <div className="flex items-start justify-between gap-2">
@@ -434,13 +557,17 @@ function TaskListRow({ task, onClick }: { task: AdminTaskItem; onClick: () => vo
           {formatTaskStatusLabel(getTaskEffectiveStatus(task))}
         </span>
       </div>
-      <p className="text-[11px] text-[#627D98] mt-1.5">Deadline: {formatDateOnly(task.deadline)} · View details →</p>
+      <p className="text-[11px] text-[#627D98] mt-1.5">
+        Deadline: {formatDateOnly(task.deadline)}
+        {task.deadline ? ` · ${sla.remainingLabel}` : ""}
+      </p>
     </button>
   );
 }
 
 function TaskDetailView({ task, staffName }: { task: AdminTaskItem; staffName: string }) {
   const parsedDescription = parseTaskDescription(task.description);
+  const sla = slaForTask(task);
   const showAssignmentNote =
     Boolean(parsedDescription.assignmentNote) &&
     isTaskPending(task) &&
@@ -448,6 +575,11 @@ function TaskDetailView({ task, staffName }: { task: AdminTaskItem; staffName: s
 
   return (
     <div className="space-y-5 pb-4">
+      <div>
+        <p className="text-xs font-semibold uppercase tracking-wide text-[#627D98]">Case detail</p>
+        <p className="mt-1 text-base font-heading font-semibold text-[#102A43]">{formatTaskName(task)}</p>
+        <p className="text-sm text-[#0B69B7]">{task.application_reference || `Task #${task.id}`}</p>
+      </div>
       <div className="flex items-center justify-between gap-2 pt-1">
         <span
           className={`uppercase text-[11px] rounded-full border px-2.5 py-1 font-semibold ${taskStatusBadgeClass(getTaskEffectiveStatus(task))}`}
@@ -458,14 +590,6 @@ function TaskDetailView({ task, staffName }: { task: AdminTaskItem; staffName: s
       </div>
 
       <dl className="space-y-3 text-sm">
-        <div>
-          <dt className="text-xs text-[#627D98]">Task name</dt>
-          <dd className="font-semibold text-[#102A43]">{formatTaskName(task)}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-[#627D98]">Application</dt>
-          <dd className="font-medium text-[#0B69B7]">{task.application_reference || `Task #${task.id}`}</dd>
-        </div>
         <div>
           <dt className="text-xs text-[#627D98]">Customer</dt>
           <dd className="text-[#102A43]">{task.customer_name || "—"}</dd>
@@ -489,17 +613,18 @@ function TaskDetailView({ task, staffName }: { task: AdminTaskItem; staffName: s
               <dd className="text-[#006F57]">{formatDateTime(task.completed_at)}</dd>
             </div>
           ) : null}
-          {task.updated_at ? (
-            <div>
-              <dt className="text-xs text-[#627D98]">Last updated</dt>
-              <dd className="text-[#102A43]">{formatDateTime(task.updated_at)}</dd>
-            </div>
-          ) : null}
+          <div>
+            <dt className="text-xs text-[#627D98]">SLA timer</dt>
+            <dd className={`font-semibold ${sla.breached ? "text-[#B42318]" : "text-[#102A43]"}`}>
+              {isCompleted(task) ? sla.elapsedLabel : sla.remainingLabel}
+              {sla.met === true ? " · met" : sla.breached ? " · breached" : ""}
+            </dd>
+          </div>
         </div>
       </dl>
 
       {parsedDescription.summary ? (
-        <div className="rounded-[10px] border border-[#D9E1EA] bg-[#F8FAFC] p-3 space-y-2">
+        <div className="rounded-[10px] border border-[#D9E1EA] bg-white p-3 space-y-2">
           <p className="text-xs font-semibold text-[#627D98] uppercase">Task details</p>
           {parsedDescription.sentences.length > 1 ? (
             <ul className="text-sm text-[#334E68] leading-relaxed list-disc pl-4 space-y-1.5">
@@ -518,7 +643,7 @@ function TaskDetailView({ task, staffName }: { task: AdminTaskItem; staffName: s
         </div>
       ) : null}
 
-      <div className="rounded-[10px] border border-[#E5EAF0] bg-[#F8FAFC] p-3">
+      <div className="rounded-[10px] border border-[#E5EAF0] bg-white p-3">
         <p className="text-xs font-semibold text-[#627D98] uppercase">What {staffName} did</p>
         <p className="text-sm text-[#334E68] mt-1">{staffActivitySummary(task)}</p>
         {task.completion_notes?.trim() ? (

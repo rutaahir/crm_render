@@ -19,6 +19,7 @@ import {
   titleForAdminPath,
   useAdminPageChrome,
 } from "@/components/console/AdminPageChromeContext";
+import { adminDashboardOpenHref, isDashboardEmbedRoute } from "@/components/console/DashboardEmbedPanel";
 import { StaffChangePasswordModal } from "@/components/console/StaffChangePasswordModal";
 import { dispatchOpenAdminCase } from "@/lib/admin-open-case";
 
@@ -134,46 +135,35 @@ export function TopHeader({
     };
   }, [adminUser?.role, loadAlertSummary]);
 
+  const alertsHrefForNotification = (notification: import("@/lib/admin-auth").AdminNotification) => {
+    const params = new URLSearchParams();
+    const focusId = String(notification.id || "").trim();
+    if (focusId) params.set("focus", focusId);
+    if (notification.application_id) params.set("applicationId", String(notification.application_id));
+    const suffix = params.toString();
+    return suffix ? `/admin/alerts?${suffix}` : "/admin/alerts";
+  };
+
+  const goAdmin = (href: string) => {
+    router.push(isDashboardEmbedRoute(href) ? adminDashboardOpenHref(href) : href);
+  };
+
   const openNotification = (notification: import("@/lib/admin-auth").AdminNotification) => {
     setShowNotificationMenu(false);
     const applicationId = notification.application_id;
     const notifType = String(notification.type || "").toLowerCase();
     if (notifType === "task_reassign_pending") {
-      router.push("/admin/workload?tab=reassigns");
-      return;
-    }
-    if (notifType === "staff_help_needed") {
-      if (applicationId) {
-        const openedInPlace = dispatchOpenAdminCase({ applicationId: Number(applicationId) });
-        if (openedInPlace) return;
-        router.push(`/admin/kanban?applicationId=${encodeURIComponent(String(applicationId))}`);
-        return;
-      }
-      router.push("/admin/workload");
+      goAdmin("/admin/workload?tab=reassigns");
       return;
     }
     const isStaffRole = ["case_processor", "reviewer", "support_agent"].includes(adminUser?.role || "");
-    if (applicationId) {
+    if (isStaffRole && applicationId) {
       const openedInPlace = dispatchOpenAdminCase({ applicationId: Number(applicationId) });
       if (openedInPlace) return;
-      if (isStaffRole) {
-        if (pathname?.startsWith("/admin/my-cases")) {
-          router.replace(`/admin/my-cases?applicationId=${encodeURIComponent(String(applicationId))}`);
-          return;
-        }
-        router.push(`/admin/my-cases?applicationId=${encodeURIComponent(String(applicationId))}`);
-        return;
-      }
-      if (pathname?.startsWith("/admin/kanban")) {
-        router.replace(`/admin/kanban?applicationId=${encodeURIComponent(String(applicationId))}`);
-        return;
-      }
-      router.push(`/admin/kanban?applicationId=${encodeURIComponent(String(applicationId))}`);
+      goAdmin(`/admin/my-cases?applicationId=${encodeURIComponent(String(applicationId))}`);
       return;
     }
-    if (["admin", "ops_manager"].includes(adminUser?.role || "")) {
-      router.push("/admin/alerts");
-    }
+    goAdmin(alertsHrefForNotification(notification));
   };
 
   return (
@@ -360,7 +350,7 @@ export function TopHeader({
                       type="button"
                       onClick={() => {
                         setShowNotificationMenu(false);
-                        router.push("/admin/alerts");
+                        router.push(adminDashboardOpenHref("/admin/alerts"));
                       }}
                       className="text-sm text-[#009877] hover:underline"
                     >

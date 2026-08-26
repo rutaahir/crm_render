@@ -68,7 +68,8 @@ type StaffWorkloadRow = AdminDashboardOverview["staff_members"][number];
 const TEAM_PERIOD_OPTIONS: { key: TeamPerformancePeriod; label: string }[] = [
   { key: "day", label: "Today" },
   { key: "week", label: "Last 7 days" },
-  { key: "month", label: "Last 30 days" },
+  { key: "month", label: "This month" },
+  { key: "last_30", label: "Last 30 days" },
   { key: "all", label: "All time" },
 ];
 
@@ -638,7 +639,7 @@ function AdminStaffPageInner() {
   const periodLabel =
     performanceData?.team_performance?.label ||
     TEAM_PERIOD_OPTIONS.find((option) => option.key === teamPeriod)?.label ||
-    "Last 30 days";
+    "This month";
   const performanceStaff = performanceData?.staff_members ?? [];
   const revenueNote = performanceData?.staff_revenue_summary?.attribution_note;
 
@@ -679,6 +680,11 @@ function AdminStaffPageInner() {
             tasks={selectedStaffTasks}
             allTasks={selectedStaffTasks}
             internalNotes={selectedStaffNotes}
+            staffOptions={workloadRows.map((row) => ({ id: row.id, name: row.name, role: String(row.role) }))}
+            onSelectStaff={(staffId) => {
+              const row = workloadRows.find((item) => item.id === staffId);
+              if (row) openStaffSummary(row);
+            }}
           />
 
           <div className="inline-flex rounded-[10px] border border-[#D9E1EA] bg-white p-1">

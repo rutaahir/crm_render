@@ -9,7 +9,7 @@ from django.contrib.auth.models import User as AuthUser
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
-from core.utils.alert_formatters import format_notification_message, get_alert_type_label
+from core.utils.alert_formatters import format_alert_message, format_notification_message, get_alert_type_label
 from core.models import (
     AdminAlert,
     Application,
@@ -233,11 +233,23 @@ class AdminAlertSerializer(serializers.ModelSerializer):
         metadata = getattr(obj, "metadata", {})
         if not isinstance(metadata, dict):
             metadata = {}
-        return format_notification_message(
+        actor = (
+            str(metadata.get("staff_name") or metadata.get("assigned_staff_name") or metadata.get("actor_staff_name") or "").strip()
+        )
+        if not actor and metadata.get("staff_id"):
+            try:
+                from core.models import StaffUser
+
+                staff = StaffUser.objects.filter(id=int(metadata["staff_id"])).only("full_name", "username").first()
+                if staff:
+                    actor = (staff.full_name or staff.username or "").strip()
+            except (TypeError, ValueError):
+                actor = ""
+        return format_alert_message(
             {
                 "action_type": getattr(obj, "alert_type", ""),
                 "metadata": metadata,
-                "actor": "System Admin",
+                "actor": actor or "System",
                 "reference": getattr(obj, "source_reference", ""),
                 "title": getattr(obj, "title", ""),
                 "message": getattr(obj, "message", ""),

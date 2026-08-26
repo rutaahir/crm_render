@@ -4,13 +4,11 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   getAdminDashboardOverview,
   getAdminInternalMessagesFeed,
-  getStaffAccuracyAll,
   listAdminTasks,
   staffIdsMatch,
   type AdminDashboardOverview,
   type AdminStaffInternalMessage,
   type AdminTaskItem,
-  type StaffAccuracyRow,
 } from "@/lib/admin-auth";
 import { motion } from "framer-motion";
 import { Briefcase, RefreshCw, UserCog, Users } from "lucide-react";
@@ -37,8 +35,8 @@ const TEAM_TABS: Array<{ id: TeamTab; label: string; icon: typeof Users }> = [
 
 export default function TeamPage() {
   const [dashboardData, setDashboardData] = useState<AdminDashboardOverview | null>(null);
-  const [accuracyRows, setAccuracyRows] = useState<StaffAccuracyRow[]>([]);
   const [taskItems, setTaskItems] = useState<AdminTaskItem[]>([]);
+  const [staffDetailTasks, setStaffDetailTasks] = useState<AdminTaskItem[]>([]);
   const [internalMessages, setInternalMessages] = useState<AdminStaffInternalMessage[]>([]);
   const [selectedStaff, setSelectedStaff] = useState<StaffWorkloadSummary | null>(null);
   const [kpiFilter, setKpiFilter] = useState<TeamKpiFilter>("all");
@@ -57,18 +55,6 @@ export default function TeamPage() {
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to load team data.");
     }
-
-    try {
-      const end = new Date();
-      const start = new Date();
-      start.setDate(end.getDate() - 29);
-      const to = end.toISOString().slice(0, 10);
-      const from = start.toISOString().slice(0, 10);
-      const accuracyPayload = await getStaffAccuracyAll(from, to);
-      setAccuracyRows(accuracyPayload.results || []);
-    } catch {
-      // Keep the team view usable with dashboard staff metrics when role permissions block accuracy endpoint.
-    }
   }, []);
 
   useEffect(() => {
@@ -77,54 +63,36 @@ export default function TeamPage() {
   }, [teamTab, loadDashboard]);
 
   const staffMembers = dashboardData?.staff_members ?? [];
-  const staffById = useMemo(() => {
-    const map = new Map<number, (typeof staffMembers)[number]>();
-    for (const member of staffMembers) {
-      map.set(member.id, member);
-    }
-    return map;
-  }, [staffMembers]);
 
   const mergedRows = useMemo(() => {
-    if (accuracyRows.length > 0) {
-      return accuracyRows.map((row) => {
-        const member = staffById.get(row.staff_id);
+    const badgeForEfficiency = (score: number | null) => {
+      if (score == null) return "—";
+      if (score >= 90) return "Excellent";
+      if (score >= 75) return "Good";
+      return "Needs Improvement";
+    };
+
+    return staffMembers
+      .filter((member) => String(member.role || member.role_key || "").toLowerCase() !== "admin")
+      .map((member) => {
+        const assigned = Number(member.assigned) || 0;
+        const completed = Number(member.completed) || 0;
+        const efficiency =
+          assigned > 0 ? Math.round(Math.min(100, (completed / assigned) * 100) * 10) / 10 : null;
         return {
-          id: row.staff_id,
-          name: row.staff_name,
-          role: member?.role || row.staff_role,
-          assigned: member?.assigned ?? 0,
-          completed: member?.completed ?? 0,
-          pending: member?.pending ?? 0,
-          loadStatus: member?.loadStatus ?? "Available",
-          slaBreach: member?.slaBreach ?? 0,
-          accuracy: row.overall_accuracy,
-          auditAccuracy: row.audit_accuracy,
-          formAccuracy: row.form_fill_accuracy,
-          slaCompliance: row.sla_compliance,
-          correctionRate: row.correction_rate_score,
-          badge: row.badge,
+          id: member.id,
+          name: member.name,
+          role: member.role,
+          assigned,
+          completed,
+          pending: member.pending,
+          loadStatus: member.loadStatus,
+          slaBreach: member.slaBreach,
+          accuracy: efficiency,
+          badge: badgeForEfficiency(efficiency),
         };
       });
-    }
-
-    return staffMembers.map((member) => ({
-      id: member.id,
-      name: member.name,
-      role: member.role,
-      assigned: member.assigned,
-      completed: member.completed,
-      pending: member.pending,
-      loadStatus: member.loadStatus,
-      slaBreach: member.slaBreach,
-      accuracy: member.accuracy,
-      auditAccuracy: 0,
-      formAccuracy: 0,
-      slaCompliance: 0,
-      correctionRate: 0,
-      badge: "Needs Improvement",
-    }));
-  }, [accuracyRows, staffById, staffMembers]);
+  }, [staffMembers]);
 
   const totalAssigned = useMemo(() => mergedRows.reduce((sum, member) => sum + member.assigned, 0), [mergedRows]);
   const totalCompleted = useMemo(() => mergedRows.reduce((sum, member) => sum + member.completed, 0), [mergedRows]);
@@ -143,14 +111,15 @@ export default function TeamPage() {
 
   const selectedStaffTasks = useMemo(() => {
     if (!selectedStaff) return [];
-    return taskItems
+    const source = staffDetailTasks.length > 0 ? staffDetailTasks : taskItems;
+    return source
       .filter((task) => staffIdsMatch(task.assigned_staff, selectedStaff.id))
       .sort((a, b) => {
         const aTime = new Date(a.updated_at || a.created_at || 0).getTime();
         const bTime = new Date(b.updated_at || b.created_at || 0).getTime();
         return bTime - aTime;
       });
-  }, [selectedStaff, taskItems]);
+  }, [selectedStaff, staffDetailTasks, taskItems]);
 
   const selectedStaffNotes = useMemo(() => {
     if (!selectedStaff) return [];
@@ -174,6 +143,29 @@ export default function TeamPage() {
     });
   };
 
+  const handleSelectStaffId = (staffId: number) => {
+    const row = mergedRows.find((member) => member.id === staffId);
+    if (row) openStaffSummary(row);
+  };
+
+  useEffect(() => {
+    if (!selectedStaff) {
+      setStaffDetailTasks([]);
+      return;
+    }
+    let cancelled = false;
+    void listAdminTasks({ assignedStaffId: selectedStaff.id, limit: 500, view: "full" })
+      .then((rows) => {
+        if (!cancelled) setStaffDetailTasks(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setStaffDetailTasks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedStaff?.id]);
+
   useSetAdminPageChrome(
     {
       title: "Team overview",
@@ -182,7 +174,7 @@ export default function TeamPage() {
       meta: dashboardData ? `${mergedRows.length} staff` : "Loading…",
       activeFilterCount: kpiFilter !== "all" ? 1 : 0,
       onClearFilters: () => setKpiFilter("all"),
-      syncKey: `${dashboardData ? "loaded" : "loading"}|${accuracyRows.length}|${kpiFilter}|${selectedStaff?.id ?? "none"}|${mergedRows.length}`,
+      syncKey: `${dashboardData ? "loaded" : "loading"}|${kpiFilter}|${selectedStaff?.id ?? "none"}|${mergedRows.length}`,
       actions: (
         <button
           type="button"
@@ -259,9 +251,33 @@ export default function TeamPage() {
             tasks={selectedStaffTasks}
             allTasks={selectedStaffTasks}
             internalNotes={selectedStaffNotes}
+            staffOptions={mergedRows.map((row) => ({ id: row.id, name: row.name, role: String(row.role) }))}
+            onSelectStaff={handleSelectStaffId}
           />
 
-          <p className="text-xs text-[#627D98]">Click a staff row for tasks and notes.</p>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+            <p className="text-xs text-[#627D98]">
+              Efficiency % = completed ÷ assigned. Choose a staff member to open their cases.
+            </p>
+            <label className="block text-sm sm:w-72">
+              <span className="text-xs font-semibold text-[#486581]">View staff cases</span>
+              <select
+                value={selectedStaff?.id ?? ""}
+                onChange={(event) => {
+                  const value = Number(event.target.value);
+                  if (Number.isFinite(value) && value > 0) handleSelectStaffId(value);
+                }}
+                className={filterFieldClass}
+              >
+                <option value="">Choose staff…</option>
+                {mergedRows.map((row) => (
+                  <option key={row.id} value={row.id}>
+                    {row.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             {kpiCards.map((card) => {
@@ -289,7 +305,7 @@ export default function TeamPage() {
             <div className="px-3 py-2 border-b border-[#E5EAF0] flex items-center justify-between">
               <div>
                 <h2 className="text-sm font-heading font-semibold text-[#102A43]">Team performance table</h2>
-                <p className="text-[11px] text-[#627D98]">Click staff → tasks and notes</p>
+                <p className="text-[11px] text-[#627D98]">Pick staff from the dropdown, or click a row</p>
               </div>
               <span className="text-xs text-[#627D98]">
                 {filteredRows.length} / {mergedRows.length} staff
@@ -305,7 +321,7 @@ export default function TeamPage() {
                     <th className="px-3 py-2 text-left text-xs">Pending</th>
                     <th className="px-3 py-2 text-left text-xs">Load</th>
                     <th className="px-3 py-2 text-left text-xs">SLA Breach</th>
-                    <th className="px-3 py-2 text-left text-xs">Overall %</th>
+                    <th className="px-3 py-2 text-left text-xs">Efficiency %</th>
                     <th className="px-3 py-2 text-left text-xs">Badge</th>
                   </tr>
                 </thead>
@@ -334,7 +350,9 @@ export default function TeamPage() {
                         <td className="px-3 py-2 text-xs">{member.pending}</td>
                         <td className="px-3 py-2 text-xs">{member.loadStatus}</td>
                         <td className="px-3 py-2 text-xs">{member.slaBreach}</td>
-                        <td className="px-3 py-2 text-xs">{Number(member.accuracy).toFixed(2)}%</td>
+                        <td className="px-3 py-2 text-xs">
+                          {member.accuracy == null ? "—" : `${Number(member.accuracy).toFixed(1)}%`}
+                        </td>
                         <td className="px-3 py-2 text-xs">{member.badge}</td>
                       </tr>
                     ))

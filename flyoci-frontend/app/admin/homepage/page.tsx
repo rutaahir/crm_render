@@ -150,7 +150,7 @@ export default function AdminHomepageModulesPage() {
 
   useSetAdminPageChrome({
     title: "Homepage settings",
-    subtitle: "Sections, pricing teaser count, and featured services",
+    subtitle: "Controls live public homepage section order, visibility, pricing teaser, and featured services",
     actions: (
       <button
         type="button"
@@ -254,6 +254,19 @@ export default function AdminHomepageModulesPage() {
 
   return (
     <div className="space-y-4">
+      <div className="rounded-[12px] border border-[#B6E3D8] bg-[#F0FDFA] px-4 py-3 text-sm text-[#0F766E]">
+        <p className="font-semibold text-[#0F5C4C]">These settings update the live public homepage</p>
+        <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-[#115E59]">
+          <li>Section show/hide and drag order (including Assessment Promo)</li>
+          <li>Pricing teaser title, subtitle, and card count</li>
+          <li>Which services appear in the homepage fees grid</li>
+        </ul>
+        <p className="mt-1.5 text-xs text-[#0F766E]/90">
+          Refresh the public site after saving. Blog posts and origin-country cards are managed in their
+          own admin pages.
+        </p>
+      </div>
+
       <div className="rounded-[12px] border border-[#D9E1EA] bg-white p-4 sm:p-5">
         <div className="mb-4 flex items-start gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-[#E8F7F3] text-[#006F57]">
@@ -388,7 +401,9 @@ export default function AdminHomepageModulesPage() {
             <h2 className="font-semibold text-[#102A43]">Homepage section order</h2>
             <p className="mt-0.5 text-sm text-[#627D98]">
               Drag rows to change the public homepage sequence. Changes save automatically. Hidden
-              sections stay in the list but are not rendered on the site.
+              sections stay in the list but are not rendered on the site.{" "}
+              <span className="font-medium text-[#334E68]">Assessment Promo</span> now shows on the
+              public homepage when Visible.
             </p>
           </div>
         </div>

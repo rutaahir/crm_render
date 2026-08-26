@@ -16,6 +16,9 @@ PERIOD_ALIASES = {
     "weekly": "week",
     "month": "month",
     "monthly": "month",
+    "this_month": "month",
+    "last_30": "last_30",
+    "last30": "last_30",
     "all": "all",
     "all_time": "all",
 }
@@ -23,14 +26,16 @@ PERIOD_ALIASES = {
 PERIOD_LABELS = {
     "day": "Today",
     "week": "Last 7 days",
-    "month": "Last 30 days",
+    "month": "This month",
+    "last_30": "Last 30 days",
     "all": "All time",
 }
 
 PERIOD_WINDOW_DAYS = {
     "day": 1,
     "week": 7,
-    "month": 30,
+    "month": None,  # calendar month; length varies
+    "last_30": 30,
     "all": None,
 }
 
@@ -45,12 +50,14 @@ LEAVE_TYPE_LABELS = {
 def resolve_team_period(raw: str | None) -> tuple[str, timezone.datetime | None, int | None, str]:
     key = PERIOD_ALIASES.get(str(raw or "month").strip().lower(), "month")
     now = timezone.now()
+    today = timezone.localdate()
     if key == "day":
-        today = timezone.localdate()
         window_start = timezone.make_aware(datetime.combine(today, time.min))
     elif key == "week":
         window_start = now - timedelta(days=7)
     elif key == "month":
+        window_start = timezone.make_aware(datetime.combine(today.replace(day=1), time.min))
+    elif key == "last_30":
         window_start = now - timedelta(days=30)
     else:
         window_start = None

@@ -173,7 +173,6 @@ export const ADMIN_ROUTE_TITLES: { match: (path: string) => boolean; title: stri
   { match: (p) => p.startsWith("/admin/easyfly"), title: "EasyFly Bookings" },
   { match: (p) => p.startsWith("/admin/reports"), title: "Reports" },
   { match: (p) => p.startsWith("/admin/revenue"), title: "Revenue" },
-  { match: (p) => p.startsWith("/admin/billing"), title: "Billing" },
   { match: (p) => p.startsWith("/admin/misc-charges"), title: "Misc Charges" },
   { match: (p) => p.startsWith("/admin/alerts"), title: "Alerts" },
   { match: (p) => p.startsWith("/admin/logs"), title: "Logs" },
