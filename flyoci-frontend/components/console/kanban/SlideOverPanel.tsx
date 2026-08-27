@@ -1,10 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, Clock, FileText, MessageSquare, MoveRight, Plus, Send, CheckCircle, AlertTriangle, Download } from "lucide-react";
+import { ChevronDown, FileText, MessageSquare, MoveRight, Plus, Send, AlertTriangle, Download } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { type PipelineCase, isApplicationFullyPaid, isExpressOrUrgentPlan, isPassportRenewalService, resolvePipelinePaymentStatus, stageAfterPayment } from "@/lib/kanban";
+import {
+  getStaffCaseStatusLabel,
+  getStaffStageFlow,
+  isStaffStageResting,
+} from "@/lib/staff-stage-flow";
 import { useAdminAuth } from "@/context/AdminAuthContext";
 import {
   adminAuthenticatedFetch,
@@ -66,6 +71,90 @@ const KANBAN_STAGE_OPTIONS: PipelineCase["stage"][] = [
   "SUBMITTED",
   "DELIVERED",
 ];
+
+const FORM_CHECKLIST_KEYS = [
+  "government_form_completed",
+  "all_documents_verified",
+  "applicant_details_confirmed",
+  "payment_receipt_attached",
+  "declaration_completed",
+];
+
+function SlideOverMetaGrid({
+  items,
+}: {
+  items: Array<{ label: string; value: ReactNode; highlight?: boolean }>;
+}) {
+  return (
+    <div className="grid grid-cols-2 gap-2">
+      {items.map(({ label, value, highlight }) => (
+        <div
+          key={label}
+          className={`min-w-0 rounded-md border px-2.5 py-1.5 ${
+            highlight ? "border-[#C2410C]/40 bg-[#FFF7ED]" : "border-[#E5EAF0] bg-[#F8FAFC]"
+          }`}
+        >
+          <p className="text-[10px] font-semibold text-[#9AA5B4] uppercase tracking-wide">{label}</p>
+          <p
+            title={typeof value === "string" ? value : undefined}
+            className={`truncate text-sm font-medium ${highlight ? "text-[#C2410C] font-bold" : "text-[#102A43]"}`}
+          >
+            {value ?? "—"}
+          </p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SlideOverDocumentCard({
+  document,
+  onView,
+  onDownload,
+  compact = false,
+}: {
+  document: AdminApplicationDocument;
+  onView: () => void;
+  onDownload: () => void;
+  compact?: boolean;
+}) {
+  return (
+    <div className="rounded-md border border-[#D9E1EA] bg-white p-2.5 h-full flex flex-col">
+      <div className={`min-w-0 flex-1 ${compact ? "space-y-0.5" : "space-y-1"}`}>
+        <p className="text-sm font-semibold text-[#102A43] line-clamp-2">
+          {toDocumentDisplayTitle(document) || toDocumentTypeLabel(document.document_type)}
+        </p>
+        <p className="text-xs text-[#486581]">Type: {toDocumentTypeLabel(document.document_type)}</p>
+        <p className="text-xs text-[#486581] capitalize">
+          Status: {(document.verification_status || "pending").replaceAll("_", " ")}
+        </p>
+        {!compact && (document.original_filename || document.stored_filename) ? (
+          <p className="text-xs text-[#627D98] truncate">{document.original_filename || document.stored_filename}</p>
+        ) : null}
+        <p className="text-xs text-[#627D98]">
+          {document.upload_date ? new Date(document.upload_date).toLocaleString() : "—"}
+        </p>
+      </div>
+      <div className="mt-2 flex items-center gap-1">
+        <button
+          type="button"
+          onClick={onView}
+          className="inline-flex flex-1 items-center justify-center rounded border border-[#D9E1EA] bg-white px-2 py-1 text-[11px] text-[#334E68]"
+        >
+          View
+        </button>
+        <button
+          type="button"
+          onClick={onDownload}
+          className="inline-flex flex-1 items-center justify-center gap-1 rounded border border-[#D9E1EA] bg-white px-2 py-1 text-[11px] text-[#334E68]"
+        >
+          <Download className="w-3 h-3" />
+          Save
+        </button>
+      </div>
+    </div>
+  );
+}
 
 const toDocumentTypeLabel = (value: string) => {
   const key = (value || "").trim().toLowerCase();
@@ -160,7 +249,7 @@ const getNextActionLabel = (stage: PipelineCase["stage"]): string => {
   const map: Partial<Record<PipelineCase["stage"], string>> = {
     NEW_LEAD: "Open lead and assign service",
     ASSESSMENT_PENDING: "Review uploaded documents",
-    ASSESSMENT_COMPLETED: "Send payment link to customer",
+    ASSESSMENT_COMPLETED: "Assessment complete",
     DOCUMENTS_REQUIRED: "Request missing documents from customer",
     PAYMENT_PENDING: "Follow up on payment confirmation",
     DOCUMENT_UPLOAD_PENDING: "Wait for customer document upload",
@@ -376,8 +465,26 @@ const resolveEffectiveStage = (stage?: string, details?: AdminApplication | null
     return "FORM_FILLING";
   }
 
-  if (auditResult === "green" && ["pending", "created"].includes(fullPaymentStatus)) {
-    return "PAYMENT_PENDING";
+  if (auditResult === "green" && !isApplicationFullyPaid(details || {})) {
+    const kanban = String(details?.kanban_stage || rawStage || "").trim().toUpperCase();
+    // Honor the real pipeline column when assessment is already finished / payment started.
+    if (kanban === "PAYMENT_PENDING" || rawStage === "PAYMENT_PENDING" || applicationStatus === "payment_pending") {
+      return "PAYMENT_PENDING";
+    }
+    if (kanban === "ASSESSMENT_COMPLETED" || rawStage === "ASSESSMENT_COMPLETED") {
+      return "ASSESSMENT_COMPLETED";
+    }
+    // Only force Assessment Pending while the case is still on early assessment columns.
+    if (
+      !kanban ||
+      kanban === "ASSESSMENT_PENDING" ||
+      kanban === "NEW_LEAD" ||
+      kanban === "DOCS_RECEIVED" ||
+      rawStage === "ASSESSMENT_PENDING"
+    ) {
+      return "ASSESSMENT_PENDING";
+    }
+    // Later stages (form/review/etc.) fall through — do not snap back to assessment.
   }
 
   if (rawStage === "PAYMENT_PENDING" || applicationStatus === "payment_pending") {
@@ -388,16 +495,16 @@ const resolveEffectiveStage = (stage?: string, details?: AdminApplication | null
     return "FORM_FILLING";
   }
 
+  if (rawStage === "ASSESSMENT_COMPLETED") {
+    return "ASSESSMENT_COMPLETED";
+  }
+
   if (rawStage === "CORRECTION_REQUESTED" || auditResult === "amber") {
     return "DOCUMENTS_REQUIRED";
   }
 
   if (auditResult === "pending" || rawStage === "ASSESSMENT_PENDING" || rawStage === "DOCS_RECEIVED") {
     return "ASSESSMENT_PENDING";
-  }
-
-  if (rawStage === "ASSESSMENT_COMPLETED") {
-    return auditResult === "green" ? "PAYMENT_PENDING" : "ASSESSMENT_COMPLETED";
   }
 
   if (rawStage === "PASSPORT_QUOTE_PENDING") {
@@ -565,6 +672,55 @@ interface SlideOverPanelProps {
   documentsLoading?: boolean;
   documentsError?: string | null;
   onStageResolved?: (nextStage: PipelineCase["stage"]) => void;
+}
+
+function StaffStageCompleteButton({
+  stageResting,
+  buttonLabel,
+  canPerformCurrentStep,
+  stepLockMessage,
+  disabled,
+  disabledReason,
+  onComplete,
+}: {
+  stageResting: boolean;
+  buttonLabel: string;
+  canPerformCurrentStep: boolean;
+  stepLockMessage: string;
+  disabled?: boolean;
+  disabledReason?: string;
+  onComplete: () => void | Promise<void>;
+}) {
+  if (stageResting) {
+    return (
+      <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-sm text-emerald-900">
+        <p className="font-semibold">Your work on this step is done.</p>
+        <p className="mt-1 text-xs text-emerald-800">Use Move to Stage in Quick Actions if you need to move this case forward.</p>
+      </div>
+    );
+  }
+
+  if (!buttonLabel) return null;
+
+  return (
+    <div className="rounded-lg border border-[#102A43]/15 bg-[#F8FAFC] p-3 space-y-2">
+      <button
+        type="button"
+        onClick={() => {
+          void onComplete();
+        }}
+        disabled={!canPerformCurrentStep || disabled}
+        className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-[#102A43] text-white px-3 py-2.5 text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+      >
+        {buttonLabel}
+      </button>
+      {!canPerformCurrentStep ? (
+        <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
+      ) : disabled && disabledReason ? (
+        <p className="text-xs text-[#627D98]">{disabledReason}</p>
+      ) : null}
+    </div>
+  );
 }
 
 export function SlideOverPanel({
@@ -849,12 +1005,14 @@ export function SlideOverPanel({
   };
 
   const effectiveStage = resolveEffectiveStage(details?.stage || caseData?.stage, details, caseData);
+  const stageResting = isStaffStageResting(details ?? null, effectiveStage);
+  const staffCaseStatusLabel = getStaffCaseStatusLabel({ effectiveStage, details: details ?? null });
+  const staffCompleteButtonLabel = getStaffStageFlow(effectiveStage, details ?? null)?.completedLabel ?? "";
   const serviceHint = String(details?.service_type || details?.service_name || caseData?.serviceType || "").toLowerCase();
   const isApostilleCase = serviceHint.includes("apostille");
   const apostilleAmountDue = resolveApostilleAmountDue(details, apostilleQuotedFee);
   const isEVisaCase = serviceHint.includes("evisa") || serviceHint.includes("e-visa") || serviceHint.includes("e visa");
   const paymentStatusLabel = resolveDisplayPaymentStatus(details, effectiveStage, isEVisaCase);
-  const processStatusLabel = toStageLabel(effectiveStage);
   const isAuditPending = effectiveStage === "ASSESSMENT_PENDING";
   const isDocumentsRequired = effectiveStage === "DOCUMENTS_REQUIRED";
   const isRejected = isDocumentsRequired && details?.audit_result === "red" && details?.application_status === "rejected";
@@ -1443,25 +1601,18 @@ export function SlideOverPanel({
         findings: cleanedFindings,
       });
 
-      const nextStage: PipelineCase["stage"] =
-        selectedResult === "green"
-          ? isApplicationFullyPaid(details)
-            ? stageAfterPayment(details.stage || caseData?.stage, Number(details.document_count || 0) > 0)
-            : "PAYMENT_PENDING"
-          : "DOCUMENTS_REQUIRED";
-      onStageResolved?.(nextStage);
-      await reloadDocuments();
-
       if (selectedResult === "green") {
-        setActionBanner(
-          isApplicationFullyPaid(details)
-            ? "✓ Assessment passed. Payment already confirmed — case moved forward."
-            : "✓ Assessment passed. Case moved to Payment Pending.",
-        );
-      } else if (selectedResult === "amber") {
-        setActionBanner("⚠ Corrections requested. Email sent to customer.");
+        await refreshLiveDetails();
+        setActionBanner("✓ Assessment passed. Move to Assessment Completed when ready.");
       } else {
-        setActionBanner("✗ Application rejected. Email sent to customer.");
+        const nextStage: PipelineCase["stage"] = "DOCUMENTS_REQUIRED";
+        onStageResolved?.(nextStage);
+        await reloadDocuments();
+        if (selectedResult === "amber") {
+          setActionBanner("⚠ Corrections requested. Email sent to customer.");
+        } else {
+          setActionBanner("✗ Application rejected. Email sent to customer.");
+        }
       }
 
       toast.success("Assessment result submitted.");
@@ -1638,8 +1789,16 @@ export function SlideOverPanel({
       toast.error("Application id missing.");
       return;
     }
-    if (!isCaseManager) {
-      toast.error("Only admin or ops can move the stage manually.");
+    if (!targetStage) {
+      toast.error("Select a stage first.");
+      return;
+    }
+    if (!isCaseManager && !canPerformCurrentStep) {
+      toast.error(stepLockMessage || "This step is not assigned to you.");
+      return;
+    }
+    if (targetStage === effectiveStage) {
+      toast.error("Select a different stage to move the case.");
       return;
     }
 
@@ -1648,11 +1807,43 @@ export function SlideOverPanel({
         correctionCause: targetStage === "DOCUMENTS_REQUIRED" ? "customer_error" : undefined,
       });
       onStageResolved?.(targetStage);
-      setActionBanner(`Moved to ${targetStage.replaceAll("_", " ")}.`);
-      toast.success("Stage updated.");
+      await refreshLiveDetails();
+      setActionBanner(`Moved to ${toStageLabel(targetStage)}.`);
+      toast.success(`Moved to ${toStageLabel(targetStage)}`);
       setShowMoveStage(false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to move stage.");
+    }
+  };
+
+  const handleUpdateStageStatus = async () => {
+    if (!details?.id) {
+      toast.error("Application id missing.");
+      return;
+    }
+    if (!isCaseManager && !canPerformCurrentStep) {
+      toast.error(stepLockMessage || "This step is not assigned to you.");
+      return;
+    }
+
+    const statusStage = targetStage || effectiveStage;
+
+    try {
+      if (effectiveStage === "ASSESSMENT_PENDING" && statusStage === "ASSESSMENT_COMPLETED") {
+        await updateAdminApplicationStage(details.id, "ASSESSMENT_COMPLETED");
+        onStageResolved?.("ASSESSMENT_COMPLETED");
+      } else {
+        await patchAdminApplication(details.id, {
+          stage: effectiveStage,
+          mark_stage_completed: true,
+        });
+      }
+      await refreshLiveDetails();
+      setActionBanner(`${toStageLabel(effectiveStage)} — status updated.`);
+      toast.success("Status updated.");
+      setShowMoveStage(false);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to update status.");
     }
   };
 
@@ -1775,14 +1966,49 @@ export function SlideOverPanel({
       ? String(caseDetails.assigned_staff)
       : "Unassigned";
   const ownsCurrentStepTask = assignedStaffId != null && staffIdsMatch(assignedStaffId, adminUser?.id);
-  const canPerformCurrentStep = isCaseManager || ownsCurrentStepTask;
+  // Unassigned steps are open for any staff who can open the case. Only block when
+  // someone else already owns the step.
+  const canPerformCurrentStep = isCaseManager || assignedStaffId == null || ownsCurrentStepTask;
   const stepLockMessage = canPerformCurrentStep
     ? ""
-    : assignedStaffId == null
-      ? effectiveStage === "REVIEW_PENDING"
-        ? "Form review is not assigned yet. Ask admin or ops to assign it, or refresh after routing updates."
-        : "This step is not assigned yet. Ask admin or ops to assign it before completing it."
-      : `This step is assigned to ${assignedStaffLabel}. You can view the case but cannot complete this step.`;
+    : `This step is assigned to ${assignedStaffLabel}. You can view the case but cannot complete this step.`;
+
+  const allChecklistComplete = useMemo(
+    () => FORM_CHECKLIST_KEYS.every((key) => Boolean(formChecklist[key])),
+    [formChecklist],
+  );
+
+  const staffStageMoveDisabled = useMemo(() => {
+    if (!getStaffStageFlow(effectiveStage, details ?? null)) return null;
+    if (isStaffStageResting(details ?? null, effectiveStage)) return null;
+
+    if (effectiveStage === "FORM_FILLING") {
+      if (!allChecklistComplete) {
+        return { disabled: true, reason: "Complete all checklist items first" };
+      }
+    }
+    if (effectiveStage === "READY_FOR_SUBMISSION") {
+      const valid = Boolean(submissionGovRef.trim()) && /^\d{4}-\d{2}-\d{2}$/.test(submissionDate);
+      if (!valid) {
+        return { disabled: true, reason: "Enter government reference and submission date first" };
+      }
+    }
+    if (effectiveStage === "SUBMITTED") {
+      const valid = Boolean(decisionDate) && /^\d{4}-\d{2}-\d{2}$/.test(decisionDate);
+      if (!valid) {
+        return { disabled: true, reason: "Enter decision date first" };
+      }
+    }
+
+    return { disabled: false, reason: undefined as string | undefined };
+  }, [
+    allChecklistComplete,
+    decisionDate,
+    effectiveStage,
+    submissionDate,
+    submissionGovRef,
+    details,
+  ]);
 
   const refreshLiveDetails = async () => {
     if (!details?.id) return;
@@ -1805,50 +2031,6 @@ export function SlideOverPanel({
     }
   };
 
-  const handleSendToReview = async () => {
-    if (!details?.id) return;
-    if (!canPerformCurrentStep) {
-      toast.error(stepLockMessage);
-      return;
-    }
-    const checklistSummary = Object.entries(formChecklist)
-      .map(([key, value]) => `${key}:${value ? "yes" : "no"}`)
-      .join(", ");
-
-    try {
-      await patchAdminApplication(details.id, {
-        stage: "REVIEW_PENDING",
-        notes: `${auditorNotes.trim()}\nChecklist: ${checklistSummary}`.trim(),
-      });
-      await refreshLiveDetails();
-      onStageResolved?.("REVIEW_PENDING");
-      setActionBanner("Moved to Review Pending.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to move to review.");
-    }
-  };
-
-  const handleApproveForSubmission = async () => {
-    if (!details?.id) return;
-    if (!canPerformCurrentStep) {
-      toast.error(stepLockMessage);
-      return;
-    }
-    if (effectiveStage === "READY_FOR_SUBMISSION") {
-      toast.success("Already approved. Use Mark as Submitted below.");
-      return;
-    }
-    try {
-      await patchAdminApplication(details.id, { stage: "READY_FOR_SUBMISSION" });
-      await refreshLiveDetails();
-      onStageResolved?.("READY_FOR_SUBMISSION");
-      setActionBanner("Application approved for submission. Enter government reference to mark submitted.");
-      toast.success("Approved for submission.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to approve for submission.");
-    }
-  };
-
   const handleSendBackToForm = async () => {
     if (!details?.id) return;
     if (!canPerformCurrentStep) {
@@ -1868,60 +2050,66 @@ export function SlideOverPanel({
     }
   };
 
-  const handleMarkSubmitted = async () => {
-    const isValidDate = Boolean(submissionDate) && /^\d{4}-\d{2}-\d{2}$/.test(submissionDate);
-
-    if (!details?.id || !submissionGovRef.trim() || !isValidDate) {
-      toast.error("Government reference and submission date are required.");
-      return;
-    }
+  const handleMoveToCompletedStage = async () => {
+    if (!details?.id) return;
     if (!canPerformCurrentStep) {
       toast.error(stepLockMessage);
       return;
     }
 
-    const formattedDate = submissionDate.includes("T")
-      ? submissionDate
-      : `${submissionDate}T09:00:00`;
+    const flow = getStaffStageFlow(effectiveStage, details);
+    if (!flow) return;
 
-    try {
-      await patchAdminApplication(details.id, {
-        stage: "SUBMITTED",
-        submission_date: formattedDate,
-        notes: `Submitted. Govt ref: ${submissionGovRef.trim()}`,
-      });
-      await refreshLiveDetails();
-      onStageResolved?.("SUBMITTED");
-      setActionBanner("Marked as submitted.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to mark submitted.");
-    }
-  };
-
-  const handleMarkDelivered = async () => {
-    const isValidDate = Boolean(decisionDate) && /^\d{4}-\d{2}-\d{2}$/.test(decisionDate);
-    if (!details?.id || !isValidDate) {
-      toast.error("Decision date is required.");
-      return;
-    }
-    if (!canPerformCurrentStep) {
-      toast.error(stepLockMessage);
+    if (staffStageMoveDisabled?.disabled) {
+      toast.error(staffStageMoveDisabled.reason || "Complete required fields first.");
       return;
     }
 
     try {
-      const notesLine = decisionReference.trim() ? `Decision ref: ${decisionReference.trim()}` : "Decision recorded.";
-      await patchAdminApplication(details.id, {
-        stage: "DELIVERED",
-        approval_date: `${decisionDate}T09:00:00`,
-        completion_date: `${decisionDate}T09:00:00`,
-        notes: notesLine,
-      });
+      if (flow.hasDistinctCompletedColumn) {
+        await updateAdminApplicationStage(details.id, flow.completedStage);
+        onStageResolved?.(flow.completedStage);
+      } else if (effectiveStage === "FORM_FILLING") {
+        const checklistSummary = Object.entries(formChecklist)
+          .map(([key, value]) => `${key}:${value ? "yes" : "no"}`)
+          .join(", ");
+        await patchAdminApplication(details.id, {
+          stage: flow.workStage,
+          mark_stage_completed: true,
+          notes: `${auditorNotes.trim()}\nChecklist: ${checklistSummary}`.trim(),
+        });
+      } else if (effectiveStage === "READY_FOR_SUBMISSION") {
+        const formattedDate = submissionDate.includes("T")
+          ? submissionDate
+          : `${submissionDate}T09:00:00`;
+        await patchAdminApplication(details.id, {
+          stage: flow.workStage,
+          mark_stage_completed: true,
+          submission_date: formattedDate,
+          notes: `Submitted. Govt ref: ${submissionGovRef.trim()}`,
+        });
+      } else if (effectiveStage === "SUBMITTED") {
+        const notesLine = decisionReference.trim()
+          ? `Decision ref: ${decisionReference.trim()}`
+          : "Decision recorded.";
+        await patchAdminApplication(details.id, {
+          stage: flow.workStage,
+          mark_stage_completed: true,
+          approval_date: `${decisionDate}T09:00:00`,
+          completion_date: `${decisionDate}T09:00:00`,
+          notes: notesLine,
+        });
+      } else {
+        await patchAdminApplication(details.id, {
+          stage: flow.workStage,
+          mark_stage_completed: true,
+        });
+      }
       await refreshLiveDetails();
-      onStageResolved?.("DELIVERED");
-      setActionBanner("Marked as delivered.");
+      setActionBanner(staffCaseStatusLabel.replace("needs your work", "done"));
+      toast.success(flow.completedLabel);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to mark delivered.");
+      toast.error(error instanceof Error ? error.message : "Failed to mark step done.");
     }
   };
 
@@ -2040,7 +2228,7 @@ export function SlideOverPanel({
               </>
             ) : null}
             <span className="text-[#D9E1EA]">·</span>
-            <span className="text-xs font-semibold text-[#486581] shrink-0">{toStageLabel(effectiveStage)}</span>
+            <span className="text-xs font-semibold text-[#486581] shrink-0">{staffCaseStatusLabel}</span>
             <span className={cn("text-xs font-semibold shrink-0", caseData?.slaBreached ? "text-[#B42318]" : "text-[#006F57]")}>
               SLA {caseData?.slaTimer}
             </span>
@@ -2089,7 +2277,7 @@ export function SlideOverPanel({
                     {detailsLoading && <p className="text-sm text-[#486581]">Loading full details...</p>}
                     {!detailsLoading && detailsError && <p className="text-sm text-[#B42318]">{detailsError}</p>}
                     {!detailsLoading && !detailsError && (
-                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+                      <div className="grid grid-cols-2 gap-2">
                         {[
                           ["Reference", details?.reference_number || caseData.id],
                           ["Customer", details?.customer_name || caseData.customer],
@@ -2100,7 +2288,7 @@ export function SlideOverPanel({
                               ? "Express"
                               : "Standard",
                           ],
-                          ["Stage", processStatusLabel],
+                          ["Status", staffCaseStatusLabel],
                           ["Payment status", paymentStatusLabel],
                           ["SLA timer", caseData.slaTimer],
                           ["Assigned staff", assignedStaffLabel],
@@ -2129,17 +2317,20 @@ export function SlideOverPanel({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between py-2 mb-1">
-                    <div>
-                      <p className="text-[10px] font-semibold text-[#9AA5B4] uppercase tracking-wide">Current Task</p>
-                      <p className="text-base font-semibold text-[#102A43]">{getNextActionLabel(effectiveStage)}</p>
+                  <div className="grid grid-cols-2 gap-2 py-2 mb-1">
+                    <div className="rounded-md border border-[#E5EAF0] bg-[#F8FAFC] px-2.5 py-2 col-span-2">
+                      <p className="text-[10px] font-semibold text-[#9AA5B4] uppercase tracking-wide">Your work</p>
+                      <p className="text-sm font-semibold text-[#102A43] line-clamp-2">{staffCaseStatusLabel}</p>
                     </div>
-                    <span className={cn(
-                      "text-[11px] font-semibold px-3 py-1 rounded-full",
-                      caseData.slaBreached ? "bg-[#FEF2F2] text-[#B42318]" : "bg-[#ECFDF5] text-[#006F57]"
-                    )}>
-                      {caseData.slaBreached ? "Overdue" : "On track"}
-                    </span>
+                    <div className="rounded-md border border-[#E5EAF0] bg-[#F8FAFC] px-2.5 py-2 flex flex-col justify-center items-start col-span-2">
+                      <p className="text-[10px] font-semibold text-[#9AA5B4] uppercase tracking-wide mb-1">Track</p>
+                      <span className={cn(
+                        "text-[11px] font-semibold px-3 py-1 rounded-full",
+                        caseData.slaBreached ? "bg-[#FEF2F2] text-[#B42318]" : "bg-[#ECFDF5] text-[#006F57]"
+                      )}>
+                        {caseData.slaBreached ? "Overdue" : "On track"}
+                      </span>
+                    </div>
                   </div>
 
                   {warnings.length > 0 && (
@@ -2346,7 +2537,16 @@ export function SlideOverPanel({
                 </div>
               )}
 
-              {activeTab === "audit" && (isAuditPending || (isDocumentsRequired && isAmberCorrection)) && (
+              {activeTab === "audit" && isAuditPending && String(details?.audit_result || "").toLowerCase() === "green" && !stageResting && (
+                <div className="space-y-4">
+                  <div className="bg-white p-4 rounded-xl border border-emerald-200 space-y-3">
+                    <h3 className="text-xs font-bold text-emerald-700 uppercase tracking-wider">Assessment Passed</h3>
+                    <p className="text-sm text-[#334E68]">Result saved. Click the button below when ready.</p>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "audit" && (isAuditPending && String(details?.audit_result || "").toLowerCase() !== "green") && (
             <div className="space-y-4">
               <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
                 <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Assessment Review</h3>
@@ -2455,6 +2655,15 @@ export function SlideOverPanel({
                     ✗ REJECT
                   </button>
                 </div>
+              </div>
+            </div>
+          )}
+
+              {activeTab === "audit" && isDocumentsRequired && isAmberCorrection && (
+            <div className="space-y-4">
+              <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
+                <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Re-review After Corrections</h3>
+                <p className="text-sm text-[#334E68]">Customer corrections received. Review updated documents on the Assessment tab workflow in overview.</p>
               </div>
             </div>
           )}
@@ -2690,21 +2899,21 @@ export function SlideOverPanel({
 
               {activeTab === "overview" && (
               <div className="space-y-4">
-              <div className="bg-white p-4 rounded-xl border border-blue-200">
-                <h3 className="text-xs font-bold text-[#33A1FD] uppercase tracking-wider mb-2">Current Status</h3>
-                <div className="flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-slate-900">{toStageLabel(effectiveStage)}</span>
-                    {isReuploadPendingReview ? (
-                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#EFF7FF] border border-[#B7D7F7] text-[#0B69B7] uppercase">
-                        Re-upload Pending Review
-                      </span>
-                    ) : null}
-                  </div>
-                  <span className="text-sm text-slate-500 flex items-center gap-1">
-                    <Clock className="w-4 h-4" /> SLA: {caseData.slaTimer}
+              <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
+                <h3 className="text-xs font-bold text-[#33A1FD] uppercase tracking-wider">Case Status</h3>
+                <SlideOverMetaGrid
+                  items={[
+                    { label: "Status", value: staffCaseStatusLabel, highlight: stageResting },
+                    { label: "SLA", value: caseData.slaTimer },
+                    { label: "Documents", value: panelDocuments.length || details?.document_count || 0 },
+                    { label: "Payment", value: paymentStatusLabel },
+                  ]}
+                />
+                {isReuploadPendingReview ? (
+                  <span className="inline-flex text-[11px] px-2 py-0.5 rounded-full bg-[#EFF7FF] border border-[#B7D7F7] text-[#0B69B7] uppercase">
+                    Re-upload Pending Review
                   </span>
-                </div>
+                ) : null}
                 {isApostilleCase ? (
                   (() => {
                     const feeText = apostilleQuotedFee.trim()
@@ -2929,26 +3138,41 @@ export function SlideOverPanel({
                 </div>
               )}
 
-              {effectiveStage === "ASSESSMENT_COMPLETED" && (
-                <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-2">
-                  <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Payment Status</h3>
-                  <p className="text-sm text-[#334E68]">Amount due: GBP {toPounds(details?.amount_due_pence)}</p>
-                  <p className="text-sm text-[#334E68]">Assessment credit applied: GBP {toPounds(details?.audit_credit_pence)}</p>
-                  <p className="text-sm text-[#334E68]">Full service fee: GBP {toPounds(details?.service_total_pence)}</p>
-                  <span className="inline-flex rounded-full bg-[#EEF4FF] px-2.5 py-1 text-xs font-semibold text-[#0B69B7] border border-[#B7D7F7]">Awaiting customer payment</span>
-                  <p className="text-xs text-[#627D98]">Email sent to customer to complete payment.</p>
-                </div>
-              )}
-
-              {effectiveStage === "PAYMENT_PENDING" && (
-                <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-2">
-                  <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Payment Monitoring</h3>
+              {(effectiveStage === "ASSESSMENT_COMPLETED" || effectiveStage === "PAYMENT_PENDING") &&
+              !isApplicationFullyPaid(details || {}) ? (
+                <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
+                  <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+                    {effectiveStage === "PAYMENT_PENDING" ? "Payment Monitoring" : "Assessment Completed — Payment"}
+                  </h3>
                   <p className="text-sm text-[#334E68]">
-                    Amount due: {isApostilleCase ? `GBP ${apostilleAmountDue}` : `GBP ${toPounds(details?.amount_due_pence)}`}
+                    Amount due:{" "}
+                    {isApostilleCase ? `GBP ${apostilleAmountDue}` : `GBP ${toPounds(details?.amount_due_pence)}`}
                   </p>
+                  {effectiveStage === "ASSESSMENT_COMPLETED" ? (
+                    <>
+                      <p className="text-sm text-[#334E68]">
+                        Assessment credit applied: GBP {toPounds(details?.audit_credit_pence)}
+                      </p>
+                      <p className="text-sm text-[#334E68]">
+                        Full service fee: GBP {toPounds(details?.service_total_pence)}
+                      </p>
+                    </>
+                  ) : null}
+                  <span className="inline-flex rounded-full bg-[#EEF4FF] px-2.5 py-1 text-xs font-semibold text-[#0B69B7] border border-[#B7D7F7]">
+                    Awaiting customer payment
+                  </span>
                   <p className="text-sm text-[#334E68]">Status: Customer has not yet paid</p>
+                  <p className="text-xs text-[#627D98]">
+                    Send a payment reminder or open Charges to email a dashboard payment link. Move the case forward once payment clears.
+                  </p>
                   <div className="flex flex-wrap gap-2">
-                    <button onClick={() => { void handleReminder("payment"); }} className="inline-flex items-center gap-1 rounded-lg border border-[#D9E1EA] bg-white px-3 py-1.5 text-xs font-semibold text-[#334E68]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleReminder("payment");
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#D9E1EA] bg-white px-3 py-1.5 text-xs font-semibold text-[#334E68]"
+                    >
                       <Send className="w-3 h-3" /> Send Payment Reminder
                     </button>
                     <button
@@ -2956,11 +3180,11 @@ export function SlideOverPanel({
                       onClick={() => setActiveTab("charges")}
                       className="inline-flex items-center gap-1 rounded-lg border border-[#0B69B7]/30 bg-[#EEF4FF] px-3 py-1.5 text-xs font-semibold text-[#0B69B7]"
                     >
-                      <Plus className="w-3 h-3" /> Charges
+                      <Plus className="w-3 h-3" /> Charges / payment link
                     </button>
                   </div>
                 </div>
-              )}
+              ) : null}
 
               {isApostilleCase && (details?.payment_confirmed || String(details?.full_payment_status || "").toLowerCase() === "paid") ? (
                 <div className="bg-white p-4 rounded-xl border border-emerald-200 space-y-2">
@@ -2998,13 +3222,24 @@ export function SlideOverPanel({
               ) : null}
 
               {effectiveStage === "DOCUMENT_UPLOAD_PENDING" && (
-                <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-2">
+                <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
                   <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Upload Status</h3>
                   <p className="text-sm text-[#334E68]">Payment confirmed. Waiting for customer to upload documents.</p>
-                  <div className="space-y-1 text-xs text-[#486581]">
+                  <div className="grid grid-cols-2 gap-2">
                     {findingDocumentTypes.map((type) => {
                       const uploaded = latestdocuments.some((doc) => (doc.document_type || "").toLowerCase() === type);
-                      return <p key={type}>{uploaded ? "✓" : "⏳"} {toDocumentTypeLabel(type)}</p>;
+                      return (
+                        <div
+                          key={type}
+                          className={`rounded-md border px-2.5 py-2 text-xs ${
+                            uploaded
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                              : "border-[#E5EAF0] bg-[#F8FAFC] text-[#486581]"
+                          }`}
+                        >
+                          <span className="font-semibold">{uploaded ? "✓" : "⏳"}</span> {toDocumentTypeLabel(type)}
+                        </div>
+                      );
                     })}
                   </div>
                   <button onClick={() => { void handleReminder("upload"); }} className="inline-flex items-center gap-1 rounded-lg border border-[#D9E1EA] bg-white px-3 py-1.5 text-xs font-semibold text-[#334E68]">
@@ -3062,21 +3297,23 @@ export function SlideOverPanel({
                             <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Case Summary</h3>
                             <span className="inline-flex rounded-full bg-[#FFF4E5] px-2.5 py-1 text-xs font-semibold text-[#B45309] border border-[#FCD9B0]">Form filling</span>
                           </div>
-                          {caseSummaryRows.map((row) => (
-                            <p key={row.label} className="text-sm text-[#334E68]">
-                              <span className="font-semibold text-[#102A43]">{row.label}:</span> {String(row.value)}
-                            </p>
-                          ))}
+                          <SlideOverMetaGrid
+                            items={caseSummaryRows.map((row) => ({
+                              label: row.label,
+                              value: String(row.value),
+                            }))}
+                          />
                         </div>
 
                         <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 space-y-2">
                           <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Applicant Details</h3>
                           {applicantRows.length > 0 ? (
-                            applicantRows.map((row) => (
-                              <p key={row.label} className="text-sm text-[#334E68]">
-                                <span className="font-semibold text-[#102A43]">{row.label}:</span> {String(row.value)}
-                              </p>
-                            ))
+                            <SlideOverMetaGrid
+                              items={applicantRows.map((row) => ({
+                                label: row.label,
+                                value: String(row.value),
+                              }))}
+                            />
                           ) : (
                             <p className="text-sm text-[#627D98]">No applicant details available</p>
                           )}
@@ -3091,53 +3328,32 @@ export function SlideOverPanel({
                           ) : latestdocuments.length === 0 ? (
                             <p className="text-sm text-[#627D98]">No documents uploaded yet.</p>
                           ) : (
-                            <div className="space-y-2">
+                            <div className="grid grid-cols-2 gap-2">
                               {latestdocuments.map((document, idx) => (
-                                <div key={`${document.id || document.document_type || "doc"}-${idx}`} className="rounded-md border border-[#D9E1EA] bg-white p-2.5">
-                                  <div className="flex items-start justify-between gap-2">
-                                    <div className="min-w-0">
-                                      <p className="text-sm font-semibold text-[#102A43]">{toDocumentDisplayTitle(document) || toDocumentTypeLabel(document.document_type)}</p>
-                                      {document.original_filename || document.stored_filename ? (
-                                        <p className="text-xs text-[#627D98] truncate">{document.original_filename || document.stored_filename}</p>
-                                      ) : null}
-                                      {document.upload_date ? (
-                                        <p className="text-xs text-[#627D98]">{new Date(document.upload_date).toLocaleString()}</p>
-                                      ) : null}
-                                    </div>
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          void openDocumentFile(document, false);
-                                        }}
-                                        className="inline-flex items-center gap-1 rounded border border-[#D9E1EA] bg-white px-2 py-1 text-xs text-[#334E68]"
-                                      >
-                                        View
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          void openDocumentFile(document, true);
-                                        }}
-                                        className="inline-flex items-center gap-1 rounded border border-[#D9E1EA] bg-white px-2 py-1 text-xs text-[#334E68]"
-                                      >
-                                        Download
-                                      </button>
-                                    </div>
-                                  </div>
-                                </div>
+                                <SlideOverDocumentCard
+                                  key={`${document.id || document.document_type || "doc"}-${idx}`}
+                                  document={document}
+                                  onView={() => {
+                                    void openDocumentFile(document, false);
+                                  }}
+                                  onDownload={() => {
+                                    void openDocumentFile(document, true);
+                                  }}
+                                />
                               ))}
                             </div>
                           )}
                         </div>
 
+                        {!stageResting ? (
                         <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 space-y-3">
                           <div className="flex items-center justify-between gap-2">
                             <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Checklist</h3>
                             <span className="text-xs font-semibold text-[#486581]">{completedCount} / 5</span>
                           </div>
+                          <div className="grid grid-cols-2 gap-2">
                           {checklistKeys.map((key) => (
-                            <label key={key} className="flex items-center gap-2 text-sm text-[#334E68]">
+                            <label key={key} className="flex items-center gap-2 text-sm text-[#334E68] rounded-md border border-[#E5EAF0] bg-white px-2 py-1.5">
                               <input
                                 type="checkbox"
                                 checked={Boolean(formChecklist[key])}
@@ -3145,26 +3361,24 @@ export function SlideOverPanel({
                                   setFormChecklist((prev) => ({ ...prev, [key]: event.target.checked }));
                                 }}
                               />
-                              {key.replaceAll("_", " ")}
+                              <span className="line-clamp-2">{key.replaceAll("_", " ")}</span>
                             </label>
                           ))}
-                          <button
-                            onClick={() => {
-                              void handleSendToReview();
-                            }}
-                            disabled={!allChecklistComplete || !canPerformCurrentStep}
-                            className={`inline-flex items-center gap-1 rounded-lg bg-[#102A43] text-white px-3 py-2 text-xs font-semibold ${!allChecklistComplete || !canPerformCurrentStep ? "opacity-40 cursor-not-allowed" : ""}`}
-                          >
-                            <MoveRight className="w-3 h-3" /> Send to Review
-                          </button>
-                          {!canPerformCurrentStep ? (
-                            <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
-                          ) : allChecklistComplete ? (
-                            <p className="text-xs text-emerald-700">All checklist items are complete. Ready to send to review.</p>
-                          ) : (
-                            <p className="text-xs text-[#627D98]">Complete all checklist items to proceed</p>
-                          )}
+                          </div>
                         </div>
+                        ) : (
+                          <p className="text-sm text-[#627D98]">Checklist done.</p>
+                        )}
+
+                        <StaffStageCompleteButton
+                          stageResting={stageResting}
+                          buttonLabel={staffCompleteButtonLabel}
+                          canPerformCurrentStep={canPerformCurrentStep}
+                          stepLockMessage={stepLockMessage}
+                          disabled={staffStageMoveDisabled?.disabled}
+                          disabledReason={staffStageMoveDisabled?.reason}
+                          onComplete={handleMoveToCompletedStage}
+                        />
                       </>
                     );
                   })()}
@@ -3173,100 +3387,159 @@ export function SlideOverPanel({
 
               {effectiveStage === "REVIEW_PENDING" && (
                 <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
-                  <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Reviewer Panel</h3>
-                  <p className="text-sm text-[#334E68]">Customer: {details?.customer_name || caseData.customer}</p>
-                  <p className="text-sm text-[#334E68]">Service: {details?.service_name || details?.service_type || caseData.serviceType}</p>
-                  <p className="text-sm text-[#334E68]">Reference: {details?.reference_number || caseData.id}</p>
-                  {isApostilleCase && details?.file_number ? (
-                    <p className="text-sm text-[#334E68]">File number: {details.file_number}</p>
-                  ) : null}
-                  <p className="text-sm text-[#334E68]">
-                    Document count: {panelDocuments.length || details?.document_count || 0}
-                  </p>
-                  <p className="text-sm text-[#334E68]">Payment status: {paymentStatusLabel}</p>
+                  <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Review Application</h3>
+                  <div className="rounded-lg border border-blue-100 bg-blue-50 p-3 text-sm text-[#334E68] space-y-2">
+                    <p className="font-semibold text-[#102A43]">What you need to do</p>
+                    <ol className="list-decimal list-inside space-y-1 text-[13px]">
+                      <li>Open each document below and check it is correct.</li>
+                      <li>If something is wrong, send the case back to Form Filling.</li>
+                      <li>If everything looks good, click <strong>Mark review complete</strong>.</li>
+                    </ol>
+                    <p className="text-xs text-[#627D98]">There is no separate form on this screen — the form was filled in the previous step. You are checking documents and details before submission.</p>
+                  </div>
+                  <SlideOverMetaGrid
+                    items={[
+                      { label: "Customer", value: details?.customer_name || caseData.customer },
+                      { label: "Service", value: details?.service_name || details?.service_type || caseData.serviceType },
+                      { label: "Reference", value: details?.reference_number || caseData.id },
+                      {
+                        label: "Documents",
+                        value: panelDocuments.length || details?.document_count || 0,
+                      },
+                      { label: "Payment", value: paymentStatusLabel },
+                      ...(isApostilleCase && details?.file_number
+                        ? [{ label: "File number", value: details.file_number }]
+                        : []),
+                    ]}
+                  />
 
                   <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 space-y-2">
                     <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">Upload Status</p>
                     {panelDocuments.length === 0 ? (
                       <p className="text-sm text-[#627D98]">No uploaded documents found.</p>
                     ) : (
-                      panelDocuments
-                        .slice()
-                        .sort((left, right) => {
-                          const leftTs = new Date(left.upload_date || left.created_at || "").getTime();
-                          const rightTs = new Date(right.upload_date || right.created_at || "").getTime();
-                          return rightTs - leftTs;
-                        })
-                        .map((document) => (
-                          <div key={`review-doc-${document.id}`} className="rounded-md border border-[#D9E1EA] bg-white px-2.5 py-2">
-                            <p className="text-sm font-semibold text-[#102A43]">{toDocumentDisplayTitle(document)}</p>
-                            <p className="text-xs text-[#486581]">Type: {toDocumentTypeLabel(document.document_type)}</p>
-                            <p className="text-xs text-[#486581]">
-                              Status: {(document.verification_status || "pending").replaceAll("_", " ")}
-                            </p>
-                            <p className="text-xs text-[#486581]">
-                              Uploaded: {document.upload_date ? new Date(document.upload_date).toLocaleString() : "-"}
-                            </p>
-                          </div>
-                        ))
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {panelDocuments
+                          .slice()
+                          .sort((left, right) => {
+                            const leftTs = new Date(left.upload_date || left.created_at || "").getTime();
+                            const rightTs = new Date(right.upload_date || right.created_at || "").getTime();
+                            return rightTs - leftTs;
+                          })
+                          .map((document) => (
+                            <SlideOverDocumentCard
+                              key={`review-doc-${document.id}`}
+                              document={document}
+                              compact
+                              onView={() => {
+                                void openDocumentFile(document, false);
+                              }}
+                              onDownload={() => {
+                                void openDocumentFile(document, true);
+                              }}
+                            />
+                          ))}
+                      </div>
                     )}
                   </div>
 
-                  <textarea
-                    value={reviewSendBackReason}
-                    onChange={(event) => setReviewSendBackReason(event.target.value)}
-                    placeholder="Reason if sending back"
-                    className="w-full min-h-[72px] rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
-                  />
-
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      onClick={() => { void handleApproveForSubmission(); }}
-                      disabled={!canPerformCurrentStep}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#009877] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <CheckCircle className="w-3 h-3" /> Approve for Submission
-                    </button>
-                    <button
-                      onClick={() => { void handleSendBackToForm(); }}
-                      disabled={!canPerformCurrentStep}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#B87333] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <AlertTriangle className="w-3 h-3" /> Send Back to Form Filling
-                    </button>
-                  </div>
-                  {!canPerformCurrentStep ? (
-                    <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
+                  {!canPerformCurrentStep && !stageResting ? (
+                    <div className="rounded-lg border border-[#F1A7A0] bg-[#FEF2F2] px-3 py-2.5 text-sm text-[#B42318]">
+                      <p className="font-semibold">You cannot action this step</p>
+                      <p className="mt-1 text-xs">{stepLockMessage}</p>
+                    </div>
                   ) : null}
+
+                  {!stageResting ? (
+                    <>
+                      <textarea
+                        value={reviewSendBackReason}
+                        onChange={(event) => setReviewSendBackReason(event.target.value)}
+                        placeholder="Reason if sending back"
+                        disabled={!canPerformCurrentStep}
+                        className="w-full min-h-[72px] rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                      />
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => { void handleSendBackToForm(); }}
+                          disabled={!canPerformCurrentStep}
+                          title={!canPerformCurrentStep ? stepLockMessage : undefined}
+                          className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-[#B87333] text-white px-3 py-2.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <AlertTriangle className="w-3 h-3" /> Send Back to Form Filling
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void handleMoveToCompletedStage();
+                          }}
+                          disabled={!canPerformCurrentStep || Boolean(staffStageMoveDisabled?.disabled)}
+                          title={
+                            !canPerformCurrentStep
+                              ? stepLockMessage
+                              : staffStageMoveDisabled?.reason || undefined
+                          }
+                          className="inline-flex w-full items-center justify-center gap-1 rounded-lg bg-[#102A43] text-white px-3 py-2.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {staffCompleteButtonLabel || "Mark review complete"}
+                        </button>
+                      </div>
+                      {!canPerformCurrentStep ? (
+                        <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
+                      ) : staffStageMoveDisabled?.disabled && staffStageMoveDisabled.reason ? (
+                        <p className="text-xs text-[#627D98]">{staffStageMoveDisabled.reason}</p>
+                      ) : null}
+                    </>
+                  ) : (
+                    <StaffStageCompleteButton
+                      stageResting={stageResting}
+                      buttonLabel={staffCompleteButtonLabel}
+                      canPerformCurrentStep={canPerformCurrentStep}
+                      stepLockMessage={stepLockMessage}
+                      disabled={staffStageMoveDisabled?.disabled}
+                      disabledReason={staffStageMoveDisabled?.reason}
+                      onComplete={handleMoveToCompletedStage}
+                    />
+                  )}
                 </div>
               )}
 
               {effectiveStage === "READY_FOR_SUBMISSION" && (
                 <div className="bg-white p-4 rounded-xl border border-blue-200 space-y-3">
                   <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Submit Application</h3>
-                  <input
-                    value={submissionGovRef}
-                    onChange={(event) => setSubmissionGovRef(event.target.value)}
-                    placeholder="Government submission reference"
-                    className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
+                  {!stageResting ? (
+                    <>
+                      <input
+                        value={submissionGovRef}
+                        onChange={(event) => setSubmissionGovRef(event.target.value)}
+                        placeholder="Government submission reference"
+                        className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
+                      />
+                      <input
+                        type="date"
+                        value={submissionDate}
+                        onChange={(event) => setSubmissionDate(event.target.value)}
+                        max={new Date().toISOString().split("T")[0]}
+                        className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
+                      />
+                    </>
+                  ) : (
+                    <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 text-sm text-[#334E68] space-y-1">
+                      <p>Government ref: {submissionGovRef || "—"}</p>
+                      <p>Submission date: {submissionDate || "—"}</p>
+                    </div>
+                  )}
+                  <StaffStageCompleteButton
+                    stageResting={stageResting}
+                    buttonLabel={staffCompleteButtonLabel}
+                    canPerformCurrentStep={canPerformCurrentStep}
+                    stepLockMessage={stepLockMessage}
+                    disabled={staffStageMoveDisabled?.disabled}
+                    disabledReason={staffStageMoveDisabled?.reason}
+                    onComplete={handleMoveToCompletedStage}
                   />
-                  <input
-                    type="date"
-                    value={submissionDate}
-                    onChange={(event) => setSubmissionDate(event.target.value)}
-                    max={new Date().toISOString().split("T")[0]}
-                    className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
-                  />
-                  <button
-                    onClick={() => { void handleMarkSubmitted(); }}
-                    disabled={!canPerformCurrentStep}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#0B69B7] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    Mark as Submitted
-                  </button>
-                  {!canPerformCurrentStep ? (
-                    <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
-                  ) : null}
                 </div>
               )}
 
@@ -3277,28 +3550,36 @@ export function SlideOverPanel({
                   <p className="text-sm text-[#334E68]">Submission date: {details?.submission_date ? new Date(details.submission_date).toLocaleDateString() : "-"}</p>
                   <p className="text-sm text-[#334E68]">Estimated processing: 8-10 weeks</p>
 
-                  <input
-                    type="date"
-                    value={decisionDate}
-                    onChange={(event) => setDecisionDate(event.target.value)}
-                    className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
+                  {!stageResting ? (
+                    <>
+                      <input
+                        type="date"
+                        value={decisionDate}
+                        onChange={(event) => setDecisionDate(event.target.value)}
+                        className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
+                      />
+                      <input
+                        value={decisionReference}
+                        onChange={(event) => setDecisionReference(event.target.value)}
+                        placeholder="Government reference (optional)"
+                        className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
+                      />
+                    </>
+                  ) : (
+                    <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 text-sm text-[#334E68] space-y-1">
+                      <p>Decision date: {decisionDate || "—"}</p>
+                      {decisionReference ? <p>Reference: {decisionReference}</p> : null}
+                    </div>
+                  )}
+                  <StaffStageCompleteButton
+                    stageResting={stageResting}
+                    buttonLabel={staffCompleteButtonLabel}
+                    canPerformCurrentStep={canPerformCurrentStep}
+                    stepLockMessage={stepLockMessage}
+                    disabled={staffStageMoveDisabled?.disabled}
+                    disabledReason={staffStageMoveDisabled?.reason}
+                    onComplete={handleMoveToCompletedStage}
                   />
-                  <input
-                    value={decisionReference}
-                    onChange={(event) => setDecisionReference(event.target.value)}
-                    placeholder="Government reference (optional)"
-                    className="w-full rounded-lg border border-[#D9E1EA] px-3 py-2 text-sm"
-                  />
-                  <button
-                    onClick={() => { void handleMarkDelivered(); }}
-                    disabled={!canPerformCurrentStep}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#009877] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    Mark as Delivered
-                  </button>
-                  {!canPerformCurrentStep ? (
-                    <p className="text-xs text-[#B42318]">{stepLockMessage}</p>
-                  ) : null}
                 </div>
               )}
 
@@ -3324,15 +3605,79 @@ export function SlideOverPanel({
                   <button onClick={() => setShowSendMessage((prev) => !prev)} className="flex items-center justify-center gap-2 bg-white border border-blue-200 text-slate-700 py-2 px-3 rounded-lg text-xs font-medium">
                     <MessageSquare className="w-4 h-4 text-[#0B69B7]" /> Send Message
                   </button>
-                  {isCaseManager ? (
-                  <button onClick={() => setShowMoveStage((prev) => !prev)} className="flex items-center justify-center gap-2 bg-white border border-blue-200 text-slate-700 py-2 px-3 rounded-lg text-xs font-medium">
-                    <MoveRight className="w-4 h-4 text-[#B87333]" /> Move Stage
-                  </button>
-                  ) : null}
                   <button onClick={() => setActiveTab("documents")} className="flex items-center justify-center gap-2 bg-white border border-blue-200 text-slate-700 py-2 px-3 rounded-lg text-xs font-medium">
                     <FileText className="w-4 h-4 text-[#009877]" /> View Documents
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMoveStage((prev) => !prev);
+                      setShowRequestDocs(false);
+                      setShowSendMessage(false);
+                      setTargetStage(effectiveStage);
+                    }}
+                    className="flex items-center justify-center gap-2 bg-white border border-[#FCD9B0] text-[#9C4F17] py-2 px-3 rounded-lg text-xs font-semibold"
+                  >
+                    <MoveRight className="w-4 h-4" /> Move to Stage
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toast("Escalate to admin feature coming soon.", { icon: "🔔" });
+                    }}
+                    className="col-span-2 flex items-center justify-center gap-2 rounded-lg border border-[#D9E1EA] bg-white px-3 py-2 text-xs font-semibold text-[#486581] hover:border-[#B42318]/40 hover:text-[#B42318] transition-colors"
+                  >
+                    Escalate to Admin
+                  </button>
                 </div>
+
+                {showMoveStage && (
+                  <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 space-y-2 mb-3">
+                    <p className="text-[11px] font-semibold text-[#102A43]">Move to Stage / Update Status</p>
+                    <p className="text-[11px] text-[#627D98]">
+                      Current: <span className="font-semibold text-[#102A43]">{toStageLabel(effectiveStage)}</span>
+                    </p>
+                    <p className="text-[11px] text-[#486581]">
+                      Pick a stage, then Update Status (mark work done) or Move Case (change stage). No admin assignment needed when the step is unassigned.
+                    </p>
+                    {!isCaseManager && !canPerformCurrentStep ? (
+                      <p className="text-[11px] text-[#B42318]">{stepLockMessage}</p>
+                    ) : null}
+                    <select
+                      value={targetStage}
+                      onChange={(event) => setTargetStage(event.target.value as PipelineCase["stage"])}
+                      className="w-full rounded border border-[#D9E1EA] px-2 py-2 text-xs"
+                    >
+                      {KANBAN_STAGE_OPTIONS.map((stage) => (
+                        <option key={stage} value={stage}>
+                          {toStageLabel(stage)}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => { void handleUpdateStageStatus(); }}
+                        disabled={!isCaseManager && !canPerformCurrentStep}
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#102A43] bg-white text-[#102A43] px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        Update Status
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { void handleMoveStage(); }}
+                        disabled={
+                          !targetStage
+                          || targetStage === effectiveStage
+                          || (!isCaseManager && !canPerformCurrentStep)
+                        }
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-[#102A43] text-white px-3 py-2 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        Move Case
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {showRequestDocs && (
                   <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 space-y-2">
@@ -3419,27 +3764,6 @@ export function SlideOverPanel({
                   </div>
                 )}
 
-                {showMoveStage && (
-                  <div className="rounded-lg border border-[#D9E1EA] bg-[#F8FAFC] p-3 space-y-2">
-                    <p className="text-[11px] text-[#9AA5B4]">Admin: Manual stage move</p>
-                    <select value={targetStage} onChange={(event) => setTargetStage(event.target.value as PipelineCase["stage"])} className="w-full rounded border border-[#D9E1EA] px-2 py-1.5 text-xs">
-                      {KANBAN_STAGE_OPTIONS.map((stage) => (
-                        <option key={stage} value={stage}>{stage.replaceAll("_", " ")}</option>
-                      ))}
-                    </select>
-                    <button onClick={() => { void handleMoveStage(); }} className="inline-flex items-center gap-1 rounded-lg bg-[#102A43] text-white px-3 py-1.5 text-xs font-semibold">
-                      Confirm Move
-                    </button>
-                  </div>
-                )}
-                <button
-                  onClick={() => {
-                    toast("Escalate to admin feature coming soon.", { icon: "🔔" });
-                  }}
-                  className="w-full rounded-[10px] border border-[#D9E1EA] bg-white px-3 py-2.5 text-xs font-semibold text-[#486581] hover:border-[#B42318]/40 hover:text-[#B42318] transition-colors"
-                >
-                  Escalate to Admin
-                </button>
               </div>
             </div>
             </div>

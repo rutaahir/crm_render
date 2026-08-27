@@ -38,7 +38,13 @@ _OPEN_TASK_TYPE_RANK = {
 
 
 def collapse_tasks_one_per_case(tasks: list[Task], staff_id: int | None = None) -> list[Task]:
-    """Staff My Cases: one open row per case, else one credited completion. Drops auto-closes."""
+    """
+    Staff My Cases: up to two rows per case —
+    the current open task (if any) plus one credited completion (if any).
+
+    Previously skipped completions whenever open work existed, which hid finished
+    Assessment work while a Payment pending hold task was still open.
+    """
     open_by_case: dict[int | str, list[Task]] = {}
     done_by_case: dict[int | str, list[Task]] = {}
 
@@ -70,13 +76,9 @@ def collapse_tasks_one_per_case(tasks: list[Task], staff_id: int | None = None) 
         return (mine, -ts, -(getattr(task, "id", 0) or 0))
 
     rows: list[Task] = []
-    seen: set[int | str] = set()
     for key, bucket in open_by_case.items():
         rows.append(sorted(bucket, key=_open_rank)[0])
-        seen.add(key)
     for key, bucket in done_by_case.items():
-        if key in seen:
-            continue
         rows.append(sorted(bucket, key=_done_rank)[0])
     return rows
 

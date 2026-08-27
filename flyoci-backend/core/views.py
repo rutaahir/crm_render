@@ -133,6 +133,7 @@ from core.stripe_helper import (
 from core.auth import FlexibleApplicationJWTAuthentication, IdleTimeoutJWTAuthentication, StaffJWTAuthentication, StaffRolePermission
 from core.staff_case_access import (
 	STAFF_CASE_MANAGER_ROLES,
+	STAGE_TASK_TYPES,
 	assigned_application_ids_for_staff,
 	filter_applications_for_staff,
 	filter_tasks_for_staff_case_owner,
@@ -140,6 +141,7 @@ from core.staff_case_access import (
 	staff_can_access_application,
 	staff_can_access_task,
 	staff_can_advance_kanban_stage,
+	staff_can_mark_stage_completed,
 	staff_is_case_manager,
 	staff_requires_case_isolation,
 )
@@ -1212,7 +1214,7 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 		reason="Auto-completed: customer documents received; moving to form filling.",
 		description_contains="[auto_task:payment-await-docs:",
 	)
-	if kanban in {"", "DOCUMENT_UPLOAD_PENDING", "PAYMENT_PENDING", "NEW_LEAD"}:
+	if kanban in {"", "DOCUMENT_UPLOAD_PENDING", "PAYMENT_PENDING", "NEW_LEAD", "ASSESSMENT_COMPLETED"}:
 		application.kanban_stage = "FORM_FILLING"
 		application.save(update_fields=["kanban_stage", "updated_at"])
 
@@ -6969,26 +6971,8 @@ class ApplicationListCreateAPIView(APIView):
 			if normalized == "submitted":
 				return "SUBMITTED"
 
-			# PRIORITY 3 - PAYMENT PENDING (green approval always waits here until full pay)
-			if (
-				normalized == "payment_pending"
-				or application_status == "payment_pending"
-				or (
-					audit_result == "green"
-					and not payment_confirmed
-					and full_payment_status != "paid"
-				)
-			):
-				return "PAYMENT_PENDING"
-
-			# PRIORITY 4 - FORM FILLING
-			if normalized == "in_preparation":
-				return "FORM_FILLING"
-
 			persisted = cls.normalize_persisted_kanban_stage(getattr(app, "kanban_stage", "") or "")
 			if persisted:
-				if persisted == "ASSESSMENT_COMPLETED" and not payment_confirmed and full_payment_status != "paid":
-					return "PAYMENT_PENDING"
 				return persisted
 
 			# PRIORITY 5 - DOCUMENTS REQUIRED
@@ -6999,11 +6983,15 @@ class ApplicationListCreateAPIView(APIView):
 			if audit_fee_paid and normalized in {"audit_pending", "docs_received"} and audit_result == "pending" and not payment_confirmed:
 				return "ASSESSMENT_PENDING"
 
-			# PRIORITY 7 - PAYMENT PENDING
-			if audit_result == "green" and full_payment_status in {"pending", "created"} and not payment_confirmed:
+			# PRIORITY 7 - ASSESSMENT PENDING after green pass until staff moves forward
+			if audit_result == "green" and not payment_confirmed and full_payment_status != "paid":
+				return "ASSESSMENT_PENDING"
+
+			# PRIORITY 8 - PAYMENT PENDING
+			if normalized == "payment_pending" or application_status == "payment_pending":
 				return "PAYMENT_PENDING"
 
-			# PRIORITY 8 - DOCUMENT UPLOAD PENDING
+			# PRIORITY 9 - DOCUMENT UPLOAD PENDING
 			if payment_confirmed and not has_documents:
 				return "DOCUMENT_UPLOAD_PENDING"
 
@@ -7110,20 +7098,13 @@ class ApplicationListCreateAPIView(APIView):
 			if current_stage == "docs_received" or application_status == "reuploaded_pending_review":
 				return cls.to_kanban_stage(app.current_stage, app)
 
-		# Green assessment + unpaid full service must never sit in Assessment Completed.
-		audit_result = (getattr(app, "audit_result", "") or "").strip().lower()
-		payment_confirmed = bool(getattr(app, "payment_confirmed", False))
-		if (
-			audit_result == "green"
-			and not is_paid
-		):
-			return "PAYMENT_PENDING"
-
+		# Respect persisted kanban_stage (including Assessment Completed resting state).
 		if persisted:
-			# Legacy alias: completed assessment = payment pending when still unpaid.
-			if persisted == "ASSESSMENT_COMPLETED" and not payment_confirmed:
-				return "PAYMENT_PENDING"
 			return persisted
+
+		audit_result = (getattr(app, "audit_result", "") or "").strip().lower()
+		if audit_result == "green" and not is_paid:
+			return "ASSESSMENT_PENDING"
 
 		# Auto-derived resolution path for legacy rows where kanban_stage is not set.
 		return cls.to_kanban_stage(app.current_stage, app)
@@ -7703,6 +7684,7 @@ class ApplicationDetailByIdAPIView(APIView):
 
 		if "stage" in request.data:
 			requested_stage = ApplicationListCreateAPIView.normalize_kanban_stage(request.data.get("stage", ""))
+			kanban_before = (app.kanban_stage or "").strip().upper() or ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
 			if requested_stage in {"ASSESSMENT_PENDING", "AUDIT_PENDING"} and app.current_stage == "correction_requested":
 				all_reuploaded, _, missing_documents = _all_flagged_documents_reuploaded(app)
 				if not all_reuploaded:
@@ -7720,16 +7702,8 @@ class ApplicationDetailByIdAPIView(APIView):
 			elif requested_stage == "AUDIT_COMPLETED":
 				requested_stage = "ASSESSMENT_COMPLETED"
 
-			# Approved assessment awaiting service payment → Payment Pending (not Assessment Completed).
 			audit_result = (getattr(app, "audit_result", "") or "").strip().lower()
-			full_payment_status = (getattr(app, "full_payment_status", "") or "").strip().lower()
 			is_paid = ApplicationListCreateAPIView._application_is_fully_paid(app)
-			if (
-				requested_stage == "ASSESSMENT_COMPLETED"
-				and audit_result == "green"
-				and not is_paid
-			):
-				requested_stage = "PAYMENT_PENDING"
 
 			# Paid apps must never be forced back into Payment Pending (all services).
 			if requested_stage == "PAYMENT_PENDING" and is_paid:
@@ -7747,6 +7721,14 @@ class ApplicationDetailByIdAPIView(APIView):
 
 			app.kanban_stage = requested_stage
 			updated_fields.append("kanban_stage")
+			if requested_stage != kanban_before:
+				_append_audit_log(
+					app,
+					action="staff_stage_advanced",
+					actor=f"staff:{request.user.username}",
+					metadata={"from_stage": kanban_before, "to_stage": requested_stage},
+				)
+				updated_fields.append("audit_logs")
 
 			next_backend_stage = ApplicationListCreateAPIView.to_backend_stage(requested_stage)
 			next_application_status = _application_status_from_stage(next_backend_stage)
@@ -7867,6 +7849,39 @@ class ApplicationDetailByIdAPIView(APIView):
 			else:
 				app.completion_date = None
 			updated_fields.append("completion_date")
+
+		mark_stage_completed = bool(request.data.get("mark_stage_completed", False))
+		if mark_stage_completed:
+			stage_to_complete = ApplicationListCreateAPIView.normalize_kanban_stage(
+				str(request.data.get("stage") or app.kanban_stage or "")
+			)
+			if not stage_to_complete:
+				return api_error("stage is required when mark_stage_completed is true.", error_code="VALIDATION_ERROR")
+			ok_complete, complete_message = staff_can_mark_stage_completed(
+				request.user,
+				app,
+				stage=stage_to_complete,
+			)
+			if not ok_complete:
+				return api_error(
+					complete_message,
+					error_code="STAGE_NOT_ASSIGNED",
+					http_status=status.HTTP_403_FORBIDDEN,
+				)
+			_append_audit_log(
+				app,
+				action="staff_stage_completed",
+				actor=f"staff:{request.user.username}",
+				metadata={"stage": stage_to_complete},
+			)
+			updated_fields.append("audit_logs")
+			task_types = STAGE_TASK_TYPES.get(stage_to_complete, ())
+			if task_types:
+				_complete_open_tasks_matching(
+					app,
+					reason=f"Stage marked complete by {request.user.username}.",
+					task_types=list(task_types),
+				)
 
 		if is_evisa_case and (
 			"flagged_documents" in request.data
@@ -9306,13 +9321,10 @@ class AuditResultAdminAPIView(APIView):
 		# FLYOCI-FIX: BUG-REUPLOAD-4
 		application.flagged_documents = normalized_flagged_documents
 		if application.audit_result == "green":
-			if not (application.payment_confirmed or application.full_payment_status == "paid"):
-				application.current_stage = "payment_pending"
-				application.application_status = "payment_pending"
-				application.kanban_stage = "PAYMENT_PENDING"
 			application.correction_requested_at = None
 			application.completion_date = None
-			if application.payment_confirmed or application.full_payment_status == "paid":
+			# Staff confirm move to Assessment Completed — do not auto-advance to payment.
+			if not (application.kanban_stage or "").strip():
 				application.kanban_stage = None
 		else:
 			application.current_stage = "closed" if application.audit_result == "red" else "correction_requested"

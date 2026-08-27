@@ -577,6 +577,7 @@ type DocumentUploadControlsProps = {
   accept?: string;
   disabled?: boolean;
   disabledReason?: string;
+  variant?: "full" | "compact";
   onFileSelect: (event: ChangeEvent<HTMLInputElement>) => void;
   onView: () => void;
 };
@@ -590,20 +591,22 @@ function DocumentUploadControls({
   accept = ".pdf,.jpg,.jpeg,.png",
   disabled = false,
   disabledReason = "Document upload is temporarily unavailable.",
+  variant = "full",
   onFileSelect,
   onView,
 }: DocumentUploadControlsProps) {
   const fileName = docState?.fileName || "";
   const canView = Boolean(docState?.previewUrl || docState?.documentId || docState?.fileUrl);
+  const rowClass = variant === "compact" ? "mt-0" : "mt-4";
 
   if (isSubmittedUnderReview && isUploaded) {
     return (
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <div className="inline-flex items-center rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm font-semibold text-emerald-700">
+      <div className={`${rowClass} flex w-full min-w-0 flex-wrap items-center gap-2`}>
+        <div className="inline-flex items-center rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 sm:px-4 sm:py-2 sm:text-sm">
           <CheckCircle2 className="mr-2 h-4 w-4" /> Submitted for review
         </div>
         {fileName ? (
-          <p className="max-w-full truncate text-xs text-slate-600" title={fileName}>
+          <p className="max-w-full min-w-0 truncate text-xs text-slate-600" title={fileName}>
             {fileName}
           </p>
         ) : null}
@@ -622,12 +625,12 @@ function DocumentUploadControls({
 
   if (isUploaded) {
     return (
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <div className="inline-flex items-center rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm font-semibold text-emerald-700">
+      <div className={`${rowClass} flex w-full min-w-0 flex-wrap items-center gap-2`}>
+        <div className="inline-flex items-center rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 sm:px-4 sm:py-2 sm:text-sm">
           <CheckCircle2 className="mr-2 h-4 w-4" /> Uploaded
         </div>
         {fileName ? (
-          <p className="max-w-[240px] truncate text-xs text-slate-600" title={fileName}>
+          <p className="max-w-full min-w-0 truncate text-xs text-slate-600" title={fileName}>
             {fileName}
           </p>
         ) : null}
@@ -653,19 +656,68 @@ function DocumentUploadControls({
 
   if (disabled) {
     return (
-      <div className="mt-4 rounded-xl border border-dashed border-[#D9E1EA] bg-[#F8FAFC] px-4 py-3 text-sm text-[#627D98]">
+      <div className={`${rowClass} rounded-xl border border-dashed border-[#D9E1EA] bg-[#F8FAFC] px-4 py-3 text-sm text-[#627D98]`}>
         {disabledReason}
       </div>
     );
   }
 
-  return (
-    <div className="mt-4 flex flex-wrap items-center gap-3">
-      <label className="inline-flex cursor-pointer items-center rounded-xl border border-primary/20 bg-white px-4 py-2 text-sm font-semibold text-primary hover:bg-bg-blue">
-        <Upload className="mr-2 h-4 w-4" /> {uploadLabel}
-        <input type="file" accept={accept} className="hidden" onChange={onFileSelect} />
+  if (variant === "compact") {
+    return (
+      <label className="mt-0 flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-primary/35 bg-[#F8FCFF] px-3 py-2.5 transition-colors hover:border-primary/55 hover:bg-bg-blue">
+        <span className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold text-primary">
+          <Upload className="h-4 w-4 shrink-0" />
+          Upload now
+        </span>
+        <span className="truncate text-xs text-slate-500">{uploadLabel}</span>
+        <input type="file" accept={accept} className="hidden" onChange={onFileSelect} disabled={isUploading} />
+        {isUploading ? <span className="shrink-0 text-xs text-slate-500">Uploading...</span> : null}
       </label>
+    );
+  }
+
+  return (
+    <label className="mt-0 flex w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary/35 bg-[#F8FCFF] px-4 py-5 text-center transition-colors hover:border-primary/55 hover:bg-bg-blue">
+      <Upload className="h-5 w-5 text-primary" />
+      <span className="text-sm font-semibold text-primary">{uploadLabel}</span>
+      <span className="text-xs text-slate-500">Click here to choose a file from your device</span>
+      <input type="file" accept={accept} className="hidden" onChange={onFileSelect} disabled={isUploading} />
       {isUploading ? <span className="text-sm text-slate-500">Uploading...</span> : null}
+    </label>
+  );
+}
+
+function DocumentRequirementBoxes({
+  mustHaveItems,
+  mistakeItems,
+}: {
+  mustHaveItems: string[];
+  mistakeItems: string[];
+}) {
+  if (mustHaveItems.length === 0 && mistakeItems.length === 0) return null;
+
+  return (
+    <div className="grid gap-3">
+      {mustHaveItems.length > 0 ? (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-sm text-emerald-900">
+          <p className="font-semibold">Must include</p>
+          <ul className="mt-1.5 list-disc space-y-1 pl-4">
+            {mustHaveItems.map((item, idx) => (
+              <li key={`must-${idx}`}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {mistakeItems.length > 0 ? (
+        <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-4 py-3 text-sm text-rose-900">
+          <p className="font-semibold">Must not</p>
+          <ul className="mt-1.5 list-disc space-y-1 pl-4">
+            {mistakeItems.map((item, idx) => (
+              <li key={`not-${idx}`}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1424,7 +1476,10 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
       quoteStatus === "QUOTE_ACCEPTED"
     ) {
       const docCount = Number(record.document_count || 0);
-      if (docCount <= 0) {
+      const assessmentDone =
+        auditResult === "green" || Boolean(record.audit_skipped);
+      // Docs already submitted for assessment — skip re-upload after full payment.
+      if (docCount <= 0 && !assessmentDone) {
         return "checklist";
       }
       return "processing";
@@ -1925,11 +1980,28 @@ useEffect(() => {
     return;
   }
 
-  const redirectAfterServicePayment = (message: string) => {
+  const redirectAfterServicePayment = (
+    message: string,
+    record?: ApplicationRecord | null,
+  ) => {
     setPostPaymentRedirecting(false);
+    clearStripeReturnParams();
+
+    const docCount = Number(record?.document_count || 0);
+    const assessmentDone =
+      String(record?.audit_result || "").toLowerCase() === "green" ||
+      Boolean(record?.audit_skipped);
+    // OCI path: docs uploaded → assessment → full payment. Do not reopen the upload checklist.
+    if (docCount > 0 || assessmentDone) {
+      const derived = record ? deriveStageFromApplication(record) : null;
+      setStage(derived && derived !== "checklist" && derived !== "upload" ? derived : "processing");
+      setBannerMessage("Payment confirmed. Your application is with our team.");
+      toast.success("Payment confirmed.");
+      return;
+    }
+
     setBannerMessage(message);
     toast.success(message);
-    clearStripeReturnParams();
     setStage("checklist");
   };
 
@@ -1992,7 +2064,7 @@ useEffect(() => {
       } else if (paymentKind === "full") {
         await verifyFullPayment(refNum, sessionId);
         if (!active) return;
-        await syncApplicationFromBackend(refNum);
+        const paidRecord = await syncApplicationFromBackend(refNum);
         if (!active) return;
 
         // Sequential multi-app order: keep the cart and unlock docs for this application.
@@ -2035,13 +2107,21 @@ useEffect(() => {
           const idx = sequentialCart.findIndex((app) => app.referenceNumber === refNum);
           setOrderCartApps(sequentialCart);
           setOrderCartIndex(idx >= 0 ? idx : 0);
-          setPostPaymentRedirecting(false);
-          setStage("checklist");
-          setBannerMessage(
-            `Payment confirmed for ${sequentialCart[idx >= 0 ? idx : 0]?.applicantName || "this application"}. Upload documents, then continue with the next application.`,
-          );
-          toast.success("Payment confirmed. Upload documents for this application.");
-          clearStripeReturnParams();
+          const docCount = Number(paidRecord?.document_count || 0);
+          const assessmentDone =
+            String(paidRecord?.audit_result || "").toLowerCase() === "green" ||
+            Boolean(paidRecord?.audit_skipped);
+          if (docCount > 0 || assessmentDone) {
+            redirectAfterServicePayment("Payment confirmed.", paidRecord);
+          } else {
+            setPostPaymentRedirecting(false);
+            setStage("checklist");
+            setBannerMessage(
+              `Payment confirmed for ${sequentialCart[idx >= 0 ? idx : 0]?.applicantName || "this application"}. Upload documents, then continue with the next application.`,
+            );
+            toast.success("Payment confirmed. Upload documents for this application.");
+            clearStripeReturnParams();
+          }
           return;
         }
 
@@ -2052,7 +2132,7 @@ useEffect(() => {
         }
         setOrderCartApps([]);
         setOrderCartIndex(0);
-        redirectAfterServicePayment("Payment confirmed. Upload your documents to continue.");
+        redirectAfterServicePayment("Payment confirmed. Upload your documents to continue.", paidRecord);
       } else if (paymentKind === "cart_full") {
         let refs: string[] = [];
         try {
@@ -2092,9 +2172,9 @@ useEffect(() => {
       } else if (paymentKind === "passport-quote") {
         await verifyPassportRenewalQuotePayment(refNum, sessionId);
         if (!active) return;
-        await syncApplicationFromBackend(refNum);
+        const paidRecord = await syncApplicationFromBackend(refNum);
         if (!active) return;
-        redirectAfterServicePayment("Payment confirmed. Upload your documents to continue.");
+        redirectAfterServicePayment("Payment confirmed. Upload your documents to continue.", paidRecord);
       } else {
         clearStripeReturnParams();
       }
@@ -5272,7 +5352,7 @@ if (needsQuestionnaire) {
                     {section.subtitle ? <p className="mt-1 text-sm text-textMuted">{section.subtitle}</p> : null}
                   </>
                 ) : null}
-                <div className={section.key === "optional" ? "mt-4 grid gap-4" : "grid gap-4"}>
+                <div className={`grid grid-cols-1 items-start gap-4 md:grid-cols-2 ${section.key === "optional" ? "mt-4" : ""}`}>
                   {section.docs.map((doc) => {
               const normalizedDocId = normalizeChecklistKey(doc.id);
               const flaggedMatch = flaggedDocumentsLookup.get(normalizedDocId);
@@ -5311,8 +5391,8 @@ if (needsQuestionnaire) {
                   : null;
               const isExpanded = Boolean(expandedChecklistDocIds[doc.id]);
               return (
-                <div key={doc.id} className="rounded-2xl border border-[#dce7f8] bg-[#fcfdff] p-5">
-                  <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                <div key={doc.id} className="flex min-w-0 flex-col rounded-2xl border border-[#dce7f8] bg-[#fcfdff] p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
                     <button
                       type="button"
                       onClick={() =>
@@ -5338,7 +5418,13 @@ if (needsQuestionnaire) {
                             ) : null}
                           </div>
                           {!isExpanded ? (
-                            <p className="mt-1 text-xs text-slate-500">Tap to view details and upload</p>
+                            <p className="mt-1 text-xs text-slate-500">
+                              {isUploaded
+                                ? "Tap title for full details"
+                                : mustHaveItems.length > 0 || mistakeItems.length > 0 || doc.description
+                                  ? "Upload below or tap title for requirements"
+                                  : "Upload below"}
+                            </p>
                           ) : null}
                         </div>
                         <ChevronDown className={`mt-1 h-4 w-4 shrink-0 text-slate-500 transition-transform ${isExpanded ? "rotate-180" : ""}`} />
@@ -5370,77 +5456,81 @@ if (needsQuestionnaire) {
                     })()}
                   </div>
 
-                  {isExpanded ? (
-                    <>
+                  {!isExpanded ? (
+                    <div className="mt-3 space-y-3">
+                      <DocumentRequirementBoxes mustHaveItems={mustHaveItems} mistakeItems={mistakeItems} />
                       {doc.description ? (
-                        <p className="mt-3 text-sm text-slate-600">{doc.description}</p>
+                        <p className="text-sm text-slate-600">{doc.description}</p>
                       ) : null}
-                      {(mustHaveItems.length > 0 || mistakeItems.length > 0) ? (
-                        <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                          {mustHaveItems.length > 0 ? (
-                            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-sm text-emerald-900">
-                              <p className="font-semibold">Must include</p>
-                              <ul className="mt-1.5 list-disc space-y-1 pl-4">
-                                {mustHaveItems.map((item, idx) => (
-                                  <li key={`${doc.id}-must-${idx}`}>{item}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          ) : null}
-                          {mistakeItems.length > 0 ? (
-                            <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-4 py-3 text-sm text-rose-900">
-                              <p className="font-semibold">Must not</p>
-                              <ul className="mt-1.5 list-disc space-y-1 pl-4">
-                                {mistakeItems.map((item, idx) => (
-                                  <li key={`${doc.id}-not-${idx}`}>{item}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          ) : null}
-                        </div>
+                      <DocumentUploadControls
+                        variant="compact"
+                        docState={documents[doc.id]}
+                        isUploaded={isUploaded}
+                        isSubmittedUnderReview={isSubmittedUnderReview}
+                        isUploading={uploadingDocId === doc.id}
+                        disabled={false}
+                        accept={fileAcceptFromTypes(doc.allowedFileTypes)}
+                        uploadLabel={buildUploadSpecHint(doc.allowedFileTypes, doc.maxFileSizeMb)}
+                        onFileSelect={(event) => handleDocumentFileInputChange(doc.id, event)}
+                        onView={() => {
+                          void handleViewDocument(documents[doc.id]);
+                        }}
+                      />
+                    </div>
+                  ) : null}
+
+                  {isExpanded ? (
+                    <div className="mt-3 flex flex-col gap-3">
+                      <DocumentRequirementBoxes mustHaveItems={mustHaveItems} mistakeItems={mistakeItems} />
+                      {doc.description ? (
+                        <p className="text-sm text-slate-600">{doc.description}</p>
+                      ) : null}
+                      <DocumentUploadControls
+                        docState={documents[doc.id]}
+                        isUploaded={isUploaded}
+                        isSubmittedUnderReview={isSubmittedUnderReview}
+                        isUploading={uploadingDocId === doc.id}
+                        disabled={false}
+                        accept={fileAcceptFromTypes(doc.allowedFileTypes)}
+                        uploadLabel={`Upload ${buildUploadSpecHint(doc.allowedFileTypes, doc.maxFileSizeMb)}`}
+                        onFileSelect={(event) => handleDocumentFileInputChange(doc.id, event)}
+                        onView={() => {
+                          void handleViewDocument(documents[doc.id]);
+                        }}
+                      />
+                      {isSubmittedUnderReview ? null : isAdminCorrectionRequested ? (
+                        <p className="text-sm text-amber-700">Admin has requested a new correction. Please re-upload.</p>
+                      ) : null}
+                      {(isSubmittedUnderReview || (isUploaded && flaggedMatch?.status)) ? (
+                        <span className="block text-sm text-slate-500">
+                          Review status: {isSubmittedUnderReview ? "submitted_for_review" : flaggedMatch?.status}
+                        </span>
+                      ) : null}
+                      {!isUploaded && mustHaveItems.length === 0 && mistakeItems.length === 0 && !doc.description ? (
+                        <p className="text-sm text-slate-600">
+                          Upload a clear copy of your {doc.title.toLowerCase()} using the button above.
+                        </p>
                       ) : null}
                       {flaggedMatch ? (
-                        <p className="mt-1 text-xs font-medium text-amber-800">Flagged document: {flaggedDocLabel}</p>
+                        <p className="text-xs font-medium text-amber-800">Flagged document: {flaggedDocLabel}</p>
                       ) : null}
                       {flaggedMatch?.document_name && uploadedFileName ? (
-                        <p className="mt-0.5 text-xs text-slate-500">Uploaded file: {uploadedFileName}</p>
+                        <p className="text-xs text-slate-500">Uploaded file: {uploadedFileName}</p>
                       ) : null}
                       {flaggedMatch?.issue_reason ? (
-                        <p className="mt-1 text-xs text-amber-800">Issue: {flaggedMatch.issue_reason}</p>
+                        <p className="text-xs text-amber-800">Issue: {flaggedMatch.issue_reason}</p>
                       ) : null}
                       {flaggedMatch?.required_action ? (
-                        <p className="mt-1 text-xs text-amber-800">Action: {flaggedMatch.required_action}</p>
+                        <p className="text-xs text-amber-800">Action: {flaggedMatch.required_action}</p>
                       ) : null}
                       {doc.sampleUrl ? (
-                        <div className="mt-2 flex items-center gap-2 text-xs font-semibold text-slate-500">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
                           <a href={doc.sampleUrl} target="_blank" rel="noreferrer" className="text-primary hover:underline">
                             View sample
                           </a>
                         </div>
                       ) : null}
-
-                  <DocumentUploadControls
-                    docState={documents[doc.id]}
-                    isUploaded={isUploaded}
-                    isSubmittedUnderReview={isSubmittedUnderReview}
-                    isUploading={uploadingDocId === doc.id}
-                    disabled={false}
-                    accept={fileAcceptFromTypes(doc.allowedFileTypes)}
-                    uploadLabel={`Upload ${buildUploadSpecHint(doc.allowedFileTypes, doc.maxFileSizeMb)}`}
-                    onFileSelect={(event) => handleDocumentFileInputChange(doc.id, event)}
-                    onView={() => {
-                      void handleViewDocument(documents[doc.id]);
-                    }}
-                  />
-                  {isSubmittedUnderReview ? null : isAdminCorrectionRequested ? (
-                    <p className="mt-2 w-full text-sm text-amber-700">Admin has requested a new correction. Please re-upload.</p>
-                  ) : null}
-                  {(isSubmittedUnderReview || (isUploaded && flaggedMatch?.status)) ? (
-                    <span className="mt-2 block text-sm text-slate-500">
-                      Review status: {isSubmittedUnderReview ? "submitted_for_review" : flaggedMatch?.status}
-                    </span>
-                  ) : null}
-                    </>
+                    </div>
                   ) : null}
                 </div>
               );

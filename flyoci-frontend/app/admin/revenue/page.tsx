@@ -220,13 +220,13 @@ export default function RevenuePage() {
         getAdminDashboardOverview(),
         listAdminApplications().catch(() => [] as AdminApplication[]),
       ]);
-      setDashboardData(payload);
+        setDashboardData(payload);
       setApplications(apps);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to load revenue data.");
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "Failed to load revenue data.");
     } finally {
       setLoading(false);
-    }
+      }
   }, []);
 
   useEffect(() => {
@@ -591,20 +591,20 @@ export default function RevenuePage() {
             </p>
           </div>
         </div>
-        <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 overflow-hidden">
-          <h2 className="text-[#102A43] font-heading font-semibold mb-2">My revenue (last 7 days)</h2>
-          <div className="h-[260px] w-full min-w-0">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={dailyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }} barCategoryGap="28%">
-                <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
-                <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
-                <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
-                <Bar dataKey="actual" fill="#009877" name="My revenue" radius={[6, 6, 0, 0]} maxBarSize={36} />
-              </BarChart>
-            </ResponsiveContainer>
+          <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 overflow-hidden">
+            <h2 className="text-[#102A43] font-heading font-semibold mb-2">My revenue (last 7 days)</h2>
+            <div className="h-[260px] w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={dailyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }} barCategoryGap="28%">
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                  <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
+                  <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
+                  <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
+                  <Bar dataKey="actual" fill="#009877" name="My revenue" radius={[6, 6, 0, 0]} maxBarSize={36} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
           </div>
-        </div>
       </motion.div>
     );
   }
@@ -625,24 +625,24 @@ export default function RevenuePage() {
         {VIEW_TABS.map((tab) => {
           const active = viewTab === tab.id;
           return (
-            <button
+        <button
               key={tab.id}
-              type="button"
+          type="button"
               onClick={() => applyViewTab(tab.id)}
               className={`rounded-[8px] px-3.5 py-1.5 text-xs font-semibold transition ${
                 active ? "bg-[#009877] text-white shadow-sm" : "text-[#486581] hover:bg-[#F5F7FA]"
               }`}
             >
               {tab.label}
-            </button>
+        </button>
           );
         })}
       </div>
 
       {showOverview ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <button
-            type="button"
+        <button
+          type="button"
             onClick={() => applyStatusFilter(statusFilter === "collected" ? "all" : "collected")}
             className={`bg-white border rounded-[12px] p-3 text-left transition ${
               statusFilter === "collected" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
@@ -654,9 +654,9 @@ export default function RevenuePage() {
               {formatInr(collectedForPeriod)}
             </p>
             <p className="mt-1 text-[11px] text-[#627D98]">{periodShortLabel}</p>
-          </button>
-          <button
-            type="button"
+        </button>
+        <button
+          type="button"
             onClick={() => applyViewTab("pending")}
             className={`bg-white border rounded-[12px] p-3 text-left transition ${
               viewTab === "pending" ? "border-[#009877] ring-1 ring-[#009877]/25 bg-[#009877]/5" : "border-[#D9E1EA] hover:bg-[#F8FAFC]"
@@ -670,7 +670,7 @@ export default function RevenuePage() {
             <p className="mt-1 text-[11px] text-[#627D98]">
               {outstandingCount} customers still to pay{period === "custom" ? " in this range" : ""}
             </p>
-          </button>
+        </button>
           <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-3">
             <p className="text-xs text-[#627D98]">Refunds / disputes</p>
             <p className="mt-1 text-lg font-heading font-semibold text-[#102A43] inline-flex items-center gap-2">
@@ -687,44 +687,44 @@ export default function RevenuePage() {
             </p>
             <p className="mt-1 text-[11px] text-[#627D98]">Paid cases ÷ leads</p>
           </div>
-        </div>
+      </div>
       ) : null}
 
       {showOverview && statusFilter !== "pending" ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 shadow-sm overflow-hidden">
             <h2 className="text-[#102A43] font-heading font-semibold">Daily collections</h2>
             <p className="text-xs text-[#627D98] mb-2">Last 7 days · expected = rolling 3-day average</p>
             <div className="h-[260px] w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={dailyRevenue} margin={{ top: 28, right: 16, left: 4, bottom: 8 }} barCategoryGap="22%" barGap={4}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                  <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
-                  <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
-                  <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
-                  <Legend verticalAlign="top" height={24} wrapperStyle={{ fontSize: 12 }} />
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={dailyRevenue} margin={{ top: 28, right: 16, left: 4, bottom: 8 }} barCategoryGap="22%" barGap={4}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                <XAxis dataKey="day" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
+                <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
+                <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
+                <Legend verticalAlign="top" height={24} wrapperStyle={{ fontSize: 12 }} />
                   <Bar dataKey="actual" fill="#33A1FD" name="Collected" radius={[6, 6, 0, 0]} maxBarSize={28} />
-                  <Bar dataKey="expected" fill="#B87333" name="3-day avg" radius={[6, 6, 0, 0]} maxBarSize={28} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+                <Bar dataKey="expected" fill="#B87333" name="3-day avg" radius={[6, 6, 0, 0]} maxBarSize={28} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
           </div>
           <div className="bg-white border border-[#D9E1EA] rounded-[12px] p-4 shadow-sm overflow-hidden">
             <h2 className="text-[#102A43] font-heading font-semibold">Monthly trend</h2>
             <p className="text-xs text-[#627D98] mb-2">Last 6 months</p>
             <div className="h-[260px] w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={monthlyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
-                  <XAxis dataKey="month" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
-                  <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
-                  <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
-                  <Line dataKey="revenue" stroke="#009877" strokeWidth={3} name="Revenue" dot={{ r: 3 }} />
-                </LineChart>
-              </ResponsiveContainer>
-            </div>
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={monthlyRevenue} margin={{ top: 12, right: 16, left: 4, bottom: 8 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                <XAxis dataKey="month" tick={{ fill: "#486581", fontSize: 11 }} interval={0} />
+                <YAxis tick={{ fill: "#486581", fontSize: 11 }} width={48} />
+                <Tooltip contentStyle={{ background: "#FFFFFF", border: "0.5px solid #D9E1EA", borderRadius: "12px" }} />
+                <Line dataKey="revenue" stroke="#009877" strokeWidth={3} name="Revenue" dot={{ r: 3 }} />
+              </LineChart>
+            </ResponsiveContainer>
           </div>
-        </div>
+          </div>
+      </div>
       ) : null}
 
       {showPending ? (
@@ -783,36 +783,36 @@ export default function RevenuePage() {
           <div className="px-4 py-3 border-b border-[#E5EAF0] flex items-center justify-between">
             <h2 className="text-sm font-heading font-semibold text-[#102A43]">Revenue by service</h2>
             <span className="text-xs text-[#627D98]">{periodLabel}</span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-[#F5F7FA] text-[#486581]">
-                <tr>
-                  <th className="px-4 py-2.5 text-left">Service</th>
-                  <th className="px-4 py-2.5 text-left">Share</th>
-                  <th className="px-4 py-2.5 text-left">Collected</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
-                {serviceRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={3} className="px-4 py-8 text-center text-[#627D98]">
-                      No service revenue for this filter.
-                    </td>
-                  </tr>
-                ) : (
-                  serviceRows.map((row) => (
-                    <tr key={row.service}>
-                      <td className="px-4 py-2.5">{row.service}</td>
-                      <td className="px-4 py-2.5">{row.share.toFixed(1)}%</td>
-                      <td className="px-4 py-2.5 font-semibold text-[#102A43]">{formatInr(row.revenue)}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
         </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-[#F5F7FA] text-[#486581]">
+              <tr>
+                <th className="px-4 py-2.5 text-left">Service</th>
+                <th className="px-4 py-2.5 text-left">Share</th>
+                  <th className="px-4 py-2.5 text-left">Collected</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
+                {serviceRows.length === 0 ? (
+                <tr>
+                  <td colSpan={3} className="px-4 py-8 text-center text-[#627D98]">
+                      No service revenue for this filter.
+                  </td>
+                </tr>
+              ) : (
+                  serviceRows.map((row) => (
+                  <tr key={row.service}>
+                    <td className="px-4 py-2.5">{row.service}</td>
+                    <td className="px-4 py-2.5">{row.share.toFixed(1)}%</td>
+                      <td className="px-4 py-2.5 font-semibold text-[#102A43]">{formatInr(row.revenue)}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
       ) : null}
 
       {showStaff ? (
@@ -821,49 +821,49 @@ export default function RevenuePage() {
             <Users className="h-4 w-4 text-[#009877]" />
             Revenue by staff
           </h2>
-          <p className="text-xs text-[#627D98] mb-3">
-            {dashboardData?.staff_revenue_summary?.attribution_note ||
+        <p className="text-xs text-[#627D98] mb-3">
+          {dashboardData?.staff_revenue_summary?.attribution_note ||
               "Credited to the staff member on the latest assigned task."}
-          </p>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-[#F5F7FA] text-[#486581]">
-                <tr>
-                  <th className="px-4 py-2.5 text-left">Staff</th>
-                  <th className="px-4 py-2.5 text-left">Role</th>
-                  <th className="px-4 py-2.5 text-left">Last 30 days</th>
-                  <th className="px-4 py-2.5 text-left">All time</th>
-                  <th className="px-4 py-2.5 text-left">Paid cases</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
+        </p>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-[#F5F7FA] text-[#486581]">
+              <tr>
+                <th className="px-4 py-2.5 text-left">Staff</th>
+                <th className="px-4 py-2.5 text-left">Role</th>
+                <th className="px-4 py-2.5 text-left">Last 30 days</th>
+                <th className="px-4 py-2.5 text-left">All time</th>
+                <th className="px-4 py-2.5 text-left">Paid cases</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
                 {staffRevenueRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-4 text-[#627D98]">
+                <tr>
+                  <td colSpan={5} className="px-4 py-4 text-[#627D98]">
                       No staff revenue for this filter.
-                    </td>
-                  </tr>
-                ) : (
+                  </td>
+                </tr>
+              ) : (
                   staffRevenueRows.map((staff) => (
-                    <tr key={staff.id}>
-                      <td className="px-4 py-2.5 font-medium text-[#102A43]">{staff.name}</td>
-                      <td className="px-4 py-2.5 capitalize">{String(staff.role || "").replace(/_/g, " ")}</td>
-                      <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_30d || 0))}</td>
-                      <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_total || 0))}</td>
-                      <td className="px-4 py-2.5">{staff.paid_cases_total ?? 0}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  <tr key={staff.id}>
+                    <td className="px-4 py-2.5 font-medium text-[#102A43]">{staff.name}</td>
+                    <td className="px-4 py-2.5 capitalize">{String(staff.role || "").replace(/_/g, " ")}</td>
+                    <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_30d || 0))}</td>
+                    <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_total || 0))}</td>
+                    <td className="px-4 py-2.5">{staff.paid_cases_total ?? 0}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
-      ) : null}
+        </div>
+        ) : null}
 
       {statusFilter === "refunds" ? (
         <div className="rounded-[12px] border border-[#FECDCA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#9B1C1C]">
           Refunds / disputes currently total {formatInr(refundsAmount)}. Acknowledge disputes within 4 business hours and retry failed payments at 15 min, 2 hr, and 24 hr.
-        </div>
+      </div>
       ) : null}
     </motion.div>
   );

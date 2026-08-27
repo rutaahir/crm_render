@@ -31,10 +31,10 @@ import {
   Logs,
   ExternalLink,
 } from "lucide-react";
-import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
+import { useSetAdminPageChrome, type AdminPageChromeConfig } from "@/components/console/AdminPageChromeContext";
 import { WorkloadView } from "@/components/console/workload/WorkloadView";
 import { KanbanView } from "@/components/console/kanban/KanbanView";
-import { canEmbedAdminHref, DashboardEmbedPanel, adminDashboardOpenHref } from "@/components/console/DashboardEmbedPanel";
+import { canEmbedAdminHref, DashboardChromeBridge, DashboardEmbedPanel, adminDashboardOpenHref } from "@/components/console/DashboardEmbedPanel";
 import { labelForAdminHref } from "@/lib/admin-dash-open";
 import {
   XAxis,
@@ -55,11 +55,13 @@ import {
   formatTaskCompletionAttribution,
   formatTaskDisplayStatus,
   formatTaskStatusLabel,
+  formatTaskTypeLabel,
   getAdminAlerts,
   getAdminDashboardOverview,
   getStaffPerformanceBadge,
   hasFlyOciConsoleAccess,
   collapseCompletedTasksByCase,
+  isOpenCustomerWaitTask,
   isStaffOwnRevenueDashboard,
   listAdminApplications,
   listAdminTasks,
@@ -363,6 +365,7 @@ export default function ConsoleDashboard() {
   const [caseStatusFilter, setCaseStatusFilter] = useState<string | null>(null);
   const [staffTaskKpi, setStaffTaskKpi] = useState<"all" | "pending" | "assigned" | "completed">("all");
   const [embeddedPage, setEmbeddedPage] = useState<{ href: string; label: string } | null>(null);
+  const [embedChrome, setEmbedChrome] = useState<AdminPageChromeConfig | null>(null);
   const [dashboardData, setDashboardData] = useState<AdminDashboardOverview | null>(null);
   const [adminAlerts, setAdminAlerts] = useState<AdminAlert[]>([]);
   const [alertSeverityFilter, setAlertSeverityFilter] = useState<AlertSeverityFilter>("critical_plus");
@@ -377,6 +380,13 @@ export default function ConsoleDashboard() {
   } | null>(null);
   const [needHelpBusy, setNeedHelpBusy] = useState(false);
   const [needHelpMessage, setNeedHelpMessage] = useState("");
+
+  const handleEmbedChrome = useCallback((next: AdminPageChromeConfig | null) => {
+    setEmbedChrome(next);
+  }, []);
+
+  const nativeChildChromeTab = !embeddedPage && (dashTab === "workload" || dashTab === "pipeline");
+  const useLiftedChildChrome = Boolean(embeddedPage) || nativeChildChromeTab;
 
   const openDashTab = useCallback((tab: DashTab) => {
     setActiveKpi("all");
@@ -660,6 +670,15 @@ export default function ConsoleDashboard() {
     return current ? `${current}\n[${now}] ${note}` : `[${now}] ${note}`;
   };
 
+const CASE_PANEL_TASK_TYPES = new Set([
+  "audit",
+  "document_review",
+  "form_filling",
+  "form_review",
+  "submission",
+  "delivery_follow_up",
+]);
+
 const handleOpenCase = (taskId: number) => {
   const task = taskItems.find((t) => t.id === taskId);
   if (!task?.application) {
@@ -740,7 +759,8 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
   const staffTaskSummary = useMemo(() => {
     const myTasks = taskItems.filter((task) => staffIdsMatch(task.assigned_staff, adminUser?.id));
     const pending = myTasks.filter((task) =>
-      pendingTaskStatuses.has(String(task.status || "").toLowerCase()),
+      (isOpenCustomerWaitTask(task) || !task.application_step_complete)
+      && pendingTaskStatuses.has(String(task.status || "").toLowerCase()),
     );
     const completed = collapseCompletedTasksByCase(myTasks, adminUser?.id);
 
@@ -1000,31 +1020,46 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
   };
 
   useSetAdminPageChrome({
-    title: isOwnRevenueDashboard ? "My Dashboard" : embeddedPage ? embeddedPage.label : "FlyOCI Console",
+    title: isOwnRevenueDashboard
+      ? "My Dashboard"
+      : embeddedPage
+        ? embedChrome?.title || embeddedPage.label
+        : nativeChildChromeTab && embedChrome?.title
+          ? embedChrome.title
+          : "FlyOCI Console",
     subtitle: isOwnRevenueDashboard
       ? "Your assigned cases"
       : embeddedPage
-        ? "Opened on this dashboard"
-        : dashTab !== "overview"
-          ? DASH_TABS.find((t) => t.id === dashTab)?.label
-          : `${roleLabel} · site overview`,
-    icon: LayoutDashboard,
-    syncKey: `${isOwnRevenueDashboard}|${loading}|${authReady}|${isBootstrapped}|${activeKpi}|${pendingServiceFilter}|${dashTab}|${caseStatusFilter}|${embeddedPage?.href || ""}|${applications.length}|${adminAlerts.length}|${alertSeverityFilter}|${alertStatusFilter}`,
-    meta:
-      loading
+        ? embedChrome?.subtitle || "Opened on this dashboard"
+        : nativeChildChromeTab && embedChrome?.subtitle
+          ? embedChrome.subtitle
+          : dashTab !== "overview"
+            ? DASH_TABS.find((t) => t.id === dashTab)?.label
+            : `${roleLabel} · site overview`,
+    icon: useLiftedChildChrome
+      ? embedChrome?.icon || LayoutDashboard
+      : LayoutDashboard,
+    search: useLiftedChildChrome ? embedChrome?.search : undefined,
+    filtersContent: useLiftedChildChrome ? embedChrome?.filtersContent : undefined,
+    activeFilterCount: useLiftedChildChrome ? embedChrome?.activeFilterCount : undefined,
+    onClearFilters: useLiftedChildChrome ? embedChrome?.onClearFilters : undefined,
+    syncKey: `${isOwnRevenueDashboard}|${loading}|${authReady}|${isBootstrapped}|${activeKpi}|${pendingServiceFilter}|${dashTab}|${caseStatusFilter}|${embeddedPage?.href || ""}|${embedChrome?.syncKey || ""}|${applications.length}|${adminAlerts.length}|${alertSeverityFilter}|${alertStatusFilter}`,
+    meta: useLiftedChildChrome
+      ? embedChrome?.meta
+      : loading
         ? "Loading…"
         : activeKpi === "alerts"
           ? `${filteredDashboardAlerts.length} alerts`
           : activeKpi !== "all"
           ? `${displayedApplications.length} matches`
-          : embeddedPage
-            ? embeddedPage.label
-            : dashTab !== "overview"
-              ? DASH_TABS.find((t) => t.id === dashTab)?.label
-              : undefined,
-    actions: (
+          : dashTab !== "overview"
+            ? DASH_TABS.find((t) => t.id === dashTab)?.label
+            : undefined,
+    actions: useLiftedChildChrome ? (
+      embedChrome?.actions || null
+    ) : (
       <>
-        {!isOwnRevenueDashboard && !embeddedPage ? (
+        {!isOwnRevenueDashboard ? (
           <>
             <button
               type="button"
@@ -1122,9 +1157,9 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               const isCancelled = status === "cancelled";
               const isClosedOut = isCompleted || isCancelled;
               const actionNote = `${task.application_reference} • ${String(task.task_type || "").replace(/_/g, " ")} • staff worklist action`;
-              const taskLabel = String(task.task_type || "")
-                .replace(/_/g, " ")
-                .replace(/\b\w/g, (ch) => ch.toUpperCase());
+              const taskLabel = formatTaskTypeLabel(task);
+              const taskTypeKey = String(task.task_type || "").toLowerCase();
+              const usesCasePanel = CASE_PANEL_TASK_TYPES.has(taskTypeKey);
               return (
                 <tr
                   key={task.id}
@@ -1193,6 +1228,14 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                         >
                           Need help
                         </button>
+                        {usesCasePanel ? (
+                          <span
+                            className="rounded-[6px] border border-dashed border-[#D9E1EA] px-2 py-1 text-[10px] font-medium text-[#627D98]"
+                            title="Open the case and click the Mark done button when finished."
+                          >
+                            Finish in case
+                          </span>
+                        ) : (
                         <button
                           type="button"
                           className="rounded-[6px] border border-[#009877]/35 bg-[#009877]/10 px-2 py-1 text-[11px] font-semibold text-[#006F57]"
@@ -1207,6 +1250,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                         >
                           Complete
                         </button>
+                        )}
                       </div>
                     )}
                   </td>
@@ -1343,7 +1387,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
                 Tabs open here — no page redirect
               </p>
             </div>
-            <DashboardEmbedPanel href={embeddedPage.href} />
+            <DashboardEmbedPanel href={embeddedPage.href} onChrome={handleEmbedChrome} />
           </div>
         ) : null}
         {!embeddedPage ? (
@@ -1490,7 +1534,7 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
               {embeddedPage.label}
             </span>
           </div>
-          <DashboardEmbedPanel href={embeddedPage.href} />
+          <DashboardEmbedPanel href={embeddedPage.href} onChrome={handleEmbedChrome} />
         </div>
       ) : null}
       {isFounderView && !embeddedPage ? (
@@ -2433,14 +2477,21 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
           ) : null}
 
           {!embeddedPage && dashTab === "workload" ? (
-            <WorkloadView
-              key={`workload-${workloadFocusNonce}-${workloadFocusTab || "default"}`}
-              embedded
-              focusTab={workloadFocusTab}
-            />
+            <DashboardChromeBridge onChrome={handleEmbedChrome}>
+              <WorkloadView
+                key={`workload-${workloadFocusNonce}-${workloadFocusTab || "default"}`}
+                embedded
+                ownChrome
+                focusTab={workloadFocusTab}
+              />
+            </DashboardChromeBridge>
           ) : null}
 
-          {!embeddedPage && dashTab === "pipeline" ? <KanbanView embedded /> : null}
+          {!embeddedPage && dashTab === "pipeline" ? (
+            <DashboardChromeBridge onChrome={handleEmbedChrome}>
+              <KanbanView embedded ownChrome />
+            </DashboardChromeBridge>
+          ) : null}
 
           {!embeddedPage && dashTab === "money" ? (
             <div className="space-y-3">

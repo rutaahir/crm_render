@@ -235,6 +235,47 @@ def resolve_application_kanban_stage(application: Any) -> str:
 	return ApplicationListCreateAPIView.resolve_kanban_stage_for_app(application)
 
 
+STAFF_STAGE_COMPLETED = "staff_stage_completed"
+STAFF_STAGE_ADVANCED = "staff_stage_advanced"
+
+
+def _normalize_kanban_stage(value: str | None) -> str:
+	return str(value or "").strip().upper().replace(" ", "_")
+
+
+def _is_work_stage_resting(logs: list, work_stage: str) -> bool:
+	work_stage = _normalize_kanban_stage(work_stage)
+	for log in reversed(logs or []):
+		if not isinstance(log, dict):
+			continue
+		action = str(log.get("action") or "")
+		metadata = log.get("metadata") or {}
+		if not isinstance(metadata, dict):
+			metadata = {}
+		if (
+			action == STAFF_STAGE_ADVANCED
+			and _normalize_kanban_stage(metadata.get("from_stage")) == work_stage
+		):
+			return False
+		if (
+			action == STAFF_STAGE_COMPLETED
+			and _normalize_kanban_stage(metadata.get("stage")) == work_stage
+		):
+			return True
+	return False
+
+
+def is_staff_kanban_step_resting(application: Any, kanban_stage: str | None = None) -> bool:
+	"""True when staff marked the current pipeline step complete (matches slide-over UI)."""
+	kanban = _normalize_kanban_stage(kanban_stage or resolve_application_kanban_stage(application))
+	if kanban == "ASSESSMENT_COMPLETED":
+		return True
+	if kanban in STAGE_TASK_TYPES:
+		logs = getattr(application, "audit_logs", None) or []
+		return _is_work_stage_resting(logs, kanban)
+	return False
+
+
 def get_open_task_for_kanban_stage(application_id: int, kanban_stage: str | None):
 	from core.models import Task
 
@@ -254,6 +295,64 @@ def get_open_task_for_kanban_stage(application_id: int, kanban_stage: str | None
 	)
 
 
+# Kept for callers that still import this map (e.g. assessment resting column).
+STAFF_ALLOWED_COMPLETE_MOVES: dict[str, str] = {
+	"ASSESSMENT_PENDING": "ASSESSMENT_COMPLETED",
+}
+
+
+def _assignee_display_name(task: Any) -> str:
+	assignee = getattr(task, "assigned_staff", None)
+	if not assignee:
+		return "another staff member"
+	return (
+		getattr(assignee, "full_name", None)
+		or getattr(assignee, "username", None)
+		or "another staff member"
+	)
+
+
+def staff_owns_open_stage_task(
+	user: Any,
+	application: Any,
+	*,
+	stage: str,
+) -> tuple[bool, str]:
+	"""
+	True when line staff may act on this pipeline stage.
+
+	- Admin / ops: always
+	- No open task / unassigned task: allowed (staff can claim by acting)
+	- Task assigned to someone else: blocked
+	- Task assigned to this staff: allowed
+	"""
+	if staff_is_case_manager(user):
+		return True, ""
+	if not staff_requires_case_isolation(user):
+		return True, ""
+
+	kanban = _normalize_kanban_stage(stage)
+	application_id = getattr(application, "id", None)
+	task = get_open_task_for_kanban_stage(application_id, kanban) or get_newest_open_task(application_id)
+	if task is None:
+		return True, ""
+	if not task.assigned_staff_id:
+		return True, ""
+	if int(task.assigned_staff_id) != int(user.id):
+		return False, f"This step is assigned to {_assignee_display_name(task)}."
+	return True, ""
+
+
+def staff_can_mark_stage_completed(
+	user: Any,
+	application: Any,
+	*,
+	stage: str,
+) -> tuple[bool, str]:
+	"""Line staff may update status unless the step is assigned to someone else."""
+	return staff_owns_open_stage_task(user, application, stage=stage)
+
+
 def staff_can_advance_kanban_stage(
 	user: Any,
 	application: Any,
@@ -262,30 +361,20 @@ def staff_can_advance_kanban_stage(
 	to_stage: str,
 ) -> tuple[bool, str]:
 	"""
-	Line staff may complete the current assigned step. Admin / ops can always move the case.
+	Admin / ops can move the case to any stage.
+
+	Line staff may move/update unless the current step is assigned to another staffer.
+	Unassigned steps are allowed — no admin assignment required first.
 	"""
 	if staff_is_case_manager(user):
 		return True, ""
 	if not staff_requires_case_isolation(user):
 		return True, ""
 
-	current = (from_stage or "").strip().upper()
-	target = (to_stage or "").strip().upper()
-	if current == target or not target:
+	current = _normalize_kanban_stage(from_stage)
+	target = _normalize_kanban_stage(to_stage)
+	if not target:
 		return True, ""
 
-	application_id = getattr(application, "id", None)
-	task = get_open_task_for_kanban_stage(application_id, current) or get_newest_open_task(application_id)
-	if task is None:
-		return False, "This step has no assigned task yet. Ask admin or ops to assign it first."
-	if not task.assigned_staff_id:
-		return False, "This step is unassigned. Ask admin or ops to assign it first."
-	if int(task.assigned_staff_id) != int(user.id):
-		assignee = getattr(task, "assigned_staff", None)
-		name = (
-			(getattr(assignee, "full_name", None) or getattr(assignee, "username", None) or "another staff member")
-			if assignee
-			else "another staff member"
-		)
-		return False, f"This step is assigned to {name}."
-	return True, ""
+	check_stage = current or target
+	return staff_owns_open_stage_task(user, application, stage=check_stage)

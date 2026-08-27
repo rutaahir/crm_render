@@ -142,10 +142,13 @@ const toServiceBucket = (application: AdminApplication): string => {
 export function KanbanView({
   embedded = false,
   externalSearch,
+  ownChrome,
 }: {
   embedded?: boolean;
   /** When embedded (e.g. My Cases → Pipeline), use the host page search. */
   externalSearch?: string;
+  /** Use this view's navbar filters/actions even when embedded on another page. */
+  ownChrome?: boolean;
 }) {
   const [applications, setApplications] = useState<AdminApplication[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -576,7 +579,7 @@ export function KanbanView({
       </>
     ),
   },
-    { enabled: !embedded },
+    { enabled: ownChrome ?? !embedded },
   );
 
   return (

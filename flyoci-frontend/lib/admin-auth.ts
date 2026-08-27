@@ -563,6 +563,7 @@ export interface AdminTaskItem {
   application_stage?: string | null;
   application_status?: string | null;
   application_kanban_stage?: string | null;
+  application_step_complete?: boolean;
   fee_plan_code?: string | null;
   is_express?: boolean;
   priority: string;
@@ -614,6 +615,37 @@ export function taskStatusBadgeClass(status: string | null | undefined): string 
 
 export function isTaskPending(task: AdminTaskItem): boolean {
   return PENDING_TASK_STATUSES.has(getTaskEffectiveStatus(task));
+}
+
+/**
+ * Open holding tasks that wait on the customer (payment / document upload).
+ * These stay pending for staff visibility even when the prior stage is marked resting.
+ */
+export function isOpenCustomerWaitTask(task: AdminTaskItem): boolean {
+  if (!isTaskPending(task)) return false;
+  const label = String(task.task_label || "").trim().toLowerCase();
+  const description = String(task.description || "").toLowerCase();
+  const kanban = String(task.application_kanban_stage || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+  if (
+    label === "payment pending" ||
+    label.includes("payment pending") ||
+    description.includes("[auto_task:assessment-await-payment:") ||
+    kanban === "PAYMENT_PENDING"
+  ) {
+    return true;
+  }
+  if (
+    label === "document upload pending" ||
+    label.includes("document upload pending") ||
+    description.includes("[auto_task:payment-await-docs:") ||
+    kanban === "DOCUMENT_UPLOAD_PENDING"
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function isTaskCompleted(task: AdminTaskItem): boolean {
@@ -682,7 +714,7 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
   audit: "Assessment",
   document_review: "Document Review",
   form_filling: "Form Filling",
-  form_review: "Form Review",
+  form_review: "Review Application",
   submission: "Submission",
   delivery_follow_up: "Delivery Follow-up",
   other: "Other",
@@ -793,7 +825,6 @@ export function collapseTasksOnePerCase(
   staffId?: number | null,
 ): AdminTaskItem[] {
   const pending = new Set(["new", "in_progress", "blocked"]);
-  const openKeys = new Set<string>();
   const openRows: AdminTaskItem[] = [];
   const openBest = new Map<string, AdminTaskItem>();
 
@@ -802,19 +833,26 @@ export function collapseTasksOnePerCase(
     if (!pending.has(status)) continue;
     const key = taskCaseKey(task);
     const current = openBest.get(key);
-    if (!current || Number(task.id) > Number(current.id)) {
+    // Prefer actionable open work over blocked customer-wait holders when both exist.
+    if (!current) {
+      openBest.set(key, task);
+      continue;
+    }
+    const curBlocked = String(current.effective_status || current.status || "").toLowerCase() === "blocked";
+    const nextBlocked = status === "blocked";
+    if (curBlocked && !nextBlocked) {
+      openBest.set(key, task);
+    } else if (curBlocked === nextBlocked && Number(task.id) > Number(current.id)) {
       openBest.set(key, task);
     }
   }
-  for (const [key, task] of openBest) {
-    openKeys.add(key);
+  for (const task of openBest.values()) {
     openRows.push(task);
   }
 
-  const completed = collapseCompletedTasksByCase(
-    tasks.filter((task) => !openKeys.has(taskCaseKey(task))),
-    staffId,
-  );
+  // Keep credited completions even when the case still has open wait work
+  // (e.g. Assessment done + Payment pending).
+  const completed = collapseCompletedTasksByCase(tasks, staffId);
   return [...openRows, ...completed];
 }
 

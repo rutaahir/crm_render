@@ -193,18 +193,8 @@ export function titleForAdminPath(pathname: string): string {
 /**
  * Nest under the dashboard (or any host page) so child views can call
  * useSetAdminPageChrome without overwriting the host page chrome.
+ * Chrome is stored on this nested provider and can be lifted by ChromeLift.
  */
 export function AdminChromeIsolation({ children }: { children: ReactNode }) {
-  const chromeRef = useRef<AdminPageChromeConfig | null>(null);
-  const value = useMemo<AdminPageChromeContextValue>(
-    () => ({
-      chrome: null,
-      chromeRef,
-      setChrome: () => undefined,
-      claimChromeOwner: () => -1,
-    }),
-    [],
-  );
-
-  return <AdminPageChromeContext.Provider value={value}>{children}</AdminPageChromeContext.Provider>;
+  return <AdminPageChromeProvider>{children}</AdminPageChromeProvider>;
 }

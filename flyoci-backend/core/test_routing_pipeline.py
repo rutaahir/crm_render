@@ -373,14 +373,16 @@ class CaseRoutingAndPipelineTests(TestCase):
             deadline=timezone.now(),
             completed_at=timezone.now(),
         )
+        # No open delivery task — unassigned/missing is allowed; staff can move.
         ok, message = staff_can_advance_kanban_stage(
             self.gargi,
             self.app,
             from_stage="SUBMITTED",
             to_stage="DELIVERED",
         )
-        self.assertFalse(ok)
-        self.assertIn("assign", message.lower())
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+
 
     def test_admin_can_mark_delivered_without_task(self):
         from core.staff_case_access import staff_can_advance_kanban_stage
@@ -392,6 +394,159 @@ class CaseRoutingAndPipelineTests(TestCase):
             self.app,
             from_stage="SUBMITTED",
             to_stage="DELIVERED",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+
+    def test_line_staff_can_move_to_next_stage_when_assigned(self):
+        """Assigned staff may move the case AND update status on their step."""
+        from core.staff_case_access import staff_can_advance_kanban_stage
+
+        self.app.kanban_stage = "REVIEW_PENDING"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="form_review",
+            description="Review form",
+            status="new",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        ok, message = staff_can_advance_kanban_stage(
+            self.gargi,
+            self.app,
+            from_stage="REVIEW_PENDING",
+            to_stage="READY_FOR_SUBMISSION",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+
+    def test_line_staff_can_update_status_when_assigned_same_stage(self):
+        from core.staff_case_access import staff_can_mark_stage_completed
+
+        self.app.kanban_stage = "REVIEW_PENDING"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="form_review",
+            description="Review form",
+            status="new",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        ok, message = staff_can_mark_stage_completed(
+            self.gargi,
+            self.app,
+            stage="REVIEW_PENDING",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+
+    def test_line_staff_can_update_status_when_unassigned(self):
+        from core.staff_case_access import staff_can_mark_stage_completed, get_open_task_for_kanban_stage
+
+        self.app.kanban_stage = "REVIEW_PENDING"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        task = Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="form_review",
+            description="Review form",
+            status="new",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        # Clear assignee after create (post_save auto-assign would otherwise fill it).
+        Task.objects.filter(pk=task.pk).update(assigned_staff=None)
+        open_task = get_open_task_for_kanban_stage(self.app.id, "REVIEW_PENDING")
+        self.assertIsNotNone(open_task)
+        self.assertIsNone(open_task.assigned_staff_id)
+        ok, message = staff_can_mark_stage_completed(
+            self.gargi,
+            self.app,
+            stage="REVIEW_PENDING",
+        )
+        self.assertTrue(ok, msg=message)
+        self.assertEqual(message, "")
+
+    def test_line_staff_can_act_when_no_open_task(self):
+        from core.staff_case_access import staff_can_advance_kanban_stage, staff_can_mark_stage_completed
+
+        self.app.kanban_stage = "ASSESSMENT_PENDING"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        ok_mark, msg_mark = staff_can_mark_stage_completed(
+            self.gargi,
+            self.app,
+            stage="ASSESSMENT_PENDING",
+        )
+        ok_move, msg_move = staff_can_advance_kanban_stage(
+            self.gargi,
+            self.app,
+            from_stage="ASSESSMENT_PENDING",
+            to_stage="ASSESSMENT_COMPLETED",
+        )
+        self.assertTrue(ok_mark)
+        self.assertEqual(msg_mark, "")
+        self.assertTrue(ok_move)
+        self.assertEqual(msg_move, "")
+
+    def test_line_staff_cannot_update_status_assigned_to_other(self):
+        from core.staff_case_access import staff_can_mark_stage_completed
+
+        self.app.kanban_stage = "FORM_FILLING"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.juhi,
+            task_type="form_filling",
+            description="Fill form",
+            status="new",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        ok, message = staff_can_mark_stage_completed(
+            self.gargi,
+            self.app,
+            stage="FORM_FILLING",
+        )
+        self.assertFalse(ok)
+        self.assertIn("juhi", message.lower())
+
+    def test_line_staff_may_move_to_assessment_completed_when_assigned(self):
+        from core.staff_case_access import staff_can_advance_kanban_stage
+
+        self.app.kanban_stage = "ASSESSMENT_PENDING"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="document_review",
+            description="Assess docs",
+            status="new",
+            priority="high",
+            deadline=timezone.now() + timedelta(hours=24),
+        )
+        ok, message = staff_can_advance_kanban_stage(
+            self.gargi,
+            self.app,
+            from_stage="ASSESSMENT_PENDING",
+            to_stage="ASSESSMENT_COMPLETED",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+
+    def test_ops_manager_can_still_move_to_next_stage(self):
+        from core.staff_case_access import staff_can_advance_kanban_stage
+
+        self.app.kanban_stage = "REVIEW_PENDING"
+        self.app.save(update_fields=["kanban_stage", "updated_at"])
+        ok, message = staff_can_advance_kanban_stage(
+            self.juhi,
+            self.app,
+            from_stage="REVIEW_PENDING",
+            to_stage="READY_FOR_SUBMISSION",
         )
         self.assertTrue(ok)
         self.assertEqual(message, "")

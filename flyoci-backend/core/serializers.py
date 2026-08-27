@@ -1128,6 +1128,7 @@ class TaskListSerializer(serializers.ModelSerializer):
     application_stage = serializers.CharField(source='application.current_stage', read_only=True)
     application_status = serializers.CharField(source='application.application_status', read_only=True)
     application_kanban_stage = serializers.CharField(source='application.kanban_stage', read_only=True)
+    application_step_complete = serializers.SerializerMethodField()
     is_express = serializers.SerializerMethodField()
     fee_plan_code = serializers.CharField(source="application.fee_plan_code", read_only=True)
 
@@ -1150,6 +1151,7 @@ class TaskListSerializer(serializers.ModelSerializer):
             'application_stage',
             'application_status',
             'application_kanban_stage',
+            'application_step_complete',
             'fee_plan_code',
             'is_express',
             'priority',
@@ -1179,6 +1181,14 @@ class TaskListSerializer(serializers.ModelSerializer):
 
     def get_task_label(self, obj):
         return resolve_task_type_label(obj)
+
+    def get_application_step_complete(self, obj):
+        from core.staff_case_access import is_staff_kanban_step_resting
+
+        application = getattr(obj, "application", None)
+        if application is None:
+            return False
+        return is_staff_kanban_step_resting(application)
 
     def get_is_express(self, obj):
         from core.services.task_routing_service import application_is_express

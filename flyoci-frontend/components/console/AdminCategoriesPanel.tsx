@@ -384,6 +384,24 @@ export default function AdminCategoriesPanel() {
 
   return (
     <div className="w-full space-y-2 font-body">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#102A43] hover:bg-[#F5F7FA]"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh
+        </button>
+        <button
+          type="button"
+          onClick={openCreateModal}
+          className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#009877] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#007B61]"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          Add category
+        </button>
+      </div>
       {!canDrag ? (
         <p className="text-xs text-[#627D98]">
           Clear search/filters to drag and reorder categories.

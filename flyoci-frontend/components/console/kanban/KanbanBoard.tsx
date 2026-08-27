@@ -231,9 +231,13 @@ const resolveStage = (item: AdminApplication): PipelineCase["stage"] => {
     return "PAYMENT_PENDING";
   }
 
-  // Assessment approved + unpaid full service → Payment Pending (never Assessment Completed).
-  if (auditResult === "green") {
-    return "PAYMENT_PENDING";
+  // Green assessment unpaid: rest in Assessment Pending/Completed until staff advances.
+  if (auditResult === "green" && !paymentConfirmed) {
+    const kanban = String(item.kanban_stage || rawStage || "").trim().toUpperCase();
+    if (kanban === "ASSESSMENT_COMPLETED") {
+      return "ASSESSMENT_COMPLETED";
+    }
+    return "ASSESSMENT_PENDING";
   }
 
   const backendStage = String(item.stage || "").trim();
@@ -330,7 +334,7 @@ const resolveStage = (item: AdminApplication): PipelineCase["stage"] => {
   }
 
   if (rawStage === "ASSESSMENT_COMPLETED") {
-    return auditResult === "green" ? "PAYMENT_PENDING" : "ASSESSMENT_COMPLETED";
+    return "ASSESSMENT_COMPLETED";
   }
 
   return (STAGE_ALIAS[rawStage] || "NEW_LEAD") as PipelineCase["stage"];

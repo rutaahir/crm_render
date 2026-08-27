@@ -1,9 +1,13 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { Suspense, type ComponentType } from "react";
+import { Suspense, useLayoutEffect, type ComponentType, type ReactNode } from "react";
 import { PageLoader } from "@/components/ui/PageLoader";
-import { AdminChromeIsolation } from "@/components/console/AdminPageChromeContext";
+import {
+  AdminChromeIsolation,
+  useAdminPageChrome,
+  type AdminPageChromeConfig,
+} from "@/components/console/AdminPageChromeContext";
 import { AdminEmbedQueryProvider } from "@/lib/admin-embed-query";
 import { WorkloadView } from "@/components/console/workload/WorkloadView";
 import { KanbanView } from "@/components/console/kanban/KanbanView";
@@ -71,7 +75,42 @@ export function adminDashboardOpenHref(href: string, home = "/admin"): string {
   return `${home}?open=${encodeURIComponent(hashless)}`;
 }
 
-export function DashboardEmbedPanel({ href }: { href: string }) {
+function ChromeLift({ onChrome }: { onChrome: (chrome: AdminPageChromeConfig | null) => void }) {
+  const { chrome } = useAdminPageChrome();
+  useLayoutEffect(() => {
+    onChrome(chrome);
+    return () => onChrome(null);
+  }, [chrome, onChrome]);
+  return null;
+}
+
+function wrapEmbed(content: ReactNode, onChrome?: (chrome: AdminPageChromeConfig | null) => void) {
+  return (
+    <AdminChromeIsolation>
+      {onChrome ? <ChromeLift onChrome={onChrome} /> : null}
+      {content}
+    </AdminChromeIsolation>
+  );
+}
+
+/** Isolate a child view's navbar chrome and lift it to the host (dashboard / my-cases). */
+export function DashboardChromeBridge({
+  onChrome,
+  children,
+}: {
+  onChrome?: (chrome: AdminPageChromeConfig | null) => void;
+  children: ReactNode;
+}) {
+  return wrapEmbed(children, onChrome);
+}
+
+export function DashboardEmbedPanel({
+  href,
+  onChrome,
+}: {
+  href: string;
+  onChrome?: (chrome: AdminPageChromeConfig | null) => void;
+}) {
   let path = normalizeEmbedPath(href);
   let embedQuery = href.includes("?") ? href.slice(href.indexOf("?") + 1) : "";
 
@@ -84,19 +123,12 @@ export function DashboardEmbedPanel({ href }: { href: string }) {
 
   if (path === "/admin/workload") {
     const tab = new URLSearchParams(embedQuery).get("tab");
-    return (
-      <AdminChromeIsolation>
-        <WorkloadView embedded focusTab={tab} />
-      </AdminChromeIsolation>
-    );
+    // ownChrome: register filters/search/refresh inside isolation so ChromeLift can surface them.
+    return wrapEmbed(<WorkloadView embedded ownChrome focusTab={tab} />, onChrome);
   }
 
   if (path === "/admin/kanban") {
-    return (
-      <AdminChromeIsolation>
-        <KanbanView embedded />
-      </AdminChromeIsolation>
-    );
+    return wrapEmbed(<KanbanView embedded ownChrome />, onChrome);
   }
 
   const exact = EMBEDDED_PAGES[path];
@@ -117,13 +149,12 @@ export function DashboardEmbedPanel({ href }: { href: string }) {
   }
 
   const Page = prefixed;
-  return (
-    <AdminChromeIsolation>
-      <AdminEmbedQueryProvider query={embedQuery}>
-        <Suspense fallback={<Loading />}>
-          <Page />
-        </Suspense>
-      </AdminEmbedQueryProvider>
-    </AdminChromeIsolation>
+  return wrapEmbed(
+    <AdminEmbedQueryProvider query={embedQuery}>
+      <Suspense fallback={<Loading />}>
+        <Page />
+      </Suspense>
+    </AdminEmbedQueryProvider>,
+    onChrome,
   );
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import toast from "react-hot-toast";
@@ -20,17 +20,21 @@ import {
   UserCog,
 } from "lucide-react";
 import { useAdminAuth } from "@/context/AdminAuthContext";
-import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
+import { useSetAdminPageChrome, type AdminPageChromeConfig } from "@/components/console/AdminPageChromeContext";
+import { DashboardChromeBridge } from "@/components/console/DashboardEmbedPanel";
 import { SlideOverPanel } from "@/components/console/kanban/SlideOverPanel";
 import { useAdminCaseSlideOver } from "@/components/console/kanban/useAdminCaseSlideOver";
 import { KanbanView } from "@/components/console/kanban/KanbanView";
 import { WorkloadView } from "@/components/console/workload/WorkloadView";
 import { subscribeOpenAdminCase } from "@/lib/admin-open-case";
+import { getStaffCaseStatusFromTask } from "@/lib/staff-stage-flow";
 import {
   getAdminInternalMessagesFeed,
   formatTaskCompletionAttribution,
+  formatTaskTypeLabel,
   getTaskEffectiveStatus,
   hasMyActiveCasesAccess,
+  isOpenCustomerWaitTask,
   isStaffOwnTaskCompletion,
   listAdminTasks,
   listOwnStaffLeave,
@@ -95,6 +99,10 @@ function taskStatus(task: AdminTaskItem) {
 }
 
 function isPendingTask(task: AdminTaskItem) {
+  // Customer-wait holders (payment / doc upload) stay in the open queue even when
+  // the prior stage is resting (e.g. Assessment completed → Payment pending).
+  if (isOpenCustomerWaitTask(task)) return true;
+  if (task.application_step_complete) return false;
   return PENDING_STATUSES.has(taskStatus(task));
 }
 
@@ -117,8 +125,11 @@ function oneCompletedRowPerCase(list: AdminTaskItem[], staffId?: number | null):
   for (const task of list) {
     const effective = String(task.effective_status || "").toLowerCase();
     const status = String(task.status || "").toLowerCase();
-    if (effective !== "completed" && status !== "completed") continue;
-    if (Number(task.completed_by ?? 0) <= 0) continue;
+    const stepDone = Boolean(task.application_step_complete);
+    const taskCompleted = effective === "completed" || status === "completed";
+    if (isOpenCustomerWaitTask(task)) continue;
+    if (!stepDone && !taskCompleted) continue;
+    if (!stepDone && Number(task.completed_by ?? 0) <= 0) continue;
     const key = caseKey(task);
     const bucket = groups.get(key);
     if (bucket) bucket.push(task);
@@ -195,37 +206,8 @@ function dedupeTasksByCase(list: AdminTaskItem[]): AdminTaskItem[] {
   return primary;
 }
 
-/** Pipeline / slide-over case stage — what the case is in. */
 function formatCaseStatus(task: AdminTaskItem): string {
-  const kanban = String(task.application_kanban_stage || "")
-    .trim()
-    .toUpperCase()
-    .replace(/\s+/g, "_");
-  const stage = String(task.application_stage || "").trim().toLowerCase();
-  const status = String(task.application_status || "").trim().toLowerCase();
-  const description = String(task.description || "").toLowerCase();
-  const taskType = String(task.task_type || "").trim().toLowerCase();
-
-  if (kanban === "DELIVERED" || stage === "closed" || stage === "decision_received" || status === "completed") {
-    return "Delivered";
-  }
-  if (kanban === "SUBMITTED" || stage === "submitted" || status === "submitted") return "Submitted";
-  if (kanban === "READY_FOR_SUBMISSION") return "Ready for submission";
-  if (kanban === "REVIEW_PENDING") return "Review pending";
-  if (
-    kanban === "DOCUMENT_UPLOAD_PENDING" ||
-    description.includes("[auto_task:payment-await-docs:") ||
-    (stage === "paid" && taskType !== "document_review" && taskType !== "form_filling")
-  ) {
-    return "Document upload pending";
-  }
-  if (kanban === "FORM_FILLING") return "Form filling";
-  if (kanban === "PAYMENT_PENDING") return "Payment pending";
-  if (taskType === "document_review") return "Review pending";
-  if (taskType === "form_filling") return "Form filling";
-  if (kanban) return kanban.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
-  if (stage) return stage.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
-  return "In progress";
+  return getStaffCaseStatusFromTask(task);
 }
 
 /** What this staff member should do on the case right now. */
@@ -245,7 +227,23 @@ function formatYourAction(task: AdminTaskItem, staffId?: number | null): string 
   if (description.includes("[auto_task:payment-await-docs:") || (taskType === "other" && kanban === "DOCUMENT_UPLOAD_PENDING")) {
     return "Wait for customer upload";
   }
-  if (status === "blocked") return "Waiting / on hold";
+  if (
+    description.includes("[auto_task:assessment-await-payment:") ||
+    kanban === "PAYMENT_PENDING" ||
+    String(task.task_label || "").toLowerCase().includes("payment pending")
+  ) {
+    return "Wait for customer payment";
+  }
+  if (status === "blocked") {
+    const label = formatTaskTypeLabel(task);
+    if (label && label.toLowerCase() !== "other" && label.toLowerCase() !== "task") {
+      return label;
+    }
+    return "Waiting / on hold";
+  }
+  if (task.application_step_complete && !isOpenCustomerWaitTask(task)) {
+    return "Step done — use Move to Stage to advance if needed";
+  }
   if (taskType === "document_review" || taskType === "audit") return "Review documents";
   if (taskType === "form_filling") return "Fill application form";
   if (taskType === "form_review") return "Review completed form";
@@ -437,6 +435,10 @@ function MyActiveCasesContent() {
   const [searchQuery, setSearchQuery] = useState("");
   const [internalMessages, setInternalMessages] = useState<AdminStaffInternalMessage[]>([]);
   const [pageTab, setPageTab] = useState<CasesPageTab>("cases");
+  const [tabChrome, setTabChrome] = useState<AdminPageChromeConfig | null>(null);
+  const handleTabChrome = useCallback((next: AdminPageChromeConfig | null) => {
+    setTabChrome(next);
+  }, []);
   const [peerColleagues, setPeerColleagues] = useState<Array<{ id: number; name: string; role: string }>>([]);
   const [onLeaveToday, setOnLeaveToday] = useState(false);
   const [taskSelections, setTaskSelections] = useState<Record<number, string>>({});
@@ -553,9 +555,11 @@ function MyActiveCasesContent() {
   );
 
   const completedWorkTasks = useMemo(() => {
-    const openCaseKeys = new Set(openCaseTasks.map((task) => caseKey(task)));
+    // Show credited completions even when the same case still has open wait work
+    // (Assessment done should remain visible alongside Payment pending).
+    const openTaskIds = new Set(openCaseTasks.map((task) => task.id));
     return oneCompletedRowPerCase(
-      tasks.filter((task) => !openCaseKeys.has(caseKey(task))),
+      tasks.filter((task) => !openTaskIds.has(task.id)),
       adminUser?.id,
     );
   }, [tasks, adminUser?.id, openCaseTasks]);
@@ -884,32 +888,36 @@ function MyActiveCasesContent() {
     },
   ];
 
+  const liftChildChrome = pageTab === "pipeline" || pageTab === "workload";
+
   useSetAdminPageChrome(
     isStaff
-      ? {
+      ? liftChildChrome
+        ? {
+            title: tabChrome?.title || (pageTab === "pipeline" ? "Pipeline" : "Workload"),
+            subtitle: tabChrome?.subtitle || CASES_PAGE_TABS.find((t) => t.id === pageTab)?.label,
+            icon: tabChrome?.icon || (pageTab === "pipeline" ? KanbanSquare : UserCog),
+            search: tabChrome?.search,
+            filtersContent: tabChrome?.filtersContent,
+            activeFilterCount: tabChrome?.activeFilterCount,
+            onClearFilters: tabChrome?.onClearFilters,
+            actions: tabChrome?.actions,
+            meta: tabChrome?.meta,
+            syncKey: `${pageTab}|${tabChrome?.syncKey || ""}`,
+          }
+        : {
           title: "My Active Cases",
-          subtitle:
-            pageTab === "pipeline"
-              ? "Pipeline"
-              : pageTab === "workload"
-                ? "Workload"
-                : "Your assigned cases",
+          subtitle: "Your assigned cases",
           icon: ClipboardList,
           search: {
                   value: searchQuery,
                   onChange: applySearch,
-                  placeholder:
-                    pageTab === "pipeline"
-                      ? "Search reference, customer, staff…"
-                      : pageTab === "workload"
-                        ? "Search staff or case ref…"
-                        : "Search ref or customer…",
+                  placeholder: "Search ref or customer…",
                 },
-          activeFilterCount: pageTab === "cases" ? activeFilterCount : 0,
-          onClearFilters: pageTab === "cases" ? resetFilters : undefined,
+          activeFilterCount,
+          onClearFilters: resetFilters,
           meta:
-            pageTab === "cases"
-              ? loading
+              loading
                 ? "Loading…"
                 : kpiFilter === "completed"
                   ? completedByYouCount > 0
@@ -917,11 +925,9 @@ function MyActiveCasesContent() {
                     : `${counts.completed} on your cases`
                   : counts.overdue > 0
                     ? `${counts.overdue} overdue · ${filteredTasks.length} shown`
-                    : `${filteredTasks.length} in queue`
-              : CASES_PAGE_TABS.find((t) => t.id === pageTab)?.label,
+                    : `${filteredTasks.length} in queue`,
           syncKey: `${pageTab}|${searchQuery}|${dateFrom}|${dateTo}|${priorityFilter}|${taskTypeFilter}|${kpiFilter}|${serviceFilter}|${loading}|${filteredTasks.length}|${taskTypeOptions.join(",")}|${counts.overdue}`,
-          actions:
-            pageTab === "cases" ? (
+          actions: (
               <button
                 type="button"
                 onClick={() => void load()}
@@ -931,9 +937,8 @@ function MyActiveCasesContent() {
                 <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
                 Refresh
               </button>
-            ) : undefined,
-          filtersContent:
-            pageTab === "cases" ? (
+            ),
+          filtersContent: (
               <>
                 <label className="block text-sm">
                   <span className="font-medium text-[#334E68] text-xs">From date</span>
@@ -983,7 +988,7 @@ function MyActiveCasesContent() {
                   </select>
                 </label>
               </>
-            ) : undefined,
+            ),
         }
       : { title: "My Active Cases", icon: ClipboardList },
   );
@@ -1058,8 +1063,16 @@ function MyActiveCasesContent() {
         })}
       </div>
 
-      {pageTab === "pipeline" ? <KanbanView embedded externalSearch={searchQuery} /> : null}
-      {pageTab === "workload" ? <WorkloadView embedded externalSearch={searchQuery} /> : null}
+      {pageTab === "pipeline" ? (
+        <DashboardChromeBridge onChrome={handleTabChrome}>
+          <KanbanView embedded ownChrome />
+        </DashboardChromeBridge>
+      ) : null}
+      {pageTab === "workload" ? (
+        <DashboardChromeBridge onChrome={handleTabChrome}>
+          <WorkloadView embedded ownChrome />
+        </DashboardChromeBridge>
+      ) : null}
 
       {pageTab === "cases" ? (
         <>
@@ -1298,7 +1311,10 @@ function MyActiveCasesContent() {
                           {sectionRows.map((task) => {
                             const status = taskStatus(task);
                             const deadline = getDeadlineInfo(task.deadline);
-                            const isDone = status === "completed" || status === "cancelled";
+                            const isDone =
+                              status === "completed" ||
+                              status === "cancelled" ||
+                              (Boolean(task.application_step_complete) && !isOpenCustomerWaitTask(task));
                             const isBusy = reassignLoadingId === task.id;
                             const selectedStaffId = taskSelections[task.id] || "";
                             const caseStatus = formatCaseStatus(task);

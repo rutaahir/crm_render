@@ -14,6 +14,7 @@ import {
   type StaffWorkloadSummary,
 } from "@/components/console/workload/StaffWorkloadSlideOver";
 import { WorkloadCalendarTab } from "@/components/console/workload/WorkloadCalendarTab";
+import { getStaffCaseStatusFromTask } from "@/lib/staff-stage-flow";
 import {
   adminDirectAssignTask,
   assignAdminTask,
@@ -1410,7 +1411,7 @@ export function WorkloadView({
                           <span
                             className={`shrink-0 inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${taskStatusBadgeClass(status)}`}
                           >
-                            {formatTaskDisplayStatus(task)}
+                            {getStaffCaseStatusFromTask(task)}
                           </span>
                         </div>
                         <p className="mt-1 text-xs text-[#486581]">
@@ -1742,7 +1743,7 @@ export function WorkloadView({
                       const assignedToSelf = staffIdsMatch(task.assigned_staff, adminUser?.id);
                       const isClosedOut = isTaskClosedOut(task);
                       const effectiveStatus = getTaskEffectiveStatus(task);
-                      const displayStatus = formatTaskDisplayStatus(task);
+                      const displayStatus = getStaffCaseStatusFromTask(task);
                       const createdAt = getTaskCreatedAt(task);
                       return (
                         <tr
