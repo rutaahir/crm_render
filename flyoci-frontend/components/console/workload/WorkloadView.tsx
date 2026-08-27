@@ -1660,8 +1660,8 @@ export function WorkloadView({
                 ) : null}
               </p>
             </div>
-            <div className="max-h-[min(55vh,520px)] overflow-auto">
-              <table className="w-full min-w-[720px] md:min-w-[1100px] text-sm">
+            <div className="max-h-[min(55vh,520px)] overflow-x-auto overflow-y-auto">
+              <table className="w-full min-w-[640px] md:min-w-[1100px] text-sm">
                 <thead className="bg-[#F8FAFC] text-[#486581] sticky top-0 z-10">
                   <tr>
                     <SortableTh label="Created" sortKey="created" activeKey={taskSortKey} dir={taskSortDir} onSort={handleTaskSort} />
@@ -1777,7 +1777,8 @@ export function WorkloadView({
                           <td className="hidden md:table-cell px-3 py-2 text-[#486581]">{formatTaskTypeLabel(task)}</td>
                           <td className="px-3 py-2">
                             <span
-                              className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${taskStatusBadgeClass(effectiveStatus)}`}
+                              className={`inline-flex max-w-[150px] sm:max-w-[220px] truncate rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${taskStatusBadgeClass(effectiveStatus)}`}
+                              title={displayStatus}
                             >
                               {displayStatus}
                             </span>
@@ -1865,8 +1866,8 @@ export function WorkloadView({
                 </div>
                 <span className="text-xs text-[#627D98]">{teamKpis.activeStaff} staff</span>
               </div>
-              <div className="max-h-[300px] overflow-auto">
-                <table className="w-full min-w-[520px] md:min-w-[600px] text-sm">
+              <div className="max-h-[300px] overflow-x-auto overflow-y-auto">
+                <table className="w-full min-w-[480px] md:min-w-[600px] text-sm">
                   <thead className="bg-[#F8FAFC] text-[#486581] sticky top-0 z-10">
                     <tr>
                       <th className="px-3 py-2 text-left font-medium">Staff</th>

@@ -610,18 +610,18 @@ export function KanbanView({
             </button>
           </div>
 
-          <div className="inline-flex rounded-lg border border-[#D9E1EA] bg-white p-0.5 ml-auto">
+          <div className="inline-flex w-full sm:w-auto rounded-lg border border-[#D9E1EA] bg-white p-0.5 sm:ml-auto">
             <button
               type="button"
               onClick={() => setViewMode("pipeline")}
-              className={`rounded-md px-3 py-1.5 text-[11px] font-semibold transition-colors ${viewMode === "pipeline" ? "bg-[#102A43] text-white" : "text-[#486581] hover:bg-[#F5F7FA]"}`}
+              className={`flex-1 sm:flex-none rounded-md px-3 py-1.5 text-[11px] font-semibold transition-colors ${viewMode === "pipeline" ? "bg-[#102A43] text-white" : "text-[#486581] hover:bg-[#F5F7FA]"}`}
             >
               Pipeline
             </button>
             <button
               type="button"
               onClick={() => setViewMode("list")}
-              className={`rounded-md px-3 py-1.5 text-[11px] font-semibold transition-colors ${viewMode === "list" ? "bg-[#102A43] text-white" : "text-[#486581] hover:bg-[#F5F7FA]"}`}
+              className={`flex-1 sm:flex-none rounded-md px-3 py-1.5 text-[11px] font-semibold transition-colors ${viewMode === "list" ? "bg-[#102A43] text-white" : "text-[#486581] hover:bg-[#F5F7FA]"}`}
             >
               List
             </button>

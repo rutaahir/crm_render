@@ -869,19 +869,19 @@ export function KanbanBoard({
   );
 
   const renderListView = () => (
-    <div className="overflow-hidden rounded-[12px] border border-[#D9E1EA] bg-white">
-      <div className="max-h-[64vh] min-h-[420px] overflow-auto custom-scrollbar">
-        <table className="w-full min-w-[980px] table-auto border-collapse">
+    <div className="rounded-[12px] border border-[#D9E1EA] bg-white overflow-hidden">
+      <div className="max-h-[64vh] min-h-[280px] sm:min-h-[420px] overflow-x-auto overflow-y-auto custom-scrollbar">
+        <table className="w-full min-w-[720px] sm:min-w-[980px] table-auto border-collapse">
           <thead className="sticky top-0 z-10 bg-[#F8FAFC]">
             <tr className="border-b border-[#D9E1EA]">
               <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Case ID</th>
               <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Customer</th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Service</th>
+              <th className="hidden sm:table-cell px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Service</th>
               <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Stage</th>
               <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Next Action</th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Assigned</th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Payment</th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-[#627D98]">SLA</th>
+              <th className="hidden md:table-cell px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Assigned</th>
+              <th className="hidden md:table-cell px-3 py-2 text-left text-xs font-semibold text-[#627D98]">Payment</th>
+              <th className="hidden lg:table-cell px-3 py-2 text-left text-xs font-semibold text-[#627D98]">SLA</th>
               <th className="px-3 py-2 text-right text-xs font-semibold text-[#627D98]">Action</th>
             </tr>
           </thead>
@@ -906,17 +906,17 @@ export function KanbanBoard({
                         {item.isExpress ? <ExpressBadge compact /> : null}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-sm text-[#334E68]">{item.customer}</td>
-                    <td className="px-3 py-2 text-xs text-[#486581]">{item.serviceType}</td>
+                    <td className="px-3 py-2 text-sm text-[#334E68] max-w-[120px] truncate">{item.customer}</td>
+                    <td className="hidden sm:table-cell px-3 py-2 text-xs text-[#486581]">{item.serviceType}</td>
                     <td className="px-3 py-2 text-xs">
-                      <span className={`inline-flex rounded-full border px-2 py-0.5 font-semibold ${getStageBadgeClass(item.stage)}`}>
+                      <span className={`inline-flex max-w-[140px] truncate rounded-full border px-2 py-0.5 font-semibold ${getStageBadgeClass(item.stage)}`}>
                         {stageLabel}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-xs text-[#486581]">{item.nextAction || "-"}</td>
-                    <td className="px-3 py-2 text-xs text-[#486581]">{item.assignedTo || "Unassigned"}</td>
-                    <td className="px-3 py-2 text-xs text-[#486581]">{item.paymentStatus}</td>
-                    <td className={`px-3 py-2 text-xs font-semibold ${item.slaBreached ? "text-[#B42318]" : "text-[#006F57]"}`}>
+                    <td className="px-3 py-2 text-xs text-[#486581] max-w-[160px]">{item.nextAction || "-"}</td>
+                    <td className="hidden md:table-cell px-3 py-2 text-xs text-[#486581]">{item.assignedTo || "Unassigned"}</td>
+                    <td className="hidden md:table-cell px-3 py-2 text-xs text-[#486581]">{item.paymentStatus}</td>
+                    <td className={`hidden lg:table-cell px-3 py-2 text-xs font-semibold ${item.slaBreached ? "text-[#B42318]" : "text-[#006F57]"}`}>
                       {item.slaTimer}
                     </td>
                     <td className="px-3 py-2 text-right">

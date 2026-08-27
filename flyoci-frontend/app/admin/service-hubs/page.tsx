@@ -209,23 +209,23 @@ export default function AdminServiceHubsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <p className="text-sm text-[#627D98]">
           Drag countries to reorder. Open a country to add services from your catalog and set local
           fees — that fills <code className="text-xs">/service/…</code> pages.
         </p>
-        <div className="flex items-center gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#D9E1EA] bg-white px-3 py-2 text-sm font-medium text-[#486581] hover:bg-[#F0F4F8]"
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#D9E1EA] bg-white px-3 py-2 text-sm font-medium text-[#486581] hover:bg-[#F0F4F8] sm:w-auto"
           >
             <RefreshCw className="h-4 w-4" />
             Refresh
           </button>
           <Link
             href="/admin/service-hubs/new"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#009877] px-3 py-2 text-sm font-semibold text-white hover:bg-[#007a5f]"
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#009877] px-3 py-2 text-sm font-semibold text-white hover:bg-[#007a5f] sm:w-auto"
           >
             <Plus className="h-4 w-4" />
             Add country
@@ -233,7 +233,7 @@ export default function AdminServiceHubsPage() {
         </div>
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-[#E1E7EF] bg-white">
+      <div className="overflow-x-auto rounded-xl border border-[#E1E7EF] bg-white">
         {loading ? (
           <div className="p-8 text-center text-sm text-[#829AB1]">Loading…</div>
         ) : rows.length === 0 ? (
@@ -241,7 +241,7 @@ export default function AdminServiceHubsPage() {
         ) : (
           <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
             <SortableContext items={rows.map((row) => row.id)} strategy={verticalListSortingStrategy}>
-              <table className="min-w-full text-left text-sm">
+              <table className="w-full min-w-[560px] text-left text-sm">
                 <thead className="bg-[#F8FAFC] text-[11px] uppercase tracking-wide text-[#829AB1]">
                   <tr>
                     <th className="px-3 py-3 font-semibold"> </th>

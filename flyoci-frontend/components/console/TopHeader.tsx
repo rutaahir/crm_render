@@ -469,10 +469,12 @@ export function TopHeader({
         onClose={() => setShowChangePassword(false)}
       />
 
-      {/* Mobile / tablet actions — scroll row until lg */}
+      {/* Mobile / tablet actions — 2×2 (or 2×N) grid so buttons aren’t a cramped scroll strip */}
       {hasActions ? (
-        <div className="lg:hidden flex items-center gap-2 px-3 pb-2.5 overflow-x-auto scrollbar-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">{chrome?.actions}</div>
+        <div className="lg:hidden w-full px-3 pb-2.5">
+          <div className="grid grid-cols-2 gap-2 [&>button]:w-full [&>button]:justify-center [&>a]:w-full [&>a]:justify-center [&>span]:w-full [&>span]:justify-center [&>span]:inline-flex">
+            {chrome?.actions}
+          </div>
         </div>
       ) : null}
     </header>

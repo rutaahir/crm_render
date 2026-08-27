@@ -225,24 +225,6 @@ export default function AdminServicesPanel() {
 
   return (
     <div className="w-full space-y-2 font-body">
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        <button
-          type="button"
-          onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#102A43] hover:bg-[#F5F7FA]"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh
-        </button>
-        <button
-          type="button"
-          onClick={() => router.push("/admin/services/new")}
-          className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#009877] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#007B61]"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          New service
-        </button>
-      </div>
       <div className="overflow-hidden rounded-[10px] border border-[#D9E1EA] bg-white">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[980px] text-sm">

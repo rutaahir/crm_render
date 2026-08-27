@@ -1679,6 +1679,9 @@ export default function AdminNewServicePage() {
               </div>
             </div>
           ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5EAF0] bg-[#F8FAFC] px-4 py-3 lg:px-5">
           <button
             type="button"
             onClick={() => router.push("/admin/services")}
@@ -1686,7 +1689,7 @@ export default function AdminNewServicePage() {
           >
             Cancel
           </button>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {sectionIndex > 0 ? (
               <button
                 type="button"

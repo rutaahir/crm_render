@@ -98,14 +98,15 @@ function DocumentStatus({ icon, label, uploaded }: { icon: React.ReactNode; labe
   return (
     <span
       title={`${label} ${uploaded ? "uploaded" : "missing"}`}
-      className={`inline-flex h-7 w-7 items-center justify-center rounded-[8px] border ${
+      className={`inline-flex w-full items-center justify-center gap-1.5 rounded-[8px] border px-2 py-1.5 text-[11px] font-semibold ${
         uploaded ? "border-[#009877]/30 bg-[#009877]/10 text-[#009877]" : "border-[#D9E1EA] bg-[#F5F7FA] text-[#9AA5B1]"
       }`}
     >
-      <span className="relative inline-flex items-center justify-center">
+      <span className="relative inline-flex items-center justify-center shrink-0">
         {icon}
         {uploaded ? <CheckCircle2 className="absolute -right-1.5 -bottom-1.5 h-3.5 w-3.5 rounded-full bg-white text-[#009877]" /> : null}
       </span>
+      <span className="truncate">{label}</span>
     </span>
   );
 }
@@ -123,7 +124,7 @@ function ActionButton({
   variant?: "neutral" | "primary" | "danger";
   onClick?: () => void;
 }) {
-  const base = "inline-flex items-center gap-1.5 rounded-[10px] border px-3 py-2 text-xs font-semibold transition-colors";
+  const base = "inline-flex w-full items-center justify-center gap-1.5 rounded-[10px] border px-3 py-2 text-xs font-semibold transition-colors";
   const variantClass =
     variant === "primary"
       ? "border-[#009877]/35 bg-[#009877]/12 text-[#006F57] hover:bg-[#009877]/18"
@@ -135,7 +136,7 @@ function ActionButton({
     return (
       <Link href={href} className={`${base} ${variantClass}`}>
         {icon}
-        <span className="hidden sm:inline">{label}</span>
+        <span>{label}</span>
       </Link>
     );
   }
@@ -143,7 +144,7 @@ function ActionButton({
   return (
     <button type="button" onClick={onClick} className={`${base} ${variantClass}`}>
       {icon}
-      <span className="hidden sm:inline">{label}</span>
+      <span>{label}</span>
     </button>
   );
 }
@@ -742,7 +743,7 @@ export default function EasyFlyBookingsPage() {
                   <BookingTag label={booking.scheduleChange === "none" ? "No schedule change" : booking.scheduleChange === "minor" ? "Minor change" : "Major change"} tone={scheduleTone(booking.scheduleChange)} />
                 </div>
 
-                <div className="mt-4 flex flex-wrap gap-2">
+                <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
                   <ActionButton href={`/admin/easyfly/${booking.id}`} label="View" icon={<Eye className="h-4 w-4" />} />
                   {canEdit ? (
                     <ActionButton href={`/admin/easyfly/${booking.id}`} label="Edit" icon={<Pencil className="h-4 w-4" />} variant="primary" />
@@ -757,7 +758,7 @@ export default function EasyFlyBookingsPage() {
                   ) : null}
                 </div>
 
-                <div className="mt-4 flex flex-wrap items-center gap-1.5">
+                <div className="mt-3 grid grid-cols-3 gap-1.5">
                   <DocumentStatus icon={<FileText className="h-3.5 w-3.5" />} label="Invoice" uploaded={booking.docs.invoice} />
                   <DocumentStatus icon={<BadgeCheck className="h-3.5 w-3.5" />} label="ATOL" uploaded={booking.docs.atol} />
                   <DocumentStatus icon={<IdCard className="h-3.5 w-3.5" />} label="Passport" uploaded={booking.docs.passport} />

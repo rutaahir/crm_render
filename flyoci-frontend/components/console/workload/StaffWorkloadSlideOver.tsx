@@ -323,7 +323,7 @@ export function StaffWorkloadSlideOver({
             </button>
           </div>
 
-          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="mt-3 grid grid-cols-2 gap-2">
             {kpiTabs.map((kpi) => {
               const active = listFilter === kpi.key;
               return (

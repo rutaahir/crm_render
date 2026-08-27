@@ -562,7 +562,7 @@ export default function AlertsPage() {
         key={alert.id}
         ref={isFocused ? focusCardRef : undefined}
         whileHover={{ y: matched ? -2 : 0 }}
-        className={`rounded-[12px] border p-4 flex items-center justify-between gap-3 shadow-sm transition ${
+        className={`rounded-[12px] border p-4 flex flex-col gap-3 shadow-sm transition sm:flex-row sm:items-start sm:justify-between ${
           isFocused
             ? "bg-[#F3FBF8] border-[#009877] ring-2 ring-[#009877]/25"
             : matched
@@ -570,7 +570,7 @@ export default function AlertsPage() {
               : "bg-[#F8FAFC] border-[#E5EAF0] opacity-55"
         }`}
       >
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 mb-1">
             <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${severityPillClass(severity)}`}>
               {severityLabel(severity)}
@@ -614,11 +614,11 @@ export default function AlertsPage() {
             {alert.alert_type_label || getAlertTypeLabel(alert.alert_type)}
           </p>
         </div>
-        <div className="flex flex-col gap-2 shrink-0 sm:flex-row">
+        <div className="grid grid-cols-2 gap-2 shrink-0 w-full sm:w-auto sm:flex sm:flex-row sm:flex-wrap">
           {isFocused && focusedApplicationId ? (
             <button
               type="button"
-              className="text-xs px-3 py-1 rounded-full bg-white text-[#006F57] border border-[#009877]/40 font-semibold"
+              className="col-span-2 sm:col-span-1 w-full sm:w-auto text-xs px-3 py-2 rounded-full bg-white text-[#006F57] border border-[#009877]/40 font-semibold"
               onClick={openFocusedCase}
             >
               Open case
@@ -626,7 +626,7 @@ export default function AlertsPage() {
           ) : null}
           <motion.button
             whileTap={{ scale: 0.97 }}
-            className="text-xs px-3 py-1 rounded-full bg-[#F5F7FA] text-[#334E68] border-[0.5px] border-[#D9E1EA] disabled:opacity-60"
+            className="w-full sm:w-auto text-xs px-3 py-2 rounded-full bg-[#F5F7FA] text-[#334E68] border-[0.5px] border-[#D9E1EA] disabled:opacity-60"
             onClick={() => void handleAlertStatusUpdate(alert, "dismissed")}
             disabled={updatingAlertId === alert.id || alert.status === "dismissed"}
           >
@@ -634,7 +634,7 @@ export default function AlertsPage() {
           </motion.button>
           <motion.button
             whileTap={{ scale: 0.97 }}
-            className="text-xs px-3 py-1 rounded-full bg-[#009877] text-white hover:bg-[#007B61] disabled:opacity-60"
+            className="w-full sm:w-auto text-xs px-3 py-2 rounded-full bg-[#009877] text-white hover:bg-[#007B61] disabled:opacity-60"
             onClick={() => void handleAlertStatusUpdate(alert, "acknowledged")}
             disabled={updatingAlertId === alert.id || alert.status === "acknowledged"}
           >
