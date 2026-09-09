@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import Link from "next/link";
-import { ArrowRight, CheckCircle2, ChevronDown, Clock3, CreditCard, Eye, HelpCircle, MessageSquare, RefreshCcw, Star, Upload, X } from "lucide-react";
+import { ArrowRight, Check, CheckCircle2, ChevronDown, Clock3, CreditCard, Download, Eye, FileText, HelpCircle, MessageSquare, RefreshCcw, Star, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { PageLoader } from "@/components/ui/PageLoader";
 import { ConsentCheckboxes } from "@/components/ConsentCheckboxes";
@@ -4201,14 +4201,86 @@ if (needsQuestionnaire) {
     }
   };
 
+function parseCaseSummaryNotes(rawNotes?: string | null) {
+  if (!rawNotes || !rawNotes.trim()) {
+    return {
+      applicant: null,
+      checklist: [] as { label: string; passed: boolean }[],
+      decisionNote: null,
+      raw: "",
+    };
+  }
+
+  const parts = rawNotes.split("|").map((p) => p.trim()).filter(Boolean);
+  let applicant: string | null = null;
+  const checklist: { label: string; passed: boolean }[] = [];
+  const otherNotes: string[] = [];
+
+  for (const part of parts) {
+    if (part.toLowerCase().startsWith("applicant:")) {
+      applicant = part.replace(/^applicant:\s*/i, "").trim();
+    } else if (part.toLowerCase().startsWith("checklist:")) {
+      const itemsStr = part.replace(/^checklist:\s*/i, "").trim();
+      const items = itemsStr.split(",").map((i) => i.trim()).filter(Boolean);
+      for (const item of items) {
+        const [k, v] = item.split(":");
+        const label = k
+          .replace(/_/g, " ")
+          .replace(/\b\w/g, (c) => c.toUpperCase());
+        const passed = v ? v.toLowerCase().trim() === "yes" || v.toLowerCase().trim() === "true" : true;
+        checklist.push({ label, passed });
+      }
+    } else {
+      otherNotes.push(part);
+    }
+  }
+
+  return {
+    applicant,
+    checklist,
+    decisionNote: otherNotes.length > 0 ? otherNotes.join(" • ") : null,
+    raw: rawNotes,
+  };
+}
+
+function formatCaseSummaryDate(val?: string | null): string {
+  if (!val || val === "N/A" || !val.trim()) return "—";
+  try {
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return val;
+    return d.toLocaleDateString("en-GB", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+  } catch {
+    return val;
+  }
+}
+
+function formatCaseSummaryStatus(status?: string | null) {
+  const s = (status || "").toLowerCase().trim();
+  if (s === "closed" || s === "completed") {
+    return { label: "Completed / Closed", color: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+  }
+  if (s === "approved") {
+    return { label: "Approved", color: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+  }
+  if (s === "processing" || s === "in_progress") {
+    return { label: "Processing", color: "bg-blue-50 text-blue-700 border-blue-200" };
+  }
+  return { label: status || "Completed", color: "bg-slate-100 text-slate-700 border-slate-200" };
+}
+
   const openPrintableSummary = async () => {
     const app = applicationRecord;
+    const parsedNotes = parseCaseSummaryNotes(app?.notes);
     const referenceLine = app?.reference_number || referenceNumber || "N/A";
     const serviceLine = app?.service_name || app?.service_type || selectedService || "N/A";
-    const statusLine = app?.current_stage || app?.application_status || "Completed";
-    const submissionLine = app?.submission_date || app?.approval_date || app?.completion_date || "N/A";
-    const decisionLine = app?.approval_date || app?.completion_date || "N/A";
-    const notesLine = app?.notes || "No decision reference recorded.";
+    const statusObj = formatCaseSummaryStatus(app?.current_stage || app?.application_status);
+    const submissionLine = formatCaseSummaryDate(app?.submission_date || app?.approval_date || app?.completion_date);
+    const decisionLine = formatCaseSummaryDate(app?.approval_date || app?.completion_date);
+    const applicantLine = parsedNotes.applicant || "";
     const safeReference = String(referenceLine)
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, "-")
@@ -4225,68 +4297,104 @@ if (needsQuestionnaire) {
       printFrame.style.border = "0";
       document.body.appendChild(printFrame);
 
+      const checklistHtml = parsedNotes.checklist.length > 0
+        ? `
+          <div style="margin-top: 24px; padding: 18px; border: 1px solid #d1fae5; background: #f0fdf4; border-radius: 14px;">
+            <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: #065f46; margin-bottom: 12px;">Verified Audit Checklist</div>
+            <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px;">
+              ${parsedNotes.checklist.map(item => `
+                <div style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #1e293b; background: #fff; padding: 8px 12px; border-radius: 8px; border: 1px solid #e2e8f0;">
+                  <span style="color: #10b981; font-weight: bold;">✓</span>
+                  <span>${item.label}</span>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `
+        : "";
+
+      const decisionNoteHtml = parsedNotes.decisionNote
+        ? `
+          <div style="margin-top: 18px; padding: 14px 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; font-size: 13px; color: #334155;">
+            <strong style="color: #0f172a;">Decision Note:</strong> ${parsedNotes.decisionNote}
+          </div>
+        `
+        : "";
+
       const printHtml = `
       <!doctype html>
       <html>
         <head>
           <meta charset="utf-8" />
-          <title>FlyOCI Case Summary</title>
+          <title>FlyOCI Case Summary - ${referenceLine}</title>
           <style>
             body {
-              font-family: Arial, Helvetica, sans-serif;
+              font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
               margin: 0;
               padding: 32px;
-              color: #123;
-              background: #f5f8fc;
+              color: #0f172a;
+              background: #f8fafc;
             }
             .sheet {
-              max-width: 860px;
+              max-width: 800px;
               margin: 0 auto;
               background: #fff;
-              border: 1px solid #dbe8f7;
+              border: 1px solid #e2e8f0;
               border-radius: 20px;
-              padding: 28px;
-              box-shadow: 0 20px 50px rgba(18, 47, 89, 0.08);
+              padding: 32px;
+              box-shadow: 0 20px 40px rgba(15, 23, 42, 0.06);
+            }
+            .header {
+              display: flex;
+              justify-content: space-between;
+              align-items: flex-start;
+              border-bottom: 1px solid #f1f5f9;
+              padding-bottom: 20px;
             }
             h1 {
-              margin: 0 0 8px;
-              font-size: 30px;
-              color: #0f4aa6;
+              margin: 0 0 6px;
+              font-size: 26px;
+              color: #0284c7;
+              letter-spacing: -0.02em;
             }
-            p {
-              margin: 0 0 10px;
-              line-height: 1.5;
+            .subtitle {
+              margin: 0;
+              font-size: 13px;
+              color: #64748b;
             }
             .meta {
-              margin-top: 18px;
+              margin-top: 24px;
               display: grid;
               grid-template-columns: repeat(2, minmax(0, 1fr));
               gap: 14px;
             }
             .box {
-              border: 1px solid #dbe8f7;
-              border-radius: 14px;
+              border: 1px solid #f1f5f9;
+              border-radius: 12px;
               padding: 14px;
-              background: #f9fbff;
+              background: #f8fafc;
             }
             .label {
               display: block;
-              font-size: 12px;
+              font-size: 11px;
               font-weight: 700;
               text-transform: uppercase;
-              letter-spacing: 0.08em;
-              color: #5d7089;
-              margin-bottom: 6px;
+              letter-spacing: 0.06em;
+              color: #64748b;
+              margin-bottom: 4px;
             }
             .value {
-              font-size: 15px;
+              font-size: 14px;
               font-weight: 600;
-              color: #1f3558;
+              color: #0f172a;
             }
             .footer {
-              margin-top: 22px;
+              margin-top: 28px;
+              border-top: 1px solid #f1f5f9;
+              padding-top: 16px;
               font-size: 12px;
-              color: #6b7f99;
+              color: #94a3b8;
+              text-align: center;
             }
             @media print {
               body {
@@ -4298,22 +4406,35 @@ if (needsQuestionnaire) {
                 box-shadow: none;
                 border-radius: 0;
                 max-width: none;
+                padding: 16px;
               }
             }
           </style>
         </head>
         <body>
           <div class="sheet">
-            <h1>FlyOCI Case Summary</h1>
-            <p>Your completed case record is shown below. Use your browser print dialog to save this as a PDF.</p>
+            <div class="header">
+              <div>
+                <h1>FlyOCI Case Summary</h1>
+                <p class="subtitle">Official case completion record & audit certificate</p>
+              </div>
+              <div style="text-align: right; font-size: 12px; color: #64748b;">
+                <div>Generated: ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}</div>
+              </div>
+            </div>
+
             <div class="meta">
               <div class="box"><span class="label">Reference</span><span class="value">${referenceLine}</span></div>
               <div class="box"><span class="label">Service</span><span class="value">${serviceLine}</span></div>
-              <div class="box"><span class="label">Status</span><span class="value">${statusLine}</span></div>
-              <div class="box"><span class="label">Submission / Finalized Date</span><span class="value">${submissionLine}</span></div>
+              <div class="box"><span class="label">Status</span><span class="value">${statusObj.label}</span></div>
+              ${applicantLine ? `<div class="box"><span class="label">Applicant</span><span class="value" style="text-transform: capitalize;">${applicantLine}</span></div>` : ""}
+              <div class="box"><span class="label">Finalized Date</span><span class="value">${submissionLine}</span></div>
               <div class="box"><span class="label">Decision Date</span><span class="value">${decisionLine}</span></div>
-              <div class="box"><span class="label">Decision Reference</span><span class="value">${notesLine}</span></div>
             </div>
+
+            ${checklistHtml}
+            ${decisionNoteHtml}
+
             <p class="footer">FlyOCI is an independent private service provider.</p>
           </div>
           <script>
@@ -4360,44 +4481,96 @@ if (needsQuestionnaire) {
       let y = 56;
       doc.setFont("helvetica", "bold");
       doc.setFontSize(22);
+      doc.setTextColor(2, 132, 199);
       doc.text("FlyOCI Case Summary", 48, y);
-      y += 26;
+      y += 22;
 
       doc.setFont("helvetica", "normal");
       doc.setFontSize(10);
-      doc.setTextColor(93, 112, 137);
-      doc.text(`Generated on ${new Date().toLocaleString()}`, 48, y);
-      y += 26;
+      doc.setTextColor(100, 116, 139);
+      doc.text(`Official case record • Generated on ${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}`, 48, y);
+      y += 28;
 
       const rows: Array<[string, string]> = [
         ["Reference", String(referenceLine)],
         ["Service", String(serviceLine)],
-        ["Status", String(statusLine)],
-        ["Submission / Finalized Date", String(submissionLine)],
-        ["Decision Date", String(decisionLine)],
-        ["Decision Reference", String(notesLine)],
+        ["Status", String(statusObj.label)],
       ];
 
-      doc.setTextColor(31, 53, 88);
-      doc.setFontSize(12);
+      if (applicantLine) {
+        rows.push(["Applicant", String(applicantLine).replace(/\b\w/g, c => c.toUpperCase())]);
+      }
+
+      rows.push(
+        ["Finalized Date", String(submissionLine)],
+        ["Decision Date", String(decisionLine)],
+      );
+
+      doc.setTextColor(15, 23, 42);
+      doc.setFontSize(11);
 
       rows.forEach(([label, value]) => {
-        if (y > 760) {
+        if (y > 740) {
           doc.addPage();
           y = 56;
         }
 
         doc.setFont("helvetica", "bold");
+        doc.setTextColor(100, 116, 139);
         doc.text(`${label}:`, 48, y);
         doc.setFont("helvetica", "normal");
-        const wrapped = doc.splitTextToSize(value || "N/A", 380);
-        doc.text(wrapped, 220, y);
-        y += Math.max(22, wrapped.length * 14);
+        doc.setTextColor(15, 23, 42);
+        const wrapped = doc.splitTextToSize(value || "—", 360);
+        doc.text(wrapped, 180, y);
+        y += Math.max(20, wrapped.length * 14);
       });
 
+      if (parsedNotes.checklist.length > 0) {
+        y += 12;
+        if (y > 720) {
+          doc.addPage();
+          y = 56;
+        }
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(12);
+        doc.setTextColor(6, 95, 70);
+        doc.text("Verified Audit Checklist", 48, y);
+        y += 18;
+
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10);
+        doc.setTextColor(30, 41, 59);
+
+        parsedNotes.checklist.forEach((item) => {
+          if (y > 740) {
+            doc.addPage();
+            y = 56;
+          }
+          doc.text(`[✓]  ${item.label}`, 60, y);
+          y += 16;
+        });
+      }
+
+      if (parsedNotes.decisionNote) {
+        y += 12;
+        if (y > 740) {
+          doc.addPage();
+          y = 56;
+        }
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(10);
+        doc.setTextColor(100, 116, 139);
+        doc.text("Decision Note:", 48, y);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(15, 23, 42);
+        const wrappedNote = doc.splitTextToSize(parsedNotes.decisionNote, 360);
+        doc.text(wrappedNote, 180, y);
+        y += Math.max(20, wrappedNote.length * 14);
+      }
+
       doc.setFont("helvetica", "normal");
-      doc.setFontSize(10);
-      doc.setTextColor(107, 127, 153);
+      doc.setFontSize(9);
+      doc.setTextColor(148, 163, 184);
       doc.text("FlyOCI is an independent private service provider.", 48, 800);
 
       doc.save(`flyoci-case-summary-${safeReference}.pdf`);
@@ -6985,19 +7158,73 @@ if (needsQuestionnaire) {
 
             return (
               <>
-                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5">
-                  <h3 className="text-2xl font-heading font-bold text-emerald-800">Your application is complete</h3>
-                  {hasOptionalDetails ? (
-                    <div className="mt-3 space-y-1 text-sm text-emerald-900">
-                      {hasReference ? <p><span className="font-semibold">Reference:</span> {applicationRecord?.reference_number}</p> : null}
-                      {hasService ? <p><span className="font-semibold">Service:</span> {applicationRecord?.service_name || applicationRecord?.service_type}</p> : null}
-                      {hasDecisionDate ? <p><span className="font-semibold">Decision received:</span> {new Date(decisionDate).toLocaleDateString()}</p> : null}
-                      {hasDecisionRef ? <p><span className="font-semibold">Decision reference:</span> {applicationRecord?.notes}</p> : null}
+                {(() => {
+                  const notesParsed = parseCaseSummaryNotes(applicationRecord?.notes);
+                  return (
+                    <div className="rounded-2xl border border-emerald-200/90 bg-gradient-to-br from-emerald-50/90 via-emerald-50/50 to-white p-6 shadow-xs">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-xs">
+                          <CheckCircle2 className="h-6 w-6" />
+                        </div>
+                        <div>
+                          <h3 className="text-xl font-heading font-bold text-emerald-950">Your application is complete</h3>
+                          <p className="text-xs text-emerald-800">Your application has been finalized by FlyOCI and the decision is recorded.</p>
+                        </div>
+                      </div>
+
+                      {hasOptionalDetails ? (
+                        <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4 rounded-xl border border-emerald-200/60 bg-white/80 p-4 shadow-xs">
+                          {hasReference ? (
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Reference</p>
+                              <p className="mt-0.5 text-sm font-bold text-slate-900">{applicationRecord?.reference_number}</p>
+                            </div>
+                          ) : null}
+                          {hasService ? (
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Service</p>
+                              <p className="mt-0.5 text-sm font-semibold text-slate-900">{applicationRecord?.service_name || applicationRecord?.service_type}</p>
+                            </div>
+                          ) : null}
+                          {notesParsed.applicant ? (
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Applicant</p>
+                              <p className="mt-0.5 text-sm font-semibold capitalize text-slate-900">{notesParsed.applicant}</p>
+                            </div>
+                          ) : null}
+                          {hasDecisionDate ? (
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Decision date</p>
+                              <p className="mt-0.5 text-sm font-semibold text-slate-900">{formatCaseSummaryDate(decisionDate)}</p>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <p className="mt-3 text-sm text-emerald-900">Congratulations - your case has been successfully completed.</p>
+                      )}
+
+                      {notesParsed.checklist.length > 0 ? (
+                        <div className="mt-4">
+                          <p className="text-xs font-semibold text-emerald-950 mb-2">Verified Audit Checklist</p>
+                          <div className="flex flex-wrap gap-2">
+                            {notesParsed.checklist.map((item, idx) => (
+                              <span key={idx} className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-medium text-emerald-900 shadow-xs">
+                                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                                {item.label}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {notesParsed.decisionNote ? (
+                        <p className="mt-3 text-xs text-emerald-800 font-medium">
+                          <span className="font-semibold text-emerald-950">Decision note:</span> {notesParsed.decisionNote}
+                        </p>
+                      ) : null}
                     </div>
-                  ) : (
-                    <p className="mt-3 text-sm text-emerald-900">Congratulations - your case has been successfully completed.</p>
-                  )}
-                </div>
+                  );
+                })()}
 
                 {selectedService === "passport-renewal" && (
                   <div className="mt-4 rounded-2xl border border-blue-200 bg-blue-50 p-5">
@@ -7295,64 +7522,141 @@ if (needsQuestionnaire) {
 
           {caseSummaryOpen ? (
             <div
-              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 px-4 py-6 backdrop-blur-sm"
+              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 sm:p-6 backdrop-blur-sm animate-in fade-in duration-200"
               onClick={() => setCaseSummaryOpen(false)}
-              role="presentation"
+              role="dialog"
+              aria-modal="true"
             >
               <div
-                className="w-full max-w-2xl rounded-[28px] border border-slate-200 bg-white p-5 shadow-[0_30px_90px_rgba(15,23,42,0.22)]"
+                className="relative w-full max-w-2xl overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-2xl transition-all"
                 onClick={(event) => event.stopPropagation()}
               >
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <p className="text-sm font-semibold text-primary">Case summary</p>
-                    <p className="mt-1 text-xs text-textMuted">Review the final details, then print or save to PDF.</p>
+                {/* Modal Header */}
+                <div className="flex items-center justify-between border-b border-slate-100 bg-gradient-to-r from-slate-50 to-white px-6 py-5">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                      <FileText className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-bold text-slate-900 font-heading">Application Case Summary</h3>
+                      <p className="text-xs text-slate-500">Official completion record and audit verification</p>
+                    </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => setCaseSummaryOpen(false)}
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-slate-200 text-slate-500 transition hover:bg-slate-50 hover:text-slate-700"
-                    aria-label="Close case summary"
+                    className="rounded-full p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                    aria-label="Close"
                   >
-                    <X className="h-4 w-4" />
+                    <X className="h-5 w-5" />
                   </button>
                 </div>
 
-                <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-500">Reference</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-800">{applicationRecord?.reference_number || referenceNumber || "N/A"}</p>
-                    </div>
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-500">Service</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-800">{applicationRecord?.service_name || applicationRecord?.service_type || selectedService || "N/A"}</p>
-                    </div>
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-500">Status</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-800">{applicationRecord?.current_stage || applicationRecord?.application_status || "Completed"}</p>
-                    </div>
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-500">Finalized date</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-800">{applicationRecord?.submission_date || applicationRecord?.approval_date || applicationRecord?.completion_date || "N/A"}</p>
-                    </div>
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-500">Decision date</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-800">{applicationRecord?.approval_date || applicationRecord?.completion_date || "N/A"}</p>
-                    </div>
-                    <div>
-                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-slate-500">Decision reference</p>
-                      <p className="mt-1 text-sm font-semibold text-slate-800">{applicationRecord?.notes || "No decision reference recorded."}</p>
-                    </div>
-                  </div>
+                {/* Modal Body */}
+                <div className="max-h-[75vh] overflow-y-auto px-6 py-6 space-y-5">
+                  {(() => {
+                    const notesParsed = parseCaseSummaryNotes(applicationRecord?.notes);
+                    const statusObj = formatCaseSummaryStatus(applicationRecord?.current_stage || applicationRecord?.application_status);
+                    const finalized = formatCaseSummaryDate(applicationRecord?.submission_date || applicationRecord?.approval_date || applicationRecord?.completion_date);
+                    const decision = formatCaseSummaryDate(applicationRecord?.approval_date || applicationRecord?.completion_date);
+
+                    return (
+                      <>
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Reference</p>
+                            <p className="mt-1 text-sm font-bold text-slate-900 tracking-tight">
+                              {applicationRecord?.reference_number || referenceNumber || "N/A"}
+                            </p>
+                          </div>
+
+                          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Service</p>
+                            <p className="mt-1 text-sm font-semibold text-slate-800">
+                              {applicationRecord?.service_name || applicationRecord?.service_type || selectedService || "N/A"}
+                            </p>
+                          </div>
+
+                          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Status</p>
+                            <div className="mt-1">
+                              <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${statusObj.color}`}>
+                                {statusObj.label}
+                              </span>
+                            </div>
+                          </div>
+
+                          {notesParsed.applicant ? (
+                            <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Applicant</p>
+                              <p className="mt-1 text-sm font-semibold capitalize text-slate-800">
+                                {notesParsed.applicant}
+                              </p>
+                            </div>
+                          ) : null}
+
+                          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Finalized Date</p>
+                            <p className="mt-1 text-sm font-semibold text-slate-800">{finalized}</p>
+                          </div>
+
+                          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Decision Date</p>
+                            <p className="mt-1 text-sm font-semibold text-slate-800">{decision}</p>
+                          </div>
+                        </div>
+
+                        {/* Verified Checklist Section */}
+                        {notesParsed.checklist.length > 0 ? (
+                          <div className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4">
+                            <p className="text-xs font-bold uppercase tracking-wider text-emerald-800">
+                              Verified Audit Checklist
+                            </p>
+                            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                              {notesParsed.checklist.map((item, idx) => (
+                                <div
+                                  key={idx}
+                                  className="flex items-center gap-2 rounded-xl border border-emerald-200/60 bg-white px-3 py-2 text-xs font-medium text-slate-800 shadow-xs"
+                                >
+                                  <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
+                                    <Check className="h-3 w-3" />
+                                  </div>
+                                  <span className="truncate">{item.label}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {/* Decision / Notes */}
+                        {notesParsed.decisionNote ? (
+                          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-4">
+                            <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Decision Reference</p>
+                            <p className="mt-1.5 text-xs text-slate-700 leading-relaxed">{notesParsed.decisionNote}</p>
+                          </div>
+                        ) : null}
+                      </>
+                    );
+                  })()}
                 </div>
 
-                <div className="mt-5 flex flex-wrap gap-3">
-                  <Button type="button" onClick={() => void openPrintableSummary()} className="flex-1">
-                    Download PDF
-                  </Button>
-                  <Button variant="outline" type="button" onClick={() => setCaseSummaryOpen(false)} className="flex-1">
+                {/* Modal Footer Actions */}
+                <div className="flex flex-col-reverse sm:flex-row items-center justify-end gap-3 border-t border-slate-100 bg-slate-50/50 px-6 py-4">
+                  <Button
+                    variant="outline"
+                    type="button"
+                    onClick={() => setCaseSummaryOpen(false)}
+                    className="w-full sm:w-auto px-5"
+                  >
                     Close
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={() => void openPrintableSummary()}
+                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-6"
+                  >
+                    <Download className="h-4 w-4" />
+                    Download PDF
                   </Button>
                 </div>
               </div>

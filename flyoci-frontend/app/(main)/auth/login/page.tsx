@@ -104,6 +104,7 @@ export default function LoginPage() {
   const [info, setInfo] = useState("");
   const [captchaToken, setCaptchaToken] = useState("");
   const [captchaError, setCaptchaError] = useState("");
+  const [captchaResetKey, setCaptchaResetKey] = useState(0);
   const [resendCooldown, setResendCooldown] = useState(0);
   const otpRef = useRef("");
   const verifyingRef = useRef(false);
@@ -133,13 +134,22 @@ export default function LoginPage() {
       const raw = localStorage.getItem(LOGIN_DRAFT_KEY);
       if (!raw) return;
       const draft = JSON.parse(raw) as LoginDraft;
-      setStage(draft.stage || "email");
+      const restoredOtpRequested = Boolean(draft.otpRequested);
+      const restoredStage = draft.stage || "email";
       setAccountExists(typeof draft.accountExists === "boolean" ? draft.accountExists : null);
       setFullName(draft.fullName || "");
       setEmail(draft.email || "");
       setMobileNumber(draft.mobileNumber || "");
       setCountryOfResidence(draft.countryOfResidence || "United Kingdom");
-      setOtpRequested(Boolean(draft.otpRequested));
+      // Don't restore the OTP screen unless an OTP was already sent — otherwise we
+      // would auto-retry request-otp with an expired captcha token.
+      if ((restoredStage === "existingOtp" || restoredStage === "newOtp") && !restoredOtpRequested) {
+        setStage("email");
+        setOtpRequested(false);
+      } else {
+        setStage(restoredStage);
+        setOtpRequested(restoredOtpRequested);
+      }
     } catch {
       localStorage.removeItem(LOGIN_DRAFT_KEY);
     } finally {
@@ -197,20 +207,22 @@ export default function LoginPage() {
   const sendExistingOtp = async (tokenOverride?: string) => {
     if (!normalizedEmail) {
       setLocalError("Enter your email.");
-      return;
+      return false;
     }
     const token = (tokenOverride ?? captchaToken).trim();
     const captchaMsg = requireCaptchaToken(token);
     if (captchaMsg) {
       setCaptchaError(captchaMsg);
       setLocalError(captchaMsg);
-      return;
+      return false;
     }
     setCaptchaError("");
 
     setRequestingOtp(true);
     try {
       const response = await authService.requestLoginOtp(normalizedEmail, token);
+      setCaptchaToken("");
+      setCaptchaResetKey((key) => key + 1);
       setOtpRequested(true);
       setResendCooldown(30);
       setStage("existingOtp");
@@ -219,8 +231,12 @@ export default function LoginPage() {
           ? `OTP sent. DEV OTP: ${response.otp}`
           : `OTP sent to your email. Expires in ${response.otpExpiresInMinutes} minutes.`,
       );
+      return true;
     } catch (err) {
+      setCaptchaToken("");
+      setCaptchaResetKey((key) => key + 1);
       setLocalError(err instanceof Error ? err.message : "Failed to send OTP.");
+      return false;
     } finally {
       setRequestingOtp(false);
     }
@@ -251,8 +267,11 @@ export default function LoginPage() {
       setOtpRequested(false);
       setInfo("");
       if (exists) {
-        setStage("existingOtp");
-        await sendExistingOtp(captchaToken);
+        const sent = await sendExistingOtp(captchaToken);
+        if (!sent) {
+          setStage("email");
+          setOtpRequested(false);
+        }
       } else {
         setStage("newDetails");
       }
@@ -275,15 +294,6 @@ export default function LoginPage() {
     }
     await sendExistingOtp();
   };
-
-  useEffect(() => {
-    if (!initialized) return;
-    if (stage !== "existingOtp") return;
-    if (!accountExists) return;
-    if (otpRequested || requestingOtp || !normalizedEmail) return;
-    if (!captchaToken.trim()) return;
-    void sendExistingOtp();
-  }, [initialized, stage, accountExists, otpRequested, requestingOtp, normalizedEmail, captchaToken]);
 
   const sendSignupOtp = async (tokenOverride?: string) => {
     if (!normalizedEmail || !normalizedFullName || !mobileNumber.trim() || !countryOfResidence.trim()) {
@@ -519,6 +529,7 @@ export default function LoginPage() {
                 </label>
 
                 <RecaptchaField
+                  key={`email-captcha-${captchaResetKey}`}
                   onChange={(token) => {
                     setCaptchaToken(token);
                     if (token) setCaptchaError("");
@@ -553,6 +564,15 @@ export default function LoginPage() {
                     {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend"}
                   </button>
                 </div>
+
+                <RecaptchaField
+                  key={`otp-captcha-${captchaResetKey}`}
+                  onChange={(token) => {
+                    setCaptchaToken(token);
+                    if (token) setCaptchaError("");
+                  }}
+                  error={captchaError}
+                />
 
                 <div className="space-y-3 rounded-2xl border border-[#d9e6f5] bg-[#f8fbff] px-4 py-4">
                   <p className="text-sm font-medium text-[#334E68]">Enter OTP</p>
