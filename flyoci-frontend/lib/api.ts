@@ -322,9 +322,70 @@ export type ResubmitForReviewResponse = {
 };
 
 export type CreateApplicationResponse = {
-  application_id: string;
+  application_id?: string;
   status: string;
   reference_number?: string;
+  combo_reference_number?: string;
+  application_references?: string[];
+};
+
+export type ComboPaymentResponse = {
+  reference_number: string;
+  checkout_url?: string;
+  order?: { url?: string };
+  amount_pence?: number;
+  amount_major?: string;
+  currency?: string;
+};
+
+export type ComboResult = {
+  combo_reference_number: string;
+  application_references: string[];
+  payment_confirmed?: boolean;
+};
+
+export const createComboPaymentOrder = async (
+  referenceNumber: string,
+): Promise<ComboPaymentResponse> => {
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/payments/combo/create-order/`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reference_number: referenceNumber }),
+    },
+  );
+  if (!response.ok) throw new Error(await extractErrorMessage(response));
+  const raw = await response.json();
+  return (raw?.data || raw) as ComboPaymentResponse;
+};
+
+export const verifyComboPayment = async (payload: {
+  referenceNumber: string;
+  stripeSessionId: string;
+}): Promise<ComboResult> => {
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/payments/combo/verify/`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        reference_number: payload.referenceNumber,
+        stripe_session_id: payload.stripeSessionId,
+      }),
+    },
+  );
+  if (!response.ok) throw new Error(await extractErrorMessage(response));
+  const raw = await response.json();
+  return (raw?.data || raw) as ComboResult;
+};
+
+export const getLatestUnpaidCombo = async (): Promise<ComboResult> => {
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/combo-groups/latest-unpaid/`,
+    { method: "GET" },
+  );
+  if (!response.ok) throw new Error(await extractErrorMessage(response));
+  const raw = await response.json();
+  return (raw?.data || raw) as ComboResult;
 };
 
 export type ApostillePreCheckPayload = {
@@ -642,6 +703,11 @@ export const createApplication = async (
     applyingFrom?: string;
     applicantEmailVerificationToken?: string;
     pricingCountrySlug?: string;
+    has_prior_evisa?: boolean;
+    prior_evisa_type?: string;
+    prior_evisa_start_date?: string;
+    prior_evisa_end_date?: string;
+    prior_evisa_disclosed_at?: string;
   },
 ): Promise<CreateApplicationResponse> => {
   try {
@@ -660,6 +726,12 @@ export const createApplication = async (
     if (options?.applicantEmailVerificationToken) {
       body.applicant_email_verification_token = options.applicantEmailVerificationToken;
     }
+    if (typeof options?.has_prior_evisa === "boolean") body.has_prior_evisa = options.has_prior_evisa;
+    if (options?.prior_evisa_type) body.prior_evisa_type = options.prior_evisa_type;
+    if (options?.prior_evisa_start_date) body.prior_evisa_start_date = options.prior_evisa_start_date;
+    if (options?.prior_evisa_end_date) body.prior_evisa_end_date = options.prior_evisa_end_date;
+    if (options?.prior_evisa_disclosed_at) body.prior_evisa_disclosed_at = options.prior_evisa_disclosed_at;
+
     const pricingCountry =
       options?.pricingCountrySlug ||
       (typeof window !== 'undefined'
@@ -753,6 +825,7 @@ export type CustomerApplicationSummary = {
   notes?: string;
   created_by?: number | null;
   created_at?: string;
+  combo_group_reference?: string | null;
 };
 
 export const listCustomerApplications = async (): Promise<CustomerApplicationSummary[]> => {

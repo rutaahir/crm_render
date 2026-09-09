@@ -57,6 +57,7 @@ type KpiFilterKey = "all" | "overdue" | "today" | "soon" | "waiting" | "pending"
 type ServiceFilterKey = "all" | "express" | string;
 type CasesPageTab = "cases" | "pipeline" | "workload";
 type UrgencyKey = "overdue" | "today" | "soon" | "later" | "waiting" | "done";
+type ReceivedDateFilter = "all" | "last3" | "last5" | "today" | "yesterday" | "custom";
 
 const CASES_PAGE_TABS: Array<{ id: CasesPageTab; label: string; icon: typeof ClipboardList }> = [
   { id: "cases", label: "My cases", icon: ClipboardList },
@@ -81,6 +82,13 @@ function taskTimestamp(task: AdminTaskItem, field: "completed" | "updated" | "cr
   if (!raw) return 0;
   const t = new Date(raw).getTime();
   return Number.isNaN(t) ? 0 : t;
+}
+
+function applicationReceivedTimestamp(task: AdminTaskItem): number {
+  const raw = task.application_date || task.created_at || task.updated_at;
+  if (!raw) return 0;
+  const timestamp = new Date(raw).getTime();
+  return Number.isNaN(timestamp) ? 0 : timestamp;
 }
 
 function formatShortDate(value?: string | null) {
@@ -430,6 +438,8 @@ function MyActiveCasesContent() {
   const [serviceFilter, setServiceFilter] = useState<ServiceFilterKey>("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [receivedDateFilter, setReceivedDateFilter] = useState<ReceivedDateFilter>("all");
+  const [customReceivedDate, setCustomReceivedDate] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("all");
   const [taskTypeFilter, setTaskTypeFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -445,11 +455,14 @@ function MyActiveCasesContent() {
   const [reassignLoadingId, setReassignLoadingId] = useState<number | null>(null);
   const [showLeaveCalendar, setShowLeaveCalendar] = useState(false);
   const [servicesMenuOpen, setServicesMenuOpen] = useState(false);
+  const [receivedDateMenuOpen, setReceivedDateMenuOpen] = useState(false);
   const openedFromUrlRef = useRef(false);
 
   const hasFilters =
     kpiFilter !== "all" ||
     serviceFilter !== "all" ||
+    receivedDateFilter !== "all" ||
+    customReceivedDate !== "" ||
     dateFrom !== "" ||
     dateTo !== "" ||
     priorityFilter !== "all" ||
@@ -459,6 +472,7 @@ function MyActiveCasesContent() {
   const activeFilterCount =
     (kpiFilter !== "all" ? 1 : 0) +
     (serviceFilter !== "all" ? 1 : 0) +
+    (receivedDateFilter !== "all" ? 1 : 0) +
     (dateFrom ? 1 : 0) +
     (dateTo ? 1 : 0) +
     (priorityFilter !== "all" ? 1 : 0) +
@@ -471,6 +485,8 @@ function MyActiveCasesContent() {
     setTaskTypeFilter("all");
     setServiceFilter("all");
     setKpiFilter("all");
+    setReceivedDateFilter("all");
+    setCustomReceivedDate("");
   };
 
   const applySearch = (value: string) => {
@@ -636,6 +652,34 @@ function MyActiveCasesContent() {
       result = result.filter((t) => String(t.task_type || "").toLowerCase() === taskTypeFilter);
     }
 
+    if (receivedDateFilter !== "all") {
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      let receivedFrom = todayStart - 2 * 86400000;
+      let receivedTo = now.getTime();
+      if (receivedDateFilter === "today") {
+        receivedFrom = todayStart;
+        receivedTo = now.getTime();
+      } else if (receivedDateFilter === "last5") {
+        receivedFrom = todayStart - 4 * 86400000;
+      } else if (receivedDateFilter === "yesterday") {
+        receivedFrom = todayStart - 86400000;
+        receivedTo = todayStart - 1;
+      } else if (receivedDateFilter === "custom") {
+        if (customReceivedDate) {
+          receivedFrom = new Date(`${customReceivedDate}T00:00:00`).getTime();
+          receivedTo = new Date(`${customReceivedDate}T23:59:59.999`).getTime();
+        } else {
+          receivedFrom = 0;
+          receivedTo = 0;
+        }
+      }
+      result = result.filter((task) => {
+        const receivedAt = applicationReceivedTimestamp(task);
+        return receivedAt >= receivedFrom && receivedAt <= receivedTo;
+      });
+    }
+
     if (dateFrom || dateTo) {
       const fromMs = dateFrom ? new Date(dateFrom).setHours(0, 0, 0, 0) : null;
       const toMs = dateTo ? new Date(dateTo).setHours(23, 59, 59, 999) : null;
@@ -683,6 +727,8 @@ function MyActiveCasesContent() {
     dateTo,
     priorityFilter,
     taskTypeFilter,
+    receivedDateFilter,
+    customReceivedDate,
   ]);
 
   const filteredCompletedTasks = useMemo(() => {
@@ -704,6 +750,8 @@ function MyActiveCasesContent() {
     dateTo,
     priorityFilter,
     taskTypeFilter,
+    receivedDateFilter,
+    customReceivedDate,
   ]);
 
   const filteredTasks = useMemo(() => {
@@ -711,7 +759,7 @@ function MyActiveCasesContent() {
 
     if (query) {
       const list = dedupeTasksByCase(
-        tasks.filter(
+        applySharedTaskFilters(tasks).filter(
           (t) =>
             String(t.application_reference || "").toLowerCase().includes(query) ||
             String(t.customer_name || "").toLowerCase().includes(query) ||
@@ -742,7 +790,20 @@ function MyActiveCasesContent() {
     }
 
     return filteredOpenTasks;
-  }, [tasks, searchQuery, kpiFilter, filteredOpenTasks, filteredCompletedTasks]);
+  }, [
+    tasks,
+    searchQuery,
+    kpiFilter,
+    filteredOpenTasks,
+    filteredCompletedTasks,
+    serviceFilter,
+    priorityFilter,
+    taskTypeFilter,
+    dateFrom,
+    dateTo,
+    receivedDateFilter,
+    customReceivedDate,
+  ]);
 
   const groupedTasks = useMemo(() => {
     const groups: Record<UrgencyKey, AdminTaskItem[]> = {
@@ -1099,6 +1160,87 @@ function MyActiveCasesContent() {
                 </button>
               );
             })}
+
+            <div
+              className="relative"
+              onMouseEnter={() => setReceivedDateMenuOpen(true)}
+              onMouseLeave={() => setReceivedDateMenuOpen(false)}
+            >
+              <button
+                type="button"
+                onClick={() => setReceivedDateMenuOpen((open) => !open)}
+                className={`inline-flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-xs font-semibold transition ${
+                  receivedDateFilter !== "all"
+                    ? "ring-1 border-[#0B69B7] bg-[#EEF4FF] text-[#0B69B7]"
+                    : "text-[#486581] hover:bg-[#F5F7FA]"
+                }`}
+              >
+                <span className={receivedDateFilter !== "all" ? "text-[#0B69B7]" : "text-[#627D98]"}>
+                  Received
+                </span>
+                <span className={receivedDateFilter !== "all" ? "text-[#0B69B7]" : "text-[#486581]"}>
+                  {receivedDateFilter === "all"
+                    ? "All"
+                    : receivedDateFilter === "last3"
+                      ? "Last 3 days"
+                      : receivedDateFilter === "last5"
+                        ? "Last 5 days"
+                        : receivedDateFilter === "today"
+                          ? "Today"
+                          : receivedDateFilter === "yesterday"
+                            ? "Yesterday"
+                            : "Custom"}
+                </span>
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              </button>
+              {receivedDateMenuOpen ? (
+                <div className="absolute right-0 top-full z-30 pt-1">
+                  <div className="min-w-[190px] rounded-[10px] border border-[#D9E1EA] bg-white p-1.5 shadow-lg">
+                    <p className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#829AB1]">
+                      Application received
+                    </p>
+                    {(
+                      [
+                        ["all", "All time"],
+                        ["last3", "Last 3 days"],
+                        ["last5", "Last 5 days"],
+                        ["today", "Today"],
+                        ["yesterday", "Yesterday"],
+                      ] as const
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          setReceivedDateFilter(value);
+                          setCustomReceivedDate("");
+                          setReceivedDateMenuOpen(false);
+                        }}
+                        className={`block w-full rounded-[6px] px-2.5 py-2 text-left text-xs font-semibold ${
+                          receivedDateFilter === value ? "bg-[#EEF4FF] text-[#0B69B7]" : "text-[#486581] hover:bg-[#F5F7FA]"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                    <div className="my-1 border-t border-[#EEF2F6]" />
+                    <label className="block px-2.5 py-1.5 text-xs font-semibold text-[#486581]">
+                      Custom date
+                      <input
+                        type="date"
+                        value={customReceivedDate}
+                        onChange={(event) => {
+                          setCustomReceivedDate(event.target.value);
+                          setReceivedDateFilter("custom");
+                        }}
+                        className={filterFieldClass}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : null}
+            </div>
 
             <div
               className="relative ml-auto"

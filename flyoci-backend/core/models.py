@@ -16,6 +16,22 @@ def _easyfly_upload_to(folder: str):
     return _upload_to
 
 
+class ReferenceSequence(models.Model):
+    prefix = models.CharField(max_length=20, unique=True, primary_key=True)
+    last_seq = models.PositiveIntegerField(default=0)
+
+    @classmethod
+    def get_next(cls, prefix: str, seed_fn=None) -> int:
+        with transaction.atomic():
+            seq, created = cls.objects.select_for_update().get_or_create(prefix=prefix)
+            if created and seed_fn:
+                seq.last_seq = seed_fn(prefix)
+            seq.last_seq += 1
+            seq.save(update_fields=['last_seq'])
+            return seq.last_seq
+
+
+
 class User(models.Model):
     ROLE_CHOICES = [
         ('customer', 'Customer'),
@@ -110,6 +126,7 @@ class Service(models.Model):
         # Uncategorized / legacy workflows
         ("pan_card", "PAN CARD SERVICE"),
         ("document_audit", "Assessment"),
+        ("combo", "Combo Package"),
     ]
 
     # Production MySQL `services.id` is INT (not BIGINT). Keep AutoField so FKs match.
@@ -133,6 +150,7 @@ class Service(models.Model):
         null=True,
         blank=True,
     )
+    combo_components = models.ManyToManyField('self', through='ServiceCombo', symmetrical=False, related_name='included_in_combos', blank=True)
     processing_time_days = models.IntegerField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
     show_on_homepage = models.BooleanField(
@@ -616,6 +634,41 @@ class ServiceReminderSendLog(models.Model):
         return f"reminder={self.reminder_id} app={self.application_id}"
 
 
+class PaymentReminderLog(models.Model):
+    """Log of payment reminders sent by staff from the pending payments report."""
+
+    CHANNEL_CHOICES = [
+        ("email", "Email"),
+        ("sms", "SMS"),
+        ("whatsapp", "WhatsApp"),
+    ]
+
+    application = models.ForeignKey(
+        "Application",
+        on_delete=models.CASCADE,
+        related_name="payment_reminder_logs",
+    )
+    channel = models.CharField(max_length=20, choices=CHANNEL_CHOICES, default="email")
+    message = models.TextField(blank=True)
+    sent_at = models.DateTimeField(auto_now_add=True)
+    sent_by = models.ForeignKey(
+        "StaffUser",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="sent_payment_reminders",
+    )
+
+    class Meta:
+        db_table = "payment_reminder_logs"
+        ordering = ["-sent_at"]
+        verbose_name = "Payment reminder log"
+        verbose_name_plural = "Payment reminder logs"
+
+    def __str__(self):
+        return f"app={self.application_id} channel={self.channel} at={self.sent_at}"
+
+
 class Country(models.Model):
     """Geographic service-hub country (distinct from OriginCountry nationality pages)."""
 
@@ -749,6 +802,35 @@ class CityServiceOffering(models.Model):
         super().save(*args, **kwargs)
 
 
+class ServiceCombo(models.Model):
+    id = models.AutoField(primary_key=True)
+    from_service = models.ForeignKey('Service', on_delete=models.CASCADE, related_name='+')
+    to_service = models.ForeignKey('Service', on_delete=models.CASCADE, related_name='+')
+
+    class Meta:
+        db_table = 'service_combos'
+
+
+class ComboGroup(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='combo_groups')
+    combo_service = models.ForeignKey(Service, on_delete=models.SET_NULL, null=True, blank=True, related_name='combo_purchases')
+    reference_number = models.CharField(max_length=100, unique=True)
+    total_amount_pence = models.PositiveIntegerField()
+    payment_confirmed = models.BooleanField(default=False)
+    payment_order_id = models.CharField(max_length=255, blank=True)
+    full_payment_status = models.CharField(max_length=50, blank=True)
+    payment_id = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'combo_groups'
+        verbose_name_plural = 'Combo Groups'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Combo {self.reference_number}"
+
+
 class Application(models.Model):
     CASE_TYPE_CHOICES = [
         ('oci', 'OCI'),
@@ -816,6 +898,7 @@ class Application(models.Model):
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='applications')
+    combo_group = models.ForeignKey(ComboGroup, on_delete=models.SET_NULL, null=True, blank=True, related_name='applications')
     created_by = models.ForeignKey(
         User,
         on_delete=models.SET_NULL,
@@ -911,6 +994,11 @@ class Application(models.Model):
     emergency_contact = models.CharField(max_length=255, blank=True)
     tracking_otp = models.CharField(max_length=6, blank=True)
     tracking_otp_expires = models.DateTimeField(null=True, blank=True)
+    has_prior_evisa = models.BooleanField(null=True, blank=True, help_text="Whether applicant disclosed holding a prior Indian e-Visa")
+    prior_evisa_type = models.CharField(max_length=50, blank=True, help_text="Disclosed existing e-Visa type: evisa_30days, evisa_1year, evisa_5year")
+    prior_evisa_start_date = models.DateField(null=True, blank=True, help_text="Start date of current valid e-Visa")
+    prior_evisa_end_date = models.DateField(null=True, blank=True, help_text="Calculated end date of current valid e-Visa")
+    prior_evisa_disclosed_at = models.DateTimeField(null=True, blank=True, help_text="Timestamp when prior e-Visa was disclosed")
     application_date = models.DateTimeField(auto_now_add=True)
     submission_date = models.DateTimeField(null=True, blank=True)
     approval_date = models.DateTimeField(null=True, blank=True)

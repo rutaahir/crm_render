@@ -119,6 +119,9 @@ def _application_matches_non_evisa_filter(app: Application) -> bool:
 def calculate_staff_revenue_metrics(
     *,
     window_days: int | None = 30,
+    window_start=None,
+    window_end=None,
+    service_name: str | None = None,
 ) -> tuple[dict[int, dict], dict]:
     """
     Returns (per_staff_metrics, summary).
@@ -129,8 +132,7 @@ def calculate_staff_revenue_metrics(
     """
     attribution = build_application_staff_attribution()
     order_app_ids = paid_order_application_ids()
-    window_start = None
-    if window_days is not None:
+    if window_start is None and window_days is not None:
         window_start = timezone.now() - timezone.timedelta(days=window_days)
 
     def empty_bucket():
@@ -151,9 +153,18 @@ def calculate_staff_revenue_metrics(
     }
 
     def in_window(dt) -> bool:
-        if window_start is None or dt is None:
+        if dt is None:
+            return False
+        if window_start is not None and dt < window_start:
+            return False
+        if window_end is not None and dt > window_end:
+            return False
+        return True
+
+    def matches_service(app) -> bool:
+        if not service_name:
             return True
-        return dt >= window_start
+        return str(getattr(getattr(app, "service", None), "service_name", "") or "") == service_name
 
     def credit(staff_id: int | None, amount: Decimal, paid_at, bucket: str):
         if amount <= 0:
@@ -174,7 +185,7 @@ def calculate_staff_revenue_metrics(
     paid_orders = Order.objects.filter(order_status="paid").select_related("application", "application__service")
     for order in paid_orders:
         app = order.application
-        if not app or not _application_matches_non_evisa_filter(app):
+        if not app or not _application_matches_non_evisa_filter(app) or not matches_service(app):
             continue
         amount = Decimal(order.final_amount or 0)
         staff_id = attribution.get(app.id)
@@ -187,6 +198,8 @@ def calculate_staff_revenue_metrics(
         audit_fee_paid_at__isnull=False,
     ).select_related("service")
     for app in audit_apps:
+        if not matches_service(app):
+            continue
         amount = Decimal(app.audit_fee_pence or 0) / Decimal("100")
         staff_id = attribution.get(app.id)
         credit(staff_id, amount, (app.audit_fee_paid_at, app.id), "audit_revenue")
@@ -198,6 +211,8 @@ def calculate_staff_revenue_metrics(
         payment_confirmed_at__isnull=False,
     )
     for app in full_apps:
+        if not matches_service(app):
+            continue
         # Paid Order already counted this application — skip overlapping full payment.
         if app.id in order_app_ids:
             continue

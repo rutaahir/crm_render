@@ -416,10 +416,12 @@ export default function DashboardPage() {
 
     rows = [...rows].sort((a, b) => {
       if (sortKey === "status") {
-        return String(a.application_status).localeCompare(String(b.application_status));
+        const statusA = String(progressStatusLabel(a));
+        const statusB = String(progressStatusLabel(b));
+        return statusA.localeCompare(statusB);
       }
-      const aTime = new Date(a.updated_at || a.application_date || a.created_at).getTime();
-      const bTime = new Date(b.updated_at || b.application_date || b.created_at).getTime();
+      const aTime = new Date(a.created_at || a.application_date || "").getTime() || a.id;
+      const bTime = new Date(b.created_at || b.application_date || "").getTime() || b.id;
       return sortKey === "oldest" ? aTime - bTime : bTime - aTime;
     });
 
@@ -512,7 +514,20 @@ export default function DashboardPage() {
               {hasExistingApplications
                 ? `${applications.length} application${applications.length === 1 ? "" : "s"}`
                 : "Start a new application when you’re ready"}
-              {statusCounts.action > 0 ? ` · ${statusCounts.action} need action` : ""}
+              {statusCounts.action > 0 ? (
+                <>
+                  {" · "}
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter("action")}
+                    className="font-medium text-amber-600 hover:underline focus:outline-none"
+                  >
+                    {statusCounts.action} need action
+                  </button>
+                </>
+              ) : (
+                ""
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -642,8 +657,9 @@ export default function DashboardPage() {
               const governmentReference = extractGovernmentReference(app.notes);
               const applied = formatShortDate(app.application_date || app.created_at);
               const updated = formatShortDate(app.updated_at);
+              const isComboComponent = Boolean(app.combo_group_reference);
               const href =
-                app.service_type && app.service_type.toLowerCase().startsWith("evisa")
+                !isComboComponent && app.service_type && app.service_type.toLowerCase().startsWith("evisa")
                   ? `/indian-e-visa?case=${encodeURIComponent(app.reference_number)}&view=details`
                   : `/dashboard/document-audit?reference=${encodeURIComponent(app.reference_number)}&resume=1`;
               const needsAction = applicationNeedsAction(app);
@@ -724,6 +740,15 @@ export default function DashboardPage() {
                     {updated && updated !== applied ? <p>Updated {updated}</p> : null}
                     {governmentReference ? <p className="truncate">Gov: {governmentReference}</p> : null}
                   </div>
+
+                  {needsAction && actionLabel ? (
+                    <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs font-medium text-amber-800 shadow-sm">
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-200 text-amber-900">
+                        !
+                      </span>
+                      <span>Action required: {actionLabel}</span>
+                    </div>
+                  ) : null}
 
                   <div className="mt-auto pt-3">
                     <div className="flex gap-2">

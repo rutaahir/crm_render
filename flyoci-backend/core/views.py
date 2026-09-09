@@ -101,6 +101,7 @@ from core.models import (
 	Application,
 	AuditFinding,
 	AuditReport,
+	ComboGroup,
 	CookieConsent,
 	EasyFlyBooking,
 	EasyFlyPassenger,
@@ -2062,24 +2063,37 @@ def _application_details_html(rows: list[tuple[str, str, bool]]) -> str:
 	)
 
 
-def _send_application_email(application: Application, subject: str, message: str, html_message: str = "") -> None:
-	recipient = (getattr(application.user, "email", "") or "").strip()
-	if not recipient:
-		return
+def _send_application_email(application: Application, subject: str, message: str, html_message: str = "") -> bool:
+	from core.services.email_delivery_log_service import send_tracked_email
 
+	recipient = (getattr(application.user, "email", "") or "").strip()
+	if not recipient and getattr(application, "created_by", None):
+		recipient = (getattr(application.created_by, "email", "") or "").strip()
+	if not recipient:
+		pd = getattr(application, "personal_details", {})
+		if isinstance(pd, dict):
+			recipient = (pd.get("email") or pd.get("applicant_email") or pd.get("customer_email") or "").strip()
+	if not recipient:
+		logger.warning("No recipient email found for application %s", getattr(application, "reference_number", "unknown"))
+		return False
+
+	reference = getattr(application, "reference_number", "") or "—"
 	try:
-		send_mail(
+		delivered = send_tracked_email(
 			subject=subject,
 			message=message,
-			from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
 			recipient_list=[recipient],
 			html_message=(html_message or None),
-			fail_silently=True,
+			fail_silently=False,
+			recipient_type="user",
+			context_label="application_notification",
+			application_reference=reference,
+			triggered_by="staff",
 		)
+		return delivered > 0
 	except Exception as exc:
-		logger.warning("Failed to send application email for %s: %s", application.reference_number, exc)
-		# Do not fail API flows on SMTP issues.
-		return
+		logger.exception("Failed to send application email for %s: %s", getattr(application, "reference_number", "unknown"), exc)
+		return False
 
 
 def _send_step_confirmation_email(
@@ -2192,7 +2206,7 @@ def _notify_staff_docs_reuploaded(application: Application) -> None:
 		logger.warning("Failed to notify staff for re-upload %s: %s", application.reference_number, exc)
 
 
-def _send_payment_reminder_email(application: Application) -> None:
+def _send_payment_reminder_email(application: Application, custom_message: str = "") -> bool:
 	from core.email_branding import format_email_datetime, format_email_money, get_frontend_base_url
 
 	application = _apply_audit_snapshot(application)
@@ -2210,8 +2224,10 @@ def _send_payment_reminder_email(application: Application) -> None:
 	sent_at = format_email_datetime()
 	pay_url = f"{frontend_base}{_build_service_upload_url(application)}"
 
+	msg_custom = (custom_message or "").strip()
 	plain = (
 		f"Hi {customer_name},\n\n"
+		f"{(msg_custom + '\n\n') if msg_custom else ''}"
 		f"This is a reminder to complete payment for {service_name}.\n\n"
 		f"File number: {file_number}\n"
 		f"Reference: {reference}\n"
@@ -2220,8 +2236,10 @@ def _send_payment_reminder_email(application: Application) -> None:
 		f"Pay now: {pay_url}\n\n"
 		"FlyOCI"
 	)
+	custom_box_html = f'<div style="background:#f7fbff;border:1px solid #dce7f8;border-radius:8px;padding:12px 16px;margin:16px 0;font-size:14px;color:#102a43;white-space:pre-wrap;">{escape(msg_custom)}</div>' if msg_custom else ''
 	body_html = f"""
 		<p>Hi {escape(customer_name)},</p>
+		{custom_box_html}
 		<p>This is a reminder to complete payment for <strong>{escape(service_name)}</strong>.</p>
 		<table cellpadding="0" cellspacing="0" style="width:100%;margin:20px 0;border:1px solid #dce7f8;border-radius:12px;overflow:hidden;">
 		  <tr><td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;width:42%;">File number</td><td style="padding:12px 16px;font-size:15px;font-weight:700;color:#041020;">{escape(file_number)}</td></tr>
@@ -2231,7 +2249,7 @@ def _send_payment_reminder_email(application: Application) -> None:
 		</table>
 		<p style="margin:0;font-size:13px;color:#627d98;">Please complete payment to continue processing your application.</p>
 	"""
-	_send_application_email(
+	return _send_application_email(
 		application,
 		subject=f"FlyOCI — Payment reminder · {file_number} · {amount_label}",
 		message=plain,
@@ -3046,16 +3064,44 @@ def find_duplicate_open_application(
 
 
 def generate_reference_number():
+	from core.models import Application, ComboGroup, ReferenceSequence
+	
+	def _seed_reference(prefix):
+		app_refs = Application.objects.filter(reference_number__startswith=prefix).values_list('reference_number', flat=True)
+		combo_refs = ComboGroup.objects.filter(reference_number__startswith=prefix).values_list('reference_number', flat=True)
+		max_seq = 0
+		for ref in list(app_refs) + list(combo_refs):
+			try:
+				seq_part = int(ref.split('-')[-1])
+				if seq_part > max_seq:
+					max_seq = seq_part
+			except (ValueError, IndexError):
+				pass
+		return max_seq
+
 	prefix = timezone.now().strftime("FO-%Y%m")
-	latest = Application.objects.filter(reference_number__startswith=prefix).aggregate(Max("id"))["id__max"]
-	seq = (latest or 0) + 1
+	seq = ReferenceSequence.get_next(prefix, seed_fn=_seed_reference)
 	return f"{prefix}-{seq:05d}"
 
 
+
 def generate_order_number():
+	from core.models import Order, ReferenceSequence
+	
+	def _seed_order(prefix):
+		order_refs = Order.objects.filter(order_number__startswith=prefix).values_list('order_number', flat=True)
+		max_seq = 0
+		for ref in order_refs:
+			try:
+				seq_part = int(ref.split('-')[-1])
+				if seq_part > max_seq:
+					max_seq = seq_part
+			except (ValueError, IndexError):
+				pass
+		return max_seq
+
 	prefix = timezone.now().strftime("ORD-%Y%m")
-	latest = Order.objects.filter(order_number__startswith=prefix).aggregate(Max("id"))["id__max"]
-	seq = (latest or 0) + 1
+	seq = ReferenceSequence.get_next(prefix, seed_fn=_seed_order)
 	return f"{prefix}-{seq:05d}"
 
 
@@ -5014,7 +5060,27 @@ class AdminDashboardOverviewAPIView(APIView):
 		period_key, window_start, window_days, period_label = resolve_team_period(
 			request.query_params.get("team_period")
 		)
-		staff_revenue_by_id, staff_revenue_summary = calculate_staff_revenue_metrics(window_days=window_days)
+		staff_revenue_start = window_start
+		staff_revenue_end = None
+		team_from = str(request.query_params.get("team_from") or "").strip()
+		team_to = str(request.query_params.get("team_to") or "").strip()
+		if team_from or team_to:
+			try:
+				if team_from:
+					staff_revenue_start = timezone.make_aware(datetime.strptime(team_from, "%Y-%m-%d"))
+				if team_to:
+					staff_revenue_end = timezone.make_aware(datetime.strptime(team_to, "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999999))
+				period_key = "custom"
+				window_days = None
+				period_label = "Custom dates"
+			except ValueError:
+				return api_error("Invalid team revenue date range.", error_code="VALIDATION_ERROR")
+		staff_revenue_by_id, staff_revenue_summary = calculate_staff_revenue_metrics(
+			window_days=window_days,
+			window_start=staff_revenue_start,
+			window_end=staff_revenue_end,
+			service_name=str(request.query_params.get("team_service") or "").strip() or None,
+		)
 		staff_members = build_staff_team_performance(
 			staff_rows,
 			window_start=window_start,
@@ -7303,6 +7369,21 @@ class ApplicationCreateAPIView(APIView):
 			or request.data.get("email_verification_token")
 			or ""
 		).strip()
+		has_prior_evisa_raw = request.data.get("has_prior_evisa")
+		has_prior_evisa = None
+		if has_prior_evisa_raw is not None:
+			if isinstance(has_prior_evisa_raw, bool):
+				has_prior_evisa = has_prior_evisa_raw
+			elif str(has_prior_evisa_raw).lower() in ("true", "1", "yes"):
+				has_prior_evisa = True
+			elif str(has_prior_evisa_raw).lower() in ("false", "0", "no"):
+				has_prior_evisa = False
+
+		prior_evisa_type = str(request.data.get("prior_evisa_type") or "").strip()
+		prior_evisa_start_date = request.data.get("prior_evisa_start_date") or None
+		prior_evisa_end_date = request.data.get("prior_evisa_end_date") or None
+		prior_evisa_disclosed_at = timezone.now() if has_prior_evisa is not None else None
+
 		note_parts = []
 		if applicant_name:
 			note_parts.append(f"Applicant: {applicant_name}")
@@ -7312,6 +7393,10 @@ class ApplicationCreateAPIView(APIView):
 			note_parts.append(f"Mobile: {applicant_mobile}")
 		if applicant_from:
 			note_parts.append(f"Applying from: {applicant_from}")
+		if has_prior_evisa is True:
+			note_parts.append(f"Prior e-Visa: {prior_evisa_type} ({prior_evisa_start_date} to {prior_evisa_end_date})")
+		elif has_prior_evisa is False:
+			note_parts.append("Prior e-Visa: None")
 		applicant_notes = " | ".join(note_parts)
 
 		try:
@@ -7346,45 +7431,118 @@ class ApplicationCreateAPIView(APIView):
 				http_status=status.HTTP_409_CONFLICT,
 			)
 
-		app = Application.objects.create(
-			user=owner_user,
-			created_by=created_by_user,
-			service=service,
-			case_type=case_type,
-			reference_number=reference_number,
-			file_number=file_number,
-			magic_link_token=uuid4().hex,
-			current_stage="registered",
-			application_status="draft",
-			pricing_country_slug=pricing_country_slug,
-			audit_fee_pence=_audit_fee_pence(service, pricing_country_slug),
-			notes=applicant_notes,
-		)
-		_apply_audit_snapshot(app)
-		_append_audit_log(
-			app,
-			action="application_created",
-			actor=f"customer:{core_user.email or core_user.id}",
-			metadata={
-				"current_stage": app.current_stage,
-				"application_status": app.application_status,
-				"owner_email": getattr(owner_user, "email", None),
-				"created_by_email": getattr(created_by_user, "email", None) if created_by_user else None,
-			},
-		)
-		app.save(update_fields=["audit_logs", "updated_at"])
-		_send_application_created_email(app)
-		return api_success(
-			"Application created successfully.",
-			{
-				"application_id": str(app.id),
-				"status": "created",
-				"reference_number": app.reference_number,
-				"owner_email": getattr(owner_user, "email", None),
-				"created_for_other": bool(created_by_user),
-			},
-			http_status=status.HTTP_201_CREATED,
-		)
+		if service.service_type == "combo":
+			try:
+				with transaction.atomic():
+					combo_group = ComboGroup.objects.create(
+						user=core_user,
+						combo_service=service,
+						reference_number=reference_number,
+						total_amount_pence=int(service.total_fee * 100),
+						payment_confirmed=False
+					)
+
+					created_apps = []
+					for component in service.combo_components.all():
+						comp_ref_number = generate_reference_number()
+						
+						comp_case_type = Service.category_slug_for_service_type(component.service_type)
+						if not comp_case_type:
+							raise ValueError(f"Component service '{component.service_name}' (type={component.service_type}) has no valid case_type mapping; cannot include in combo.")
+						
+						comp_file_number = comp_ref_number if comp_case_type == "evisa" else None
+						
+						app = Application.objects.create(
+							user=owner_user,
+							created_by=created_by_user,
+							service=component,
+							case_type=comp_case_type,
+							reference_number=comp_ref_number,
+							file_number=comp_file_number,
+							magic_link_token=uuid4().hex,
+							current_stage="registered",
+							application_status="draft",
+							pricing_country_slug=pricing_country_slug,
+							audit_fee_pence=_audit_fee_pence(component, pricing_country_slug),
+							notes=applicant_notes,
+							has_prior_evisa=has_prior_evisa,
+							prior_evisa_type=prior_evisa_type,
+							prior_evisa_start_date=prior_evisa_start_date,
+							prior_evisa_end_date=prior_evisa_end_date,
+							prior_evisa_disclosed_at=prior_evisa_disclosed_at,
+							combo_group=combo_group
+						)
+						_apply_audit_snapshot(app)
+						_append_audit_log(
+							app,
+							action="application_created",
+							actor=f"customer:{core_user.email or core_user.id}",
+							metadata={
+								"current_stage": app.current_stage,
+								"application_status": app.application_status,
+								"combo_group": combo_group.reference_number
+							},
+						)
+						app.save(update_fields=["audit_logs", "updated_at"])
+						_send_application_created_email(app)
+						created_apps.append(app.reference_number)
+
+					return api_success(
+						"Combo created successfully.",
+						{
+							"combo_reference_number": combo_group.reference_number,
+							"application_references": created_apps,
+							"status": "created",
+						},
+						http_status=status.HTTP_201_CREATED,
+					)
+			except ValueError as e:
+				return api_error(str(e), error_code="INVALID_COMBO_COMPONENT", http_status=status.HTTP_400_BAD_REQUEST)
+		else:
+			app = Application.objects.create(
+				user=owner_user,
+				created_by=created_by_user,
+				service=service,
+				case_type=case_type,
+				reference_number=reference_number,
+				file_number=file_number,
+				magic_link_token=uuid4().hex,
+				current_stage="registered",
+				application_status="draft",
+				pricing_country_slug=pricing_country_slug,
+				audit_fee_pence=_audit_fee_pence(service, pricing_country_slug),
+				notes=applicant_notes,
+				has_prior_evisa=has_prior_evisa,
+				prior_evisa_type=prior_evisa_type,
+				prior_evisa_start_date=prior_evisa_start_date,
+				prior_evisa_end_date=prior_evisa_end_date,
+				prior_evisa_disclosed_at=prior_evisa_disclosed_at,
+			)
+			_apply_audit_snapshot(app)
+			_append_audit_log(
+				app,
+				action="application_created",
+				actor=f"customer:{core_user.email or core_user.id}",
+				metadata={
+					"current_stage": app.current_stage,
+					"application_status": app.application_status,
+					"owner_email": getattr(owner_user, "email", None),
+					"created_by_email": getattr(created_by_user, "email", None) if created_by_user else None,
+				},
+			)
+			app.save(update_fields=["audit_logs", "updated_at"])
+			_send_application_created_email(app)
+			return api_success(
+				"Application created successfully.",
+				{
+					"application_id": str(app.id),
+					"status": "created",
+					"reference_number": app.reference_number,
+					"owner_email": getattr(owner_user, "email", None),
+					"created_for_other": bool(created_by_user),
+				},
+				http_status=status.HTTP_201_CREATED,
+			)
 
 
 class ApplicationDetailAPIView(APIView):
@@ -7719,16 +7877,41 @@ class ApplicationDetailByIdAPIView(APIView):
 			if denied_stage:
 				return denied_stage
 
+			is_auto_advanced = bool(request.data.get("auto_advanced", False))
 			app.kanban_stage = requested_stage
 			updated_fields.append("kanban_stage")
 			if requested_stage != kanban_before:
+				action_name = "staff_stage_auto_advanced" if is_auto_advanced else "staff_stage_advanced"
 				_append_audit_log(
 					app,
-					action="staff_stage_advanced",
+					action=action_name,
 					actor=f"staff:{request.user.username}",
-					metadata={"from_stage": kanban_before, "to_stage": requested_stage},
+					metadata={
+						"from_stage": kanban_before,
+						"to_stage": requested_stage,
+						"auto_advanced": is_auto_advanced,
+						"manual_override": not is_auto_advanced,
+					},
 				)
 				updated_fields.append("audit_logs")
+
+				outgoing_task_types = STAGE_TASK_TYPES.get(kanban_before, ())
+				if outgoing_task_types:
+					_complete_open_tasks_matching(
+						app,
+						reason=f"Auto-completed on advance to {requested_stage} by {request.user.username}."
+						if is_auto_advanced
+						else f"Task completed on stage move to {requested_stage} by {request.user.username}.",
+						task_types=list(outgoing_task_types),
+					)
+
+				if requested_stage == "DELIVERED":
+					_complete_open_tasks_matching(
+						app,
+						reason=f"Case closed/delivered by {request.user.username}.",
+					)
+				elif requested_stage == "REVIEW_PENDING":
+					_ensure_review_task_and_ops_notification(app)
 
 			next_backend_stage = ApplicationListCreateAPIView.to_backend_stage(requested_stage)
 			next_application_status = _application_status_from_stage(next_backend_stage)
@@ -7821,7 +8004,10 @@ class ApplicationDetailByIdAPIView(APIView):
 			submission_date_raw = str(request.data.get("submission_date", "")).strip()
 			if submission_date_raw:
 				try:
-					app.submission_date = datetime.fromisoformat(submission_date_raw)
+					parsed_dt = datetime.fromisoformat(submission_date_raw)
+					if timezone.is_naive(parsed_dt):
+						parsed_dt = timezone.make_aware(parsed_dt)
+					app.submission_date = parsed_dt
 				except ValueError:
 					return api_error("submission_date must be ISO datetime format.", error_code="VALIDATION_ERROR")
 			else:
@@ -7832,7 +8018,10 @@ class ApplicationDetailByIdAPIView(APIView):
 			approval_date_raw = str(request.data.get("approval_date", "")).strip()
 			if approval_date_raw:
 				try:
-					app.approval_date = datetime.fromisoformat(approval_date_raw)
+					parsed_dt = datetime.fromisoformat(approval_date_raw)
+					if timezone.is_naive(parsed_dt):
+						parsed_dt = timezone.make_aware(parsed_dt)
+					app.approval_date = parsed_dt
 				except ValueError:
 					return api_error("approval_date must be ISO datetime format.", error_code="VALIDATION_ERROR")
 			else:
@@ -7843,7 +8032,10 @@ class ApplicationDetailByIdAPIView(APIView):
 			completion_date_raw = str(request.data.get("completion_date", "")).strip()
 			if completion_date_raw:
 				try:
-					app.completion_date = datetime.fromisoformat(completion_date_raw)
+					parsed_dt = datetime.fromisoformat(completion_date_raw)
+					if timezone.is_naive(parsed_dt):
+						parsed_dt = timezone.make_aware(parsed_dt)
+					app.completion_date = parsed_dt
 				except ValueError:
 					return api_error("completion_date must be ISO datetime format.", error_code="VALIDATION_ERROR")
 			else:
@@ -7904,22 +8096,24 @@ class ApplicationDetailByIdAPIView(APIView):
 		if len(updated_fields) == 1:
 			return api_error("At least one updatable field is required.", error_code="VALIDATION_ERROR")
 
-		app.save(update_fields=list(dict.fromkeys(updated_fields)))
-		stage_after = (app.current_stage or "").strip().lower()
-		status_after = (app.application_status or "").strip().lower()
-		if stage_before != stage_after or status_before != status_after:
-			_append_audit_log(
-				app,
-				action="admin_stage_update",
-				actor=f"staff:{request.user.username}",
-				metadata={
-					"from_stage": stage_before,
-					"to_stage": stage_after,
-					"from_status": status_before,
-					"to_status": status_after,
-				},
-			)
-			app.save(update_fields=["audit_logs", "updated_at"])
+		with transaction.atomic():
+			app.save(update_fields=list(dict.fromkeys(updated_fields)))
+			stage_after = (app.current_stage or "").strip().lower()
+			status_after = (app.application_status or "").strip().lower()
+			if stage_before != stage_after or status_before != status_after:
+				_append_audit_log(
+					app,
+					action="admin_stage_update",
+					actor=f"staff:{request.user.username}",
+					metadata={
+						"from_stage": stage_before,
+						"to_stage": stage_after,
+						"from_status": status_before,
+						"to_status": status_after,
+						"auto_advanced": bool(request.data.get("auto_advanced", False)),
+					},
+				)
+				app.save(update_fields=["audit_logs", "updated_at"])
 
 			if status_after == "paid" or stage_after == "paid":
 				notify_lead_converted(application=app, processed_by=request.user)
@@ -8270,6 +8464,189 @@ class AdminApplicationReminderAPIView(APIView):
 		)
 
 		return api_success(f"{action_label.title()} sent successfully.", {"reference_number": application.reference_number, "type": reminder_type})
+
+
+class AdminPaymentReminderSendAPIView(APIView):
+	"""Send a payment reminder for a single application and log it."""
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def post(self, request, application_id):
+		if not isinstance(request.user, StaffUser) and not getattr(request.user, "is_staff", False):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		application = Application.objects.filter(id=application_id).select_related("service", "user").first()
+		if not application:
+			return api_error("Application not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+		denied = _deny_if_staff_lacks_application_access(request.user, application)
+		if denied:
+			return denied
+
+		data = request.data if isinstance(request.data, dict) else {}
+		channel = str(data.get("channel", "email")).strip().lower()
+		if channel not in ("email", "sms", "whatsapp"):
+			channel = "email"
+		message = str(data.get("message", "")).strip()
+
+		# Currently only email is integrated
+		sent_success = True
+		delivery_warning = None
+		if channel == "email":
+			try:
+				delivered = _send_payment_reminder_email(application, custom_message=message)
+				if not delivered:
+					sent_success = False
+					delivery_warning = "Payment reminder recorded, but email could not be delivered (please check SMTP mailbox credentials in Settings -> Email)."
+			except Exception as exc:
+				sent_success = False
+				delivery_warning = f"Email delivery error: {exc}"
+
+		from core.models import PaymentReminderLog
+		staff_user = request.user if isinstance(request.user, StaffUser) else None
+		log_entry = PaymentReminderLog.objects.create(
+			application=application,
+			channel=channel,
+			message=message,
+			sent_by=staff_user,
+		)
+
+		_log_staff_audit_action(
+			staff_user=staff_user,
+			action="sent_payment_reminder",
+			target=f"reference:{application.reference_number}|channel:{channel}",
+			ip_address=_get_client_ip(request),
+		)
+
+		msg = "Payment reminder sent successfully." if sent_success else (delivery_warning or "Payment reminder recorded.")
+		return api_success(msg, {
+			"id": log_entry.id,
+			"application_id": application.id,
+			"reference_number": application.reference_number,
+			"channel": log_entry.channel,
+			"sent_at": log_entry.sent_at.isoformat() if log_entry.sent_at else None,
+			"sent_by": staff_user.username if staff_user else None,
+			"email_delivered": sent_success,
+			"delivery_warning": delivery_warning,
+		})
+
+
+class AdminPaymentReminderBulkSendAPIView(APIView):
+	"""Send payment reminders to multiple applications at once (max 50)."""
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def post(self, request):
+		if not isinstance(request.user, StaffUser) and not getattr(request.user, "is_staff", False):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		data = request.data if isinstance(request.data, dict) else {}
+		application_ids = data.get("application_ids", [])
+		if not isinstance(application_ids, list) or not application_ids:
+			return api_error("application_ids must be a non-empty list.", error_code="VALIDATION_ERROR")
+		if len(application_ids) > 50:
+			return api_error("Maximum 50 applications per bulk send.", error_code="VALIDATION_ERROR")
+
+		channel = str(data.get("channel", "email")).strip().lower()
+		if channel not in ("email", "sms", "whatsapp"):
+			channel = "email"
+		message = str(data.get("message", "")).strip()
+
+		applications = list(
+			Application.objects.filter(id__in=application_ids).select_related("service", "user")
+		)
+
+		from core.models import PaymentReminderLog
+		staff_user = request.user if isinstance(request.user, StaffUser) else None
+		sent_count = 0
+		failed_count = 0
+		logs = []
+
+		for application in applications:
+			try:
+				delivered = True
+				if channel == "email":
+					delivered = _send_payment_reminder_email(application, custom_message=message)
+
+				log_entry = PaymentReminderLog.objects.create(
+					application=application,
+					channel=channel,
+					message=message,
+					sent_by=staff_user,
+				)
+				logs.append({
+					"id": log_entry.id,
+					"application_id": application.id,
+					"reference_number": application.reference_number,
+					"channel": log_entry.channel,
+					"sent_at": log_entry.sent_at.isoformat() if log_entry.sent_at else None,
+				})
+				if delivered:
+					sent_count += 1
+				else:
+					failed_count += 1
+			except Exception:
+				failed_count += 1
+
+		if sent_count > 0:
+			_log_staff_audit_action(
+				staff_user=staff_user,
+				action="sent_bulk_payment_reminders",
+				target=f"count:{sent_count}|channel:{channel}",
+				ip_address=_get_client_ip(request),
+			)
+
+		return api_success(f"Bulk reminders: {sent_count} delivered, {failed_count} unreached.", {
+			"sent_count": sent_count,
+			"failed_count": failed_count,
+			"logs": logs,
+		})
+
+
+class AdminPaymentReminderLogsAPIView(APIView):
+	"""Fetch the latest payment reminder log for each given application."""
+	authentication_classes = [StaffJWTAuthentication]
+	permission_classes = [permissions.IsAuthenticated]
+
+	def get(self, request):
+		if not isinstance(request.user, StaffUser) and not getattr(request.user, "is_staff", False):
+			return api_error("Access denied for your role", error_code="FORBIDDEN", http_status=status.HTTP_403_FORBIDDEN)
+
+		raw_ids = str(request.query_params.get("application_ids", "")).strip()
+		if not raw_ids:
+			return api_success("No application IDs provided.", {"logs": {}})
+
+		try:
+			app_ids = [int(x.strip()) for x in raw_ids.split(",") if x.strip()]
+		except (ValueError, TypeError):
+			return api_error("application_ids must be comma-separated integers.", error_code="VALIDATION_ERROR")
+
+		if len(app_ids) > 200:
+			app_ids = app_ids[:200]
+
+		from core.models import PaymentReminderLog
+		from django.db.models import Max, Subquery, OuterRef
+
+		latest_ids = (
+			PaymentReminderLog.objects
+			.filter(application_id__in=app_ids)
+			.values("application_id")
+			.annotate(latest_id=Max("id"))
+			.values_list("latest_id", flat=True)
+		)
+		latest_logs = PaymentReminderLog.objects.filter(id__in=Subquery(latest_ids) if hasattr(latest_ids, 'query') else latest_ids).select_related("sent_by")
+
+		logs_map = {}
+		for log in latest_logs:
+			logs_map[str(log.application_id)] = {
+				"id": log.id,
+				"application_id": log.application_id,
+				"channel": log.channel,
+				"message": log.message[:200] if log.message else "",
+				"sent_at": log.sent_at.isoformat() if log.sent_at else None,
+				"sent_by": log.sent_by.username if log.sent_by else None,
+			}
+
+		return api_success("Reminder logs fetched.", {"logs": logs_map})
 
 
 class AdminApplicationMessageAPIView(APIView):
@@ -11966,3 +12343,225 @@ class AdminCustomerDetailAPIView(APIView):
                 "role": user.role,
             }
         })
+
+
+class ComboPaymentCreateOrderAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		reference_number = request.data.get("reference_number")
+		if not reference_number:
+			return api_error("reference_number is required.", error_code="VALIDATION_ERROR")
+
+		combo_group = (
+			ComboGroup.objects.select_for_update()
+			.filter(
+				Q(user=core_user)
+				| Q(applications__created_by=core_user)
+				| Q(applications__user=core_user),
+				reference_number=reference_number,
+			)
+			.distinct()
+			.first()
+		)
+		if not combo_group:
+			return api_error("Combo not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		applications = Application.objects.filter(combo_group=combo_group)
+		if not applications.exists():
+			return api_error("This combo has no valid applications.", error_code="NO_APPLICATIONS", http_status=status.HTTP_400_BAD_REQUEST)
+
+		if combo_group.payment_confirmed:
+			return api_error("Combo payment already verified.", error_code="ALREADY_PAID")
+
+		currency = _audit_currency()
+		
+		# Reuse pending session if available
+		if combo_group.payment_order_id and combo_group.full_payment_status == "created":
+			order_data = {
+				"id": combo_group.payment_order_id,
+				"amount": combo_group.total_amount_pence,
+				"currency": currency,
+				"receipt": f"combo-{reference_number}",
+			}
+		else:
+			success_url, cancel_url = build_stripe_return_urls(
+				"/dashboard/combo-success",
+				reference_number=reference_number,
+				extra_query={"payment_kind": "combo", "resume": "1"},
+			)
+			
+			try:
+				order_data = create_stripe_checkout_session(
+					amount_minor=combo_group.total_amount_pence,
+					currency=currency,
+					product_name="FlyOCI Combo Service Payment",
+					metadata={
+						"reference_number": reference_number,
+						"purpose": "combo_payment",
+					},
+					success_url=success_url,
+					cancel_url=cancel_url,
+					customer_email=core_user.email or "",
+				)
+			except ValueError as exc:
+				return api_error(str(exc), error_code="PAYMENT_PROVIDER_ERROR", http_status=status.HTTP_502_BAD_GATEWAY)
+
+			combo_group.payment_order_id = order_data["id"]
+			combo_group.full_payment_status = "created"
+			combo_group.save(update_fields=["payment_order_id", "full_payment_status"])
+
+		response_data = {
+			"order": order_data,
+			"checkout_url": order_data.get("url"),
+			"publishable_key": settings.STRIPE_PUBLISHABLE_KEY,
+			"key_id": settings.STRIPE_PUBLISHABLE_KEY,
+			"currency": currency,
+			"amount_pence": combo_group.total_amount_pence,
+			"amount_major": str(to_major_units(combo_group.total_amount_pence, currency)),
+			"reference_number": reference_number,
+		}
+		return api_success("Combo payment order created successfully.", response_data, http_status=status.HTTP_201_CREATED)
+
+
+class ComboLatestUnpaidAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	def get(self, request):
+		core_user = get_or_create_core_user(request.user)
+		combo_group = (
+			ComboGroup.objects
+			.filter(
+				Q(user=core_user)
+				| Q(applications__created_by=core_user)
+				| Q(applications__user=core_user),
+				payment_confirmed=False,
+			)
+			.prefetch_related("applications")
+			.order_by("-created_at")
+			.distinct()
+			.first()
+		)
+		if not combo_group:
+			return api_error(
+				"No unpaid combo was found.",
+				error_code="NOT_FOUND",
+				http_status=status.HTTP_404_NOT_FOUND,
+			)
+
+		return api_success(
+			"Latest unpaid combo fetched successfully.",
+			{
+				"combo_reference_number": combo_group.reference_number,
+				"application_references": list(
+					combo_group.applications.values_list("reference_number", flat=True)
+				),
+				"payment_confirmed": combo_group.payment_confirmed,
+				"payment_order_id": combo_group.payment_order_id or None,
+			},
+		)
+
+
+class ComboPaymentVerifyAPIView(APIView):
+	permission_classes = [permissions.IsAuthenticated]
+
+	@transaction.atomic
+	def post(self, request):
+		core_user = get_or_create_core_user(request.user)
+		reference_number = request.data.get("reference_number")
+		stripe_session_id = request.data.get("stripe_session_id")
+		
+		if not reference_number or not stripe_session_id:
+			return api_error("reference_number and stripe_session_id are required.", error_code="VALIDATION_ERROR")
+		
+		combo_group = (
+			ComboGroup.objects.select_for_update()
+			.filter(
+				Q(user=core_user)
+				| Q(applications__created_by=core_user)
+				| Q(applications__user=core_user),
+				reference_number=reference_number,
+			)
+			.distinct()
+			.first()
+		)
+		if not combo_group:
+			return api_error("Combo not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
+
+		try:
+			payment_data = verify_stripe_checkout_session(
+				stripe_session_id,
+				expected_reference=reference_number,
+				expected_purpose="combo_payment",
+			)
+		except ValueError as exc:
+			return api_error(str(exc), error_code="INVALID_SIGNATURE", http_status=status.HTTP_400_BAD_REQUEST)
+
+		applications = Application.objects.filter(combo_group=combo_group)
+
+		if combo_group.payment_confirmed:
+			return api_success("Combo payment already verified.", {
+				"combo_reference_number": combo_group.reference_number,
+				"application_references": [app.reference_number for app in applications],
+				"payment_confirmed": True,
+			})
+
+		if payment_data["amount_total"] != combo_group.total_amount_pence:
+			return api_error("Payment amount does not match combo total.", error_code="PAYMENT_MISMATCH", http_status=status.HTTP_400_BAD_REQUEST)
+
+		for application in applications:
+			if (application.application_status or "").strip().lower() == "rejected" or (application.current_stage or "").strip().lower() == "closed":
+				return api_error(f"Cannot verify payment: Component application {application.reference_number} is rejected or closed.", error_code="CASE_REJECTED", http_status=status.HTTP_400_BAD_REQUEST)
+
+		combo_group.payment_confirmed = True
+		combo_group.save(update_fields=["payment_confirmed"])
+		
+		for application in applications:
+			application = _apply_audit_snapshot(application)
+			has_documents = (
+				Document.objects.filter(application=application)
+				.exclude(file_path__isnull=True)
+				.exclude(file_path="")
+				.exists()
+			)
+			application.full_payment_id = payment_data["payment_id"]
+			application.full_payment_order_id = stripe_session_id
+			application.full_payment_status = "paid"
+			application.payment_confirmed = True
+			application.payment_confirmed_at = timezone.now()
+			application.current_stage = "in_preparation" if has_documents else "paid"
+			application.application_status = "paid"
+			application.kanban_stage = None
+			application.amount_due_pence = 0
+			_append_audit_log(
+				application,
+				action="full_payment_verified",
+				actor=f"customer:{core_user.email or core_user.id}",
+			)
+			application.save(
+				update_fields=[
+					"full_payment_id",
+					"full_payment_status",
+					"payment_confirmed",
+					"payment_confirmed_at",
+					"current_stage",
+					"application_status",
+					"full_payment_order_id",
+					"audit_logs",
+					"kanban_stage",
+					"amount_due_pence",
+					"updated_at",
+				]
+			)
+			_ensure_payment_confirmed_processing_task(application)
+			_queue_payment_confirmed_upload_email(application)
+
+		return api_success(
+			"Combo payment verified successfully.",
+			{
+				"combo_reference_number": combo_group.reference_number,
+				"application_references": [app.reference_number for app in applications],
+			}
+		)

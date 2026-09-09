@@ -228,6 +228,13 @@ export const PAGE_SEO = {
       "Apostille services for birth, marriage, death and other certificates — legalisation for use in India.",
     keywords: ["apostille services", "document apostille", "certificate apostille UK"],
   },
+  categoryCombo: {
+    path: "/services/combo",
+    title: "FlyOCI Combo Packages",
+    description:
+      "Browse bundled FlyOCI service packages with coordinated support, clear pricing and one guided application journey.",
+    keywords: ["OCI combo package", "FlyOCI combo services", "bundled OCI services"],
+  },
   categoryOthers: {
     path: "/services/others",
     title: "Other FlyOCI Services",
@@ -283,6 +290,7 @@ export const PUBLIC_SITEMAP_PATHS: Array<{ path: string; changeFrequency?: "week
   { path: "/services/indian-passport", priority: 0.9, changeFrequency: "weekly" },
   { path: "/services/indian-visa", priority: 0.9, changeFrequency: "weekly" },
   { path: "/services/apostille", priority: 0.9, changeFrequency: "weekly" },
+  { path: "/services/combo", priority: 0.85, changeFrequency: "weekly" },
   { path: "/services/others", priority: 0.85, changeFrequency: "weekly" },
   { path: "/services/new-oci", priority: 0.9, changeFrequency: "weekly" },
   { path: "/services/oci-renewal", priority: 0.9, changeFrequency: "weekly" },

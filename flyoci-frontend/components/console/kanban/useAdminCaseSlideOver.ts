@@ -32,7 +32,7 @@ const buildPlaceholderCase = (applicationId: number, preview?: CaseSlideOverPrev
     paymentStatus: "Pending",
     stage: "NEW_LEAD",
     assignedTo: null,
-    slaTimer: "0h",
+    slaTimer: "—",
     slaBreached: false,
   };
 };

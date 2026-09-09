@@ -135,6 +135,20 @@ def assign_task_if_unassigned(task: Task, *, for_date: date | None = None) -> St
         for_date=for_date,
     )
     assignment_source = "routing"
+
+    if assignee is None and application is not None:
+        other_task = (
+            Task.objects.filter(application=application, assigned_staff__isnull=False)
+            .exclude(id=task.id)
+            .select_related("assigned_staff")
+            .exclude(assigned_staff__is_active=False)
+            .exclude(assigned_staff__access_scope="easyfly_only")
+            .first()
+        )
+        if other_task:
+            assignee = other_task.assigned_staff
+            assignment_source = "case_ownership"
+
     if assignee is None:
         assignee = get_least_loaded_staff(for_date=for_date)
         assignment_source = "auto"
@@ -209,6 +223,7 @@ def auto_assign_unassigned_tasks(
     routed_count = 0
 
     for task in unassigned_tasks:
+        assignment_source = "auto"
         routed = resolve_routed_staff(
             getattr(task, "application", None),
             task_type=getattr(task, "task_type", None),
@@ -217,12 +232,28 @@ def auto_assign_unassigned_tasks(
         if routed and routed.id in pending_counts:
             assignee = routed
             routed_count += 1
+            assignment_source = "routing"
         else:
-            least_loaded_id = min(
-                pending_counts,
-                key=lambda sid: (half_day_rank[sid], pending_counts[sid], sid),
-            )
-            assignee = staff_by_id[least_loaded_id]
+            application = getattr(task, "application", None)
+            if application:
+                other_task = (
+                    Task.objects.filter(application=application, assigned_staff__isnull=False)
+                    .exclude(id=task.id)
+                    .select_related("assigned_staff")
+                    .exclude(assigned_staff__is_active=False)
+                    .exclude(assigned_staff__access_scope="easyfly_only")
+                    .first()
+                )
+                if other_task and other_task.assigned_staff_id in pending_counts:
+                    assignee = staff_by_id[other_task.assigned_staff_id]
+                    assignment_source = "case_ownership"
+
+            if assignment_source == "auto":
+                least_loaded_id = min(
+                    pending_counts,
+                    key=lambda sid: (half_day_rank[sid], pending_counts[sid], sid),
+                )
+                assignee = staff_by_id[least_loaded_id]
 
         task.assigned_staff = assignee
         task.save(update_fields=["assigned_staff", "updated_at"])
@@ -231,7 +262,7 @@ def auto_assign_unassigned_tasks(
         assigned_task_count += 1
         notify_staff_task_assigned(
             task,
-            assignment_source="routing" if routed and routed.id == assignee.id else "auto",
+            assignment_source=assignment_source,
             staff=assignee,
         )
 

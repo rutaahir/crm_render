@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { ChevronDown, X } from "lucide-react";
 import {
   formatTaskStatusLabel,
   formatTaskTypeLabel,
@@ -49,7 +49,7 @@ type StaffWorkloadSlideOverProps = {
 };
 
 type PanelTab = "tasks" | "notes";
-type CaseListFilter = "assigned" | "pending" | "done" | "completed";
+type CaseListFilter = "assigned" | "pending" | "completed";
 
 function formatDateOnly(value?: string | null) {
   if (!value) return "—";
@@ -148,6 +148,104 @@ function isWaitingPending(task: AdminTaskItem) {
   return getTaskEffectiveStatus(task) === "blocked";
 }
 
+function staffOptionLabel(option: StaffOption) {
+  const role = option.role ? ` · ${String(option.role).replace(/_/g, " ")}` : "";
+  return `${option.name}${role}`;
+}
+
+export function StaffHoverSelect({
+  options,
+  value,
+  placeholder = "Choose staff…",
+  disabled,
+  onChange,
+  className = "",
+}: {
+  options: StaffOption[];
+  value?: number | null;
+  placeholder?: string;
+  disabled?: boolean;
+  onChange: (staffId: number) => void;
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selected = options.find((option) => option.id === value) ?? null;
+
+  const clearCloseTimer = () => {
+    if (closeTimer.current) {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+  };
+
+  const openMenu = () => {
+    if (disabled) return;
+    clearCloseTimer();
+    setOpen(true);
+  };
+
+  const scheduleClose = () => {
+    clearCloseTimer();
+    closeTimer.current = setTimeout(() => setOpen(false), 120);
+  };
+
+  useEffect(() => () => clearCloseTimer(), []);
+
+  return (
+    <div
+      className={`relative ${className}`}
+      onMouseEnter={openMenu}
+      onMouseLeave={scheduleClose}
+    >
+      <button
+        type="button"
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => {
+          if (disabled) return;
+          setOpen((current) => !current);
+        }}
+        className="inline-flex w-full items-center justify-between gap-2 rounded-[10px] border border-[#D9E1EA] bg-white px-3 py-2 text-left text-sm font-semibold text-[#102A43] outline-none hover:border-[#009877] focus:border-[#009877] focus:ring-2 focus:ring-[#009877]/20 disabled:bg-[#F8FAFC] disabled:text-[#829AB1]"
+      >
+        <span className={`truncate ${selected ? "text-[#102A43]" : "text-[#829AB1] font-medium"}`}>
+          {selected ? staffOptionLabel(selected) : placeholder}
+        </span>
+        <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#D9E1EA] bg-[#F8FAFC] text-[#486581]">
+          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
+        </span>
+      </button>
+      {open && !disabled ? (
+        <ul
+          role="listbox"
+          className="absolute z-30 mt-1 max-h-64 w-full overflow-auto rounded-[10px] border border-[#D9E1EA] bg-white py-1 shadow-[0_12px_28px_rgba(15,42,67,0.14)]"
+        >
+          {options.map((option) => {
+            const active = option.id === value;
+            return (
+              <li key={option.id} role="option" aria-selected={active}>
+                <button
+                  type="button"
+                  className={`flex w-full px-3 py-2 text-left text-sm ${
+                    active ? "bg-[#E6F7F2] font-semibold text-[#006F57]" : "text-[#102A43] hover:bg-[#F8FAFC]"
+                  }`}
+                  onClick={() => {
+                    onChange(option.id);
+                    setOpen(false);
+                  }}
+                >
+                  {staffOptionLabel(option)}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 export function StaffWorkloadSlideOver({
   isOpen,
   onClose,
@@ -183,7 +281,6 @@ export function StaffWorkloadSlideOver({
     return {
       assigned: sourceTasks.filter(isAssignedOpen).length,
       pending: sourceTasks.filter(isWaitingPending).length,
-      done: sourceTasks.filter(isCompleted).length,
       completed: sourceTasks.filter(isCompleted).length,
     };
   }, [sourceTasks]);
@@ -192,9 +289,9 @@ export function StaffWorkloadSlideOver({
     let list = tasks;
     if (listFilter === "assigned") list = tasks.filter(isAssignedOpen);
     else if (listFilter === "pending") list = tasks.filter(isWaitingPending);
-    else if (listFilter === "done" || listFilter === "completed") list = tasks.filter(isCompleted);
+    else if (listFilter === "completed") list = tasks.filter(isCompleted);
     return [...list].sort((a, b) => {
-      if (listFilter === "completed" || listFilter === "done") {
+      if (listFilter === "completed") {
         const aTime = parseTimestamp(a.completed_at) || parseTimestamp(a.updated_at) || 0;
         const bTime = parseTimestamp(b.completed_at) || parseTimestamp(b.updated_at) || 0;
         return bTime - aTime;
@@ -271,8 +368,7 @@ export function StaffWorkloadSlideOver({
   const kpiTabs: Array<{ key: CaseListFilter; label: string; hint: string; value: number; tone: string }> = [
     { key: "assigned", label: "Assigned", hint: "New & in progress", value: kpiCounts.assigned, tone: "text-[#0B69B7]" },
     { key: "pending", label: "Pending", hint: "Waiting / blocked", value: kpiCounts.pending, tone: "text-[#9C4F17]" },
-    { key: "done", label: "Done", hint: "Finished tasks", value: kpiCounts.done, tone: "text-[#006F57]" },
-    { key: "completed", label: "Completed", hint: "With SLA timer", value: kpiCounts.completed, tone: "text-[#065F46]" },
+    { key: "completed", label: "Completed", hint: "Finished tasks · SLA timer", value: kpiCounts.completed, tone: "text-[#006F57]" },
   ];
 
   return createPortal(
@@ -289,23 +385,13 @@ export function StaffWorkloadSlideOver({
             <div className="min-w-0 flex-1">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-[#627D98]">Staff cases</p>
               <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                <label className="sr-only" htmlFor="staff-case-select">
-                  Choose staff
-                </label>
-                <select
-                  id="staff-case-select"
+                <StaffHoverSelect
+                  options={dropdownStaff}
                   value={staff.id}
-                  onChange={(event) => onSelectStaff?.(Number(event.target.value))}
                   disabled={!onSelectStaff || dropdownStaff.length < 2}
-                  className="max-w-full rounded-[10px] border border-[#D9E1EA] bg-white px-3 py-2 text-sm font-semibold text-[#102A43] outline-none focus:border-[#009877] focus:ring-2 focus:ring-[#009877]/20 disabled:bg-[#F8FAFC]"
-                >
-                  {dropdownStaff.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.name}
-                      {option.role ? ` · ${String(option.role).replace(/_/g, " ")}` : ""}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(staffId) => onSelectStaff?.(staffId)}
+                  className="min-w-[220px] max-w-full sm:w-72"
+                />
                 <span
                   className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${loadStatusStyles(staff.loadStatus)}`}
                 >
@@ -323,7 +409,7 @@ export function StaffWorkloadSlideOver({
             </button>
           </div>
 
-          <div className="mt-3 grid grid-cols-2 gap-2">
+          <div className="mt-3 grid grid-cols-3 gap-2">
             {kpiTabs.map((kpi) => {
               const active = listFilter === kpi.key;
               return (
@@ -400,7 +486,7 @@ export function StaffWorkloadSlideOver({
               )
             ) : filteredListTasks.length === 0 ? (
               <p className="text-sm text-[#627D98]">
-                No {listFilter} cases for {staff.name}.
+                No completed cases for {staff.name}.
               </p>
             ) : listFilter === "completed" ? (
               <CompletedSlaTable
@@ -415,7 +501,7 @@ export function StaffWorkloadSlideOver({
                     ? "Assigned = new and in-progress work. Pending is waiting/blocked only."
                     : listFilter === "pending"
                       ? "Pending = waiting or blocked. These are not counted as assigned open work."
-                      : "Finished tasks. Open Completed for SLA timers."}
+                      : "Finished tasks with SLA timers."}
                 </p>
                 {filteredListTasks.map((task) => (
                   <TaskListRow

@@ -15,7 +15,9 @@ function DocumentAuditContent() {
   const { user, loading, isAuthenticated } = useAuth();
   const resumeReference = (searchParams.get("reference") || "").trim().toUpperCase() || undefined;
   const startFresh = ["1", "true", "yes"].includes((searchParams.get("start") || "").trim().toLowerCase());
-  const serviceType = (searchParams.get("service") || "").trim() || undefined;
+  const requestedService = (searchParams.get("service") || "").trim();
+  const comboOptionMatch = requestedService.match(/^svc-(\d+)$/i);
+  const serviceType = comboOptionMatch ? "combo" : requestedService || undefined;
   const pricingCountry = (searchParams.get("country") || "").trim().toLowerCase();
 
   useEffect(() => {
@@ -64,6 +66,8 @@ function DocumentAuditContent() {
         resumeReference={resumeReference}
         startFresh={startFresh}
         serviceType={serviceType}
+        serviceOptionId={comboOptionMatch ? `svc-${comboOptionMatch[1]}` : undefined}
+        pricingCountrySlug={pricingCountry || undefined}
       />
     </section>
   );

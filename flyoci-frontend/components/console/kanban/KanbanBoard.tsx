@@ -10,6 +10,7 @@ import {
   KANBAN_COLUMNS,
   comparePipelinePriority,
   displayServiceLabel,
+  formatSlaTimerDate,
   isApplicationFullyPaid,
   isExpressOrUrgentPlan,
   isPassportRenewalService,
@@ -389,7 +390,7 @@ const toKanbanCase = (item: AdminApplication): KanbanCase => {
     stage,
     nextAction: getNextAction(stage),
     assignedTo: item.assigned_staff ? String(item.assigned_staff) : null,
-    slaTimer: `${ageHours}h`,
+    slaTimer: formatSlaTimerDate(applicationDate),
     slaBreached: ageHours >= 24 * 7,
     isExpress: isExpressOrUrgentPlan(item.fee_plan_code, item.is_express),
   };

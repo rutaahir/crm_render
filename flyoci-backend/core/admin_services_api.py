@@ -32,6 +32,41 @@ CODE_KEYED_SERVICE_TYPES = frozenset(
 VALID_SERVICE_TYPES = {choice[0] for choice in Service.SERVICE_TYPE_CHOICES}
 
 
+def _combo_component_ids(data, service_id=None):
+    if "combo_component_ids" not in data:
+        return []
+
+    raw_ids = data.get("combo_component_ids")
+    if not isinstance(raw_ids, list):
+        raise ValueError("combo_component_ids must be an array.")
+
+    try:
+        component_ids = [int(value) for value in raw_ids]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("combo_component_ids must contain numeric service IDs.") from exc
+
+    if len(component_ids) != len(set(component_ids)):
+        raise ValueError("combo_component_ids must not contain duplicates.")
+    if service_id is not None and service_id in component_ids:
+        raise ValueError("A combo service cannot include itself.")
+
+    components = list(Service.objects.filter(id__in=component_ids))
+    found_ids = {component.id for component in components}
+    missing_ids = [value for value in component_ids if value not in found_ids]
+    if missing_ids:
+        raise ValueError(f"Invalid combo component service ID(s): {missing_ids}.")
+
+    inactive = [component.service_name for component in components if not component.is_active]
+    if inactive:
+        raise ValueError(f"Combo components must be active: {', '.join(inactive)}.")
+
+    nested = [component.service_name for component in components if component.service_type == "combo"]
+    if nested:
+        raise ValueError(f"Nested combo components are not allowed: {', '.join(nested)}.")
+
+    return component_ids
+
+
 def _to_decimal(value, field_name: str) -> Decimal:
     try:
         return Decimal(str(value))
@@ -130,8 +165,17 @@ class AdminServiceListCreateAPIView(APIView):
         if Service.objects.filter(service_name__iexact=service_name).exists():
             return api_error({"service_name": ["A service with this name already exists."]}, error_code="VALIDATION_ERROR")
 
-        # Category is optional — empty/null is allowed.
-        category = resolve_category(category_raw) if category_raw not in (None, "") else None
+        try:
+            combo_component_ids = _combo_component_ids(data)
+        except ValueError as exc:
+            return api_error(str(exc), error_code="VALIDATION_ERROR")
+        if service_type != "combo" and combo_component_ids:
+            return api_error("Only combo services may have combo components.", error_code="VALIDATION_ERROR")
+
+        # Category is optional — empty/null is allowed (combos default to Combo category).
+        category = resolve_category(category_raw) if category_raw not in (None, "") else (
+            Category.objects.filter(slug="combo").first() if service_type == "combo" else None
+        )
         if category_raw not in (None, "") and not category:
             return api_error({"category": ["Invalid category."]}, error_code="VALIDATION_ERROR")
 
@@ -178,6 +222,8 @@ class AdminServiceListCreateAPIView(APIView):
             is_active=True,
             display_order=1,
         )
+        if service_type == "combo":
+            service.combo_components.set(combo_component_ids)
         return api_success(
             "Service created successfully.",
             {"service": _service_payload(service)},
@@ -204,6 +250,7 @@ class AdminServiceDetailAPIView(APIView):
 
         data = request.data if isinstance(request.data, dict) else {}
         updates = []
+        combo_component_ids = None
 
         if "service_name" in data:
             name = str(data.get("service_name") or "").strip()
@@ -243,6 +290,15 @@ class AdminServiceDetailAPIView(APIView):
                     )
                 service.service_type = next_type
                 updates.append("service_type")
+
+        if "combo_component_ids" in data:
+            try:
+                combo_component_ids = _combo_component_ids(data, service.id)
+            except ValueError as exc:
+                return api_error(str(exc), error_code="VALIDATION_ERROR")
+            if service.service_type != "combo" and combo_component_ids:
+                return api_error("Only combo services may have combo components.", error_code="VALIDATION_ERROR")
+            updates.append("combo_components")
 
         if "category" in data:
             raw_category = data.get("category")
@@ -287,6 +343,10 @@ class AdminServiceDetailAPIView(APIView):
             return api_error("No fields to update.", error_code="VALIDATION_ERROR")
 
         service.save()
+        if combo_component_ids is not None:
+            service.combo_components.set(
+                combo_component_ids if service.service_type == "combo" else []
+            )
         if "total_fee" in updates:
             default_plan = service.fee_plans.filter(is_default=True).first() or service.fee_plans.order_by("id").first()
             if default_plan:
@@ -315,8 +375,10 @@ class AdminServiceDetailAPIView(APIView):
 
         with transaction.atomic():
             application_count = Application.objects.filter(service_id=service.id).count()
-            # Detach historical cases (service_type remains on the application row).
+            # Detach historical cases and combo purchases (service_type remains on the application row).
             Application.objects.filter(service_id=service.id).update(service_id=None)
+            from core.models import ComboGroup
+            ComboGroup.objects.filter(combo_service_id=service.id).update(combo_service_id=None)
             # Clear catalog links that may still PROTECT until migration CASCADE applies.
             service.country_offerings.all().delete()
             service.city_offerings.all().delete()

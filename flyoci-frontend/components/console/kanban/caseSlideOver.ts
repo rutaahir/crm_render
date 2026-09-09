@@ -8,6 +8,7 @@ import {
 import {
   displayServiceLabel,
   isApplicationFullyPaid,
+  formatSlaTimerDate,
   isExpressOrUrgentPlan,
   isPassportRenewalService,
   normalizeServiceCategory,
@@ -204,6 +205,7 @@ const getPaymentStatus = (item: AdminApplication): PipelineCase["paymentStatus"]
 
 export const adminApplicationToKanbanCase = (item: AdminApplication): AdminKanbanCase => {
   const createdAt = item.created_at || new Date().toISOString();
+  const applicationDate = String(item.application_date || item.created_at || createdAt);
   const ageHours = Math.max(0, Math.floor((Date.now() - new Date(createdAt).getTime()) / (1000 * 60 * 60)));
   const serviceCategory = normalizeServiceCategory(item.service_type, item.case_type, item.service_name);
   const isApostille = serviceCategory === "Apostille";
@@ -215,6 +217,7 @@ export const adminApplicationToKanbanCase = (item: AdminApplication): AdminKanba
   return {
     applicationId: item.id,
     createdAt,
+    applicationDate,
     updatedAt: item.updated_at || item.created_at || new Date().toISOString(),
     applicationStatus: String(item.application_status || ""),
     auditResult: String(item.audit_result || ""),
@@ -229,7 +232,7 @@ export const adminApplicationToKanbanCase = (item: AdminApplication): AdminKanba
     stage,
     nextAction: getNextAction(stage),
     assignedTo: item.assigned_staff ? String(item.assigned_staff) : null,
-    slaTimer: `${ageHours}h`,
+    slaTimer: formatSlaTimerDate(applicationDate),
     slaBreached: ageHours >= 24 * 7,
     isExpress: isExpressOrUrgentPlan(item.fee_plan_code, item.is_express),
   };

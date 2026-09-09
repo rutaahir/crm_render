@@ -184,6 +184,7 @@ export interface AdminDashboardOverview {
     loadStatus: string;
     revenue_total?: number;
     revenue_30d?: number;
+    revenue_window?: number;
     order_revenue?: number;
     audit_revenue?: number;
     full_revenue?: number;
@@ -550,6 +551,7 @@ export interface AdminTaskItem {
   id: number;
   application: number;
   application_reference: string;
+  application_date?: string | null;
   assigned_staff: number | null;
   assigned_staff_name?: string | null;
   assigned_staff_role?: StaffRole | string | null;
@@ -1388,6 +1390,7 @@ export type AdminService = {
   updated_at?: string;
   code_keyed?: boolean;
   code_keyed_warning?: string;
+  combo_components?: number[];
 };
 
 export type AdminServiceMeta = {
@@ -2223,11 +2226,19 @@ export const confirmStaffForgotPassword = async (token: string, newPassword: str
 
 export type TeamPerformancePeriod = "day" | "week" | "month" | "last_30" | "all";
 
-export const getAdminDashboardOverview = async (options?: { teamPeriod?: TeamPerformancePeriod }) => {
+export const getAdminDashboardOverview = async (options?: {
+  teamPeriod?: TeamPerformancePeriod;
+  teamFrom?: string;
+  teamTo?: string;
+  teamService?: string;
+}) => {
   const params = new URLSearchParams();
   if (options?.teamPeriod) {
     params.set("team_period", options.teamPeriod);
   }
+  if (options?.teamFrom) params.set("team_from", options.teamFrom);
+  if (options?.teamTo) params.set("team_to", options.teamTo);
+  if (options?.teamService) params.set("team_service", options.teamService);
   const query = params.toString();
   const path = query ? `/admin/dashboard/overview/?${query}` : "/admin/dashboard/overview/";
   const response = await adminAuthenticatedFetch(path, { method: "GET" });
@@ -3119,6 +3130,74 @@ export const sendAdminApplicationReminder = async (applicationId: number, type: 
     body: JSON.stringify({ type }),
   });
   return parseApiResponse<{ reference_number: string; type: string }>(response);
+};
+
+export interface PaymentReminderLog {
+  id: number;
+  application_id: number;
+  channel: string;
+  message: string;
+  sent_at: string | null;
+  sent_by: string | null;
+  reference_number?: string;
+}
+
+export const sendPaymentReminder = async (
+  applicationId: number,
+  payload: { channel: string; message: string },
+) => {
+  const response = await adminAuthenticatedFetch(`/admin/applications/${applicationId}/payment-reminder/`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  const res = await parseApiResponse<{
+    id: number;
+    application_id: number;
+    reference_number: string;
+    channel: string;
+    sent_at: string | null;
+    sent_by: string | null;
+    email_delivered?: boolean;
+    delivery_warning?: string | null;
+  }>(response);
+  return res.data;
+};
+
+export const sendBulkPaymentReminders = async (payload: {
+  application_ids: number[];
+  channel: string;
+  message: string;
+}) => {
+  const response = await adminAuthenticatedFetch(`/admin/payment-reminders/bulk/`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  const res = await parseApiResponse<{
+    sent_count: number;
+    failed_count: number;
+    logs: Array<{
+      id: number;
+      application_id: number;
+      reference_number: string;
+      channel: string;
+      sent_at: string | null;
+    }>;
+  }>(response);
+  return res.data;
+};
+
+export const getPaymentReminderLogs = async (applicationIds: number[]) => {
+  const ids = applicationIds.join(",");
+  const response = await adminAuthenticatedFetch(`/admin/payment-reminder-logs/?application_ids=${ids}`, {
+    method: "GET",
+  });
+  const res = await parseApiResponse<{
+    logs: Record<
+      string,
+      PaymentReminderLog
+    >;
+  }>(response);
+  return res.data?.logs || {};
 };
 
 export const setAdminPassportRenewalQuote = async (

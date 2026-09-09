@@ -7,6 +7,7 @@ import {
   LogOut,
   Menu,
   Search,
+  ChevronDown,
   User,
   X,
 } from "lucide-react";
@@ -36,6 +37,7 @@ export function TopHeader({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [openAlertCount, setOpenAlertCount] = useState(0);
   const [notifications, setNotifications] = useState<import("@/lib/admin-auth").AdminNotification[]>([]);
+  const [expandedNotificationId, setExpandedNotificationId] = useState<string | null>(null);
   const { logout, adminUser } = useAdminAuth();
   const router = useRouter();
   const pathname = usePathname();
@@ -324,7 +326,7 @@ export function TopHeader({
               onClick={() => {
                 setShowNotificationMenu((prev) => {
                   const next = !prev;
-                  if (next) void loadAlertSummary(true);
+                  if (next) void loadAlertSummary();
                   return next;
                 });
                 setShowProfileMenu(false);
@@ -359,34 +361,83 @@ export function TopHeader({
                   )}
                 </div>
 
-                <div className="max-h-80 overflow-y-auto">
+                <div className="max-h-[min(32rem,calc(100vh-12rem))] overflow-y-auto">
                   {notifications.length === 0 ? (
                     <p className="px-4 py-6 text-[15px] text-[#627D98]">No notifications yet.</p>
                   ) : (
-                    notifications.slice(0, 8).map((notification) => (
-                      <button
+                    notifications.map((notification) => {
+                      const notificationId = String(notification.id);
+                      const expanded = expandedNotificationId === notificationId;
+                      return (
+                      <div
                         key={String(notification.id)}
-                        type="button"
-                        onClick={() => openNotification(notification)}
-                        className="w-full text-left px-4 py-3 border-b border-[#F1F5F9] last:border-b-0 hover:bg-[#F8FAFC] transition-colors"
+                        className={`border-b border-[#F1F5F9] last:border-b-0 transition-colors ${
+                          notification.is_read ? "bg-white" : "bg-[#F8FBFA]"
+                        }`}
                       >
-                        <p className="text-[15px] text-[#102A43] leading-snug">{notification.message}</p>
-                        <p className="mt-1 text-xs text-[#829AB1]">
-                          {String(notification.severity || "").toLowerCase() === "super_critical"
-                            ? "Super Critical · "
-                            : String(notification.severity || "").toLowerCase() === "critical"
-                              ? "Critical · "
-                              : ""}
-                          {notification.type_label ? `${notification.type_label} · ` : ""}
-                          {new Date(notification.timestamp).toLocaleString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                            day: "2-digit",
-                            month: "short",
-                          })}
-                        </p>
-                      </button>
-                    ))
+                        <div className="flex items-start gap-2 px-4 py-3 hover:bg-[#F8FAFC]">
+                          <button
+                            type="button"
+                            onClick={() => openNotification(notification)}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <p className="text-[15px] text-[#102A43] leading-snug">{notification.message}</p>
+                            <p className="mt-1 text-xs text-[#829AB1]">
+                              {String(notification.severity || "").toLowerCase() === "super_critical"
+                                ? "Super Critical · "
+                                : String(notification.severity || "").toLowerCase() === "critical"
+                                  ? "Critical · "
+                                  : ""}
+                              {notification.type_label ? `${notification.type_label} · ` : ""}
+                              {new Date(notification.timestamp).toLocaleString([], {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                day: "2-digit",
+                                month: "short",
+                              })}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={expanded ? "Hide notification details" : "Show notification details"}
+                            aria-expanded={expanded}
+                            onClick={() => setExpandedNotificationId(expanded ? null : notificationId)}
+                            className="mt-0.5 rounded p-1 text-[#627D98] hover:bg-[#E6F7F2] hover:text-[#006F57]"
+                          >
+                            <ChevronDown className={`h-4 w-4 transition-transform ${expanded ? "rotate-180" : ""}`} />
+                          </button>
+                        </div>
+                        {expanded ? (
+                          <div className="space-y-2 border-t border-[#E5EAF0] bg-white px-4 py-3 text-xs text-[#486581]">
+                            <p><span className="font-semibold text-[#334E68]">What:</span> {notification.type_label || notification.message}</p>
+                            <p><span className="font-semibold text-[#334E68]">When:</span> {new Date(notification.timestamp).toLocaleString()}</p>
+                            {notification.actor || notification.assignee_name ? (
+                              <p><span className="font-semibold text-[#334E68]">Owner:</span> {notification.assignee_name || notification.actor}</p>
+                            ) : null}
+                            {notification.file_number || notification.application_id || notification.task_id ? (
+                              <p>
+                                <span className="font-semibold text-[#334E68]">Case/form:</span>{" "}
+                                {notification.file_number || (notification.application_id ? `Application #${notification.application_id}` : `Task #${notification.task_id}`)}
+                              </p>
+                            ) : null}
+                            {Array.isArray(notification.task_ids) && notification.task_ids.length > 0 ? (
+                              <p>
+                                <span className="font-semibold text-[#334E68]">Related tasks:</span>{" "}
+                                {notification.task_ids.map((task) => task.application__reference_number || `Task #${task.id}`).join(", ")}
+                              </p>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() => openNotification(notification)}
+                              className="font-semibold text-[#009877] hover:underline"
+                            >
+                              Open case or form
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                      );
+                    })
                   )}
                 </div>
               </div>

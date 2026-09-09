@@ -33,6 +33,7 @@ export type PublicPricingService = {
   total_fee: string | number;
   audit_fee?: string | number;
   service_type: ServiceTypeCode;
+  combo_components?: Array<number | { id?: number }>;
   category?: PricingCategoryId | string;
   category_name?: string;
   category_display_order?: number;
@@ -72,6 +73,8 @@ export type CatalogService = {
   isQuoteBased: boolean;
   isPopular: boolean;
   showOnHomepage: boolean;
+  comboComponentIds?: number[];
+  comboComponents?: CatalogService[];
   /** Marketing highlights kept for View details (API has no required-docs yet). */
   detailNotes: string[];
 };
@@ -93,10 +96,12 @@ const CATEGORY_LABELS: Record<string, string> = {
   evisa: "Indian Visa",
   passport: "Indian Passport",
   apostille: "Apostille",
+  combo: "Combo",
   audit: "Assessment",
   other: "Others",
-  pan_card: "PAN CARD SERVICE",
-  uncategorized: "PAN CARD SERVICE",
+  others: "Others",
+  pan_card: "Others",
+  uncategorized: "Others",
 };
 
 const DISPLAY_ORDER: ServiceTypeCode[] = [
@@ -368,8 +373,8 @@ export function getAuditFeeGbp(): number {
 
 export function categoryForServiceType(serviceType: ServiceTypeCode): PricingCategoryId {
   const key = String(serviceType || "").toLowerCase();
+  if (key === "combo") return "combo";
   if (key === "document_audit") return "oci";
-  if (key === "pan_card") return "pan_card";
   if (key === "apostille" || key.startsWith("apostille_")) return "apostille";
   if (
     key === "passport_renewal" ||
@@ -381,29 +386,31 @@ export function categoryForServiceType(serviceType: ServiceTypeCode): PricingCat
     return "passport";
   }
   if (key.startsWith("evisa") || key === "morocco_turkey_evisa") return "evisa";
-  if (key === "uk_passport_renewal" || key === "express_file" || key === "express") return "other";
+  if (key === "uk_passport_renewal" || key === "express_file" || key === "express" || key === "pan_card") return "other";
   if (key.includes("oci")) return "oci";
   return "other";
 }
 
 function normalizeCategory(raw: string | undefined, serviceType: ServiceTypeCode): PricingCategoryId {
   // Keep admin category slugs so drag-order and custom categories work on the public site.
-  if (String(serviceType || "").toLowerCase() === "document_audit") return "oci";
+  const normalizedServiceType = String(serviceType || "").toLowerCase();
+  if (normalizedServiceType === "combo") return "combo";
+  if (normalizedServiceType === "document_audit") return "oci";
   const key = (raw || "").trim().toLowerCase();
   if (!key || key === "audit") {
-    // Truly uncategorized catalog rows (e.g. PAN CARD SERVICE) stay outside OCI/Visa/etc.
-    if (!key && String(serviceType || "").toLowerCase() === "pan_card") {
-      return "pan_card";
-    }
     return categoryForServiceType(serviceType);
   }
+  if (key === "pan_card" || key === "uncategorized") return "other";
   return key;
 }
 
 function resolveCategoryName(rawName: string | undefined, category: PricingCategoryId): string {
+  const normCat = String(category || "").toLowerCase();
+  if (normCat === "combo") return "Combo";
+  if (normCat === "other" || normCat === "others") return "Others";
   const name = (rawName || "").trim();
-  if (name) return name;
-  return CATEGORY_LABELS[category] || category.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  if (name && name.toLowerCase() !== "other") return name;
+  return CATEGORY_LABELS[normCat] || normCat.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 /** Category listing URLs under /services — never reuse these as a product landing slug. */
@@ -477,6 +484,19 @@ export function hrefForServiceType(serviceType: ServiceTypeCode): string {
   return slug ? `/services/${slug}` : "/services";
 }
 
+function comboServiceSlug(service: Pick<CatalogService, "id" | "name">): string {
+  const nameSlug = slugForServiceType(service.name) || "package";
+  return `combo-${nameSlug}-${String(service.id).trim()}`;
+}
+
+/** Public marketing URL for one catalog row; combo rows need unique URLs. */
+export function hrefForCatalogService(service: Pick<CatalogService, "id" | "name" | "serviceType">): string {
+  if (String(service.serviceType || "").toLowerCase() === "combo") {
+    return `/services/${comboServiceSlug(service)}`;
+  }
+  return hrefForServiceType(service.serviceType);
+}
+
 export function publicSlugFromLandingHref(href: string): string | null {
   const match = String(href || "").match(/^\/services\/([^/?#]+)$/);
   const slug = match?.[1] || "";
@@ -489,13 +509,19 @@ export function findCatalogServiceByPublicSlug(
   services: CatalogService[],
 ): CatalogService | undefined {
   const expected = `/services/${String(slug || "").trim().toLowerCase()}`;
-  return services.find((row) => hrefForServiceType(row.serviceType) === expected);
+  return services.find((row) => hrefForCatalogService(row) === expected);
 }
 
 /** Start the application journey with this service already selected. */
 export function startHrefForServiceType(serviceType: ServiceTypeCode): string {
   const key = String(serviceType || "").toLowerCase().trim();
   if (!key || key === "document_audit") return "/services";
+  return `/dashboard/document-audit?start=1&service=${encodeURIComponent(key)}`;
+}
+
+export function startHrefForCatalogService(service: Pick<CatalogService, "id" | "serviceType">): string {
+  const key = String(service.serviceType || "").toLowerCase().trim();
+  if (!key || key === "document_audit" || key === "combo") return "/dashboard/document-audit?start=1";
   return `/dashboard/document-audit?start=1&service=${encodeURIComponent(key)}`;
 }
 
@@ -549,12 +575,17 @@ export function mapPublicService(raw: PublicPricingService): CatalogService {
       typeof raw.category_display_order === "number" && Number.isFinite(raw.category_display_order)
         ? raw.category_display_order
         : 999,
-    href: hrefForServiceType(serviceType),
+    href: hrefForCatalogService({ id: raw.id, name: raw.service_name, serviceType }),
     cta: ctaForServiceType(serviceType),
     auditCreditEligible: isAuditCreditEligible(serviceType),
     isQuoteBased: isQuoteBased(serviceType, totalFee),
     isPopular: serviceType === "new_oci",
     showOnHomepage: Boolean(raw.show_on_homepage),
+    comboComponentIds: (raw.combo_components || [])
+      .map((component) =>
+        typeof component === "object" ? Number(component.id) : Number(component),
+      )
+      .filter((id) => Number.isFinite(id)),
     detailNotes: DETAIL_NOTES[serviceType] ?? [],
   };
 }

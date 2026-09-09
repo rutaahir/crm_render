@@ -253,7 +253,7 @@ def _is_work_stage_resting(logs: list, work_stage: str) -> bool:
 		if not isinstance(metadata, dict):
 			metadata = {}
 		if (
-			action == STAFF_STAGE_ADVANCED
+			action in (STAFF_STAGE_ADVANCED, "staff_stage_auto_advanced")
 			and _normalize_kanban_stage(metadata.get("from_stage")) == work_stage
 		):
 			return False

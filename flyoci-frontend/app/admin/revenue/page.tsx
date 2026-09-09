@@ -8,12 +8,17 @@ import {
   getAdminDashboardOverview,
   isStaffOwnRevenueDashboard,
   listAdminApplications,
+  sendPaymentReminder,
   type AdminApplication,
+  type AdminApplicationDocument,
   type AdminDashboardOverview,
 } from "@/lib/admin-auth";
+import { SlideOverPanel } from "@/components/console/kanban/SlideOverPanel";
+import { loadAdminCaseSlideOver, adminApplicationToKanbanCase } from "@/components/console/kanban/caseSlideOver";
+import { type PipelineCase } from "@/lib/kanban";
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, LineChart, Line, Legend } from "recharts";
 import { motion } from "framer-motion";
-import { AlertCircle, BarChart3, Landmark, RefreshCw, TrendingUp, Users } from "lucide-react";
+import { AlertCircle, BarChart3, Landmark, RefreshCw, TrendingUp, Users, Send, ExternalLink, Mail, X } from "lucide-react";
 import toast from "react-hot-toast";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
 import { useAdminEmbedQuery, useIsAdminEmbedded } from "@/lib/admin-embed-query";
@@ -213,11 +218,96 @@ export default function RevenuePage() {
   const [staffFilter, setStaffFilter] = useState("all");
   const [search, setSearch] = useState("");
 
+  // ── SlideOver & Reminder states ──
+  const [slideOverAppId, setSlideOverAppId] = useState<number | null>(null);
+  const [slideOverCaseData, setSlideOverCaseData] = useState<PipelineCase | null>(null);
+  const [slideOverDetails, setSlideOverDetails] = useState<AdminApplication | null>(null);
+  const [slideOverDocuments, setSlideOverDocuments] = useState<AdminApplicationDocument[]>([]);
+  const [slideOverLoading, setSlideOverLoading] = useState(false);
+  const [slideOverDetailsError, setSlideOverDetailsError] = useState<string | null>(null);
+  const [slideOverDocumentsError, setSlideOverDocumentsError] = useState<string | null>(null);
+
+  const [reminderModalAppId, setReminderModalAppId] = useState<number | null>(null);
+  const [reminderMessage, setReminderMessage] = useState("");
+  const [reminderSending, setReminderSending] = useState(false);
+
+  const openSlideOver = useCallback((app: AdminApplication) => {
+    setSlideOverAppId(app.id);
+    setSlideOverCaseData(adminApplicationToKanbanCase(app));
+  }, []);
+
+  useEffect(() => {
+    if (!slideOverAppId) {
+      setSlideOverCaseData(null);
+      setSlideOverDetails(null);
+      setSlideOverDocuments([]);
+      setSlideOverDetailsError(null);
+      setSlideOverDocumentsError(null);
+      return;
+    }
+    setSlideOverLoading(true);
+    loadAdminCaseSlideOver(slideOverAppId)
+      .then((payload) => {
+        setSlideOverCaseData(payload.caseData);
+        setSlideOverDetails(payload.details);
+        setSlideOverDocuments(payload.documents);
+        setSlideOverDetailsError(payload.detailsError);
+        setSlideOverDocumentsError(payload.documentsError);
+      })
+      .catch((err) => {
+        console.error("Failed to load case details:", err);
+        toast.error(err instanceof Error ? err.message : "Failed to load case details.");
+      })
+      .finally(() => setSlideOverLoading(false));
+  }, [slideOverAppId]);
+
+  const openReminderModal = useCallback((app: AdminApplication) => {
+    const name = app.customer_name || "Customer";
+    setReminderModalAppId(app.id);
+    setReminderMessage(
+      `Dear ${name},\n\nThis is a friendly reminder regarding your pending payment for your application. Please complete the payment at your earliest convenience.\n\nThank you.`,
+    );
+  }, []);
+
+  const handleSendReminder = useCallback(async () => {
+    if (!reminderModalAppId) return;
+    setReminderSending(true);
+    try {
+      const res = await sendPaymentReminder(reminderModalAppId, {
+        channel: "email",
+        message: reminderMessage,
+      });
+      if (res?.email_delivered === false) {
+        toast(res.delivery_warning || "Payment reminder recorded, but email server is not configured.", { icon: "⚠️" });
+      } else {
+        toast.success("Payment reminder sent successfully.");
+      }
+      setReminderModalAppId(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to send reminder.");
+    } finally {
+      setReminderSending(false);
+    }
+  }, [reminderMessage, reminderModalAppId]);
+
+  const reminderAppName = useMemo(() => {
+    if (!reminderModalAppId) return "Customer";
+    const app = applications.find((a) => a.id === reminderModalAppId);
+    return app?.customer_name || app?.reference_number || "Customer";
+  }, [applications, reminderModalAppId]);
+
   const loadDashboard = useCallback(async () => {
     setLoading(true);
     try {
       const [payload, apps] = await Promise.all([
-        getAdminDashboardOverview(),
+        getAdminDashboardOverview(
+          period === "custom"
+            ? { teamFrom: customFrom, teamTo: customTo, teamService: serviceFilter !== "all" ? serviceFilter : undefined }
+            : {
+                teamPeriod: period === "last_30" ? "last_30" : period === "all" ? "all" : period === "today" ? "day" : period === "week" ? "week" : "month",
+                teamService: serviceFilter !== "all" ? serviceFilter : undefined,
+              },
+        ),
         listAdminApplications().catch(() => [] as AdminApplication[]),
       ]);
         setDashboardData(payload);
@@ -227,7 +317,7 @@ export default function RevenuePage() {
     } finally {
       setLoading(false);
       }
-  }, []);
+  }, [customFrom, customTo, period, serviceFilter]);
 
   useEffect(() => {
     void loadDashboard();
@@ -750,12 +840,13 @@ export default function RevenuePage() {
                   <th className="px-4 py-2.5 text-left">Service</th>
                   <th className="px-4 py-2.5 text-left">Status</th>
                   <th className="px-4 py-2.5 text-left">Amount due</th>
+                  <th className="px-4 py-2.5 text-center">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
                 {filteredPendingApps.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-[#627D98]">
+                    <td colSpan={6} className="px-4 py-8 text-center text-[#627D98]">
                       No outstanding cases match these filters.
                     </td>
                   </tr>
@@ -768,6 +859,26 @@ export default function RevenuePage() {
                       <td className="px-4 py-2.5 capitalize">{String(app.application_status || "—").replace(/_/g, " ")}</td>
                       <td className="px-4 py-2.5 font-semibold text-[#8D5E12]">
                         {formatInr(Number(app.amount_due_pence || 0) / 100)}
+                      </td>
+                      <td className="px-4 py-2.5 text-center whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openReminderModal(app)}
+                            title="Send payment reminder"
+                            className="inline-flex items-center gap-1 rounded-md border border-[#D9E1EA] bg-white px-2 py-1 text-[11px] font-semibold text-[#334E68] hover:border-[#009877]/40 hover:text-[#009877] transition-colors"
+                          >
+                            <Send className="h-3 w-3" /> Remind
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openSlideOver(app)}
+                            title="Open case details"
+                            className="inline-flex items-center gap-1 rounded-md border border-[#D9E1EA] bg-white px-2 py-1 text-[11px] font-semibold text-[#334E68] hover:border-[#33A1FD]/40 hover:text-[#33A1FD] transition-colors"
+                          >
+                            <ExternalLink className="h-3 w-3" /> Open
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -831,7 +942,7 @@ export default function RevenuePage() {
               <tr>
                 <th className="px-4 py-2.5 text-left">Staff</th>
                 <th className="px-4 py-2.5 text-left">Role</th>
-                <th className="px-4 py-2.5 text-left">Last 30 days</th>
+                    <th className="px-4 py-2.5 text-left">{periodShortLabel}</th>
                 <th className="px-4 py-2.5 text-left">All time</th>
                 <th className="px-4 py-2.5 text-left">Paid cases</th>
               </tr>
@@ -848,7 +959,7 @@ export default function RevenuePage() {
                   <tr key={staff.id}>
                     <td className="px-4 py-2.5 font-medium text-[#102A43]">{staff.name}</td>
                     <td className="px-4 py-2.5 capitalize">{String(staff.role || "").replace(/_/g, " ")}</td>
-                    <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_30d || 0))}</td>
+                    <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_window || staff.revenue_30d || 0))}</td>
                     <td className="px-4 py-2.5">{formatInr(Number(staff.revenue_total || 0))}</td>
                     <td className="px-4 py-2.5">{staff.paid_cases_total ?? 0}</td>
                   </tr>
@@ -865,6 +976,80 @@ export default function RevenuePage() {
           Refunds / disputes currently total {formatInr(refundsAmount)}. Acknowledge disputes within 4 business hours and retry failed payments at 15 min, 2 hr, and 24 hr.
       </div>
       ) : null}
+
+      {/* ── Reminder Modal ── */}
+      {reminderModalAppId !== null ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[#D9E1EA] bg-white p-5 shadow-[0_20px_60px_rgba(16,42,67,0.2)]">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-sm font-heading font-semibold text-[#102A43]">
+                  Send payment reminder
+                </h3>
+                <p className="text-xs text-[#627D98] mt-0.5">To: {reminderAppName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReminderModalAppId(null)}
+                className="rounded-md p-1 text-[#627D98] hover:bg-[#F5F7FA] transition-colors"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="text-[10px] font-semibold text-[#9AA5B4] uppercase tracking-wide">Channel</label>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#009877] bg-[#009877]/10 px-3 py-1.5 text-xs font-semibold text-[#009877]">
+                    <Mail className="h-3.5 w-3.5" /> Email
+                  </div>
+                </div>
+              </div>
+              <div>
+                <label className="text-[10px] font-semibold text-[#9AA5B4] uppercase tracking-wide">Message</label>
+                <textarea
+                  value={reminderMessage}
+                  onChange={(e) => setReminderMessage(e.target.value)}
+                  rows={5}
+                  className="mt-1 w-full rounded-lg border border-[#D9E1EA] bg-white px-3 py-2 text-sm text-[#102A43] focus:border-[#009877] focus:ring-1 focus:ring-[#009877]/30 outline-none resize-none"
+                />
+              </div>
+            </div>
+
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReminderModalAppId(null)}
+                className="rounded-lg border border-[#D9E1EA] px-3 py-1.5 text-xs font-semibold text-[#486581] hover:bg-[#F5F7FA] transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => { void handleSendReminder(); }}
+                disabled={reminderSending}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#009877] px-4 py-1.5 text-xs font-bold text-white hover:bg-[#007F63] disabled:opacity-50 transition-colors"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {reminderSending ? "Sending…" : "Send reminder"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* ── SlideOverPanel ── */}
+      <SlideOverPanel
+        isOpen={slideOverAppId !== null}
+        onClose={() => setSlideOverAppId(null)}
+        caseData={slideOverCaseData}
+        details={slideOverDetails}
+        documents={slideOverDocuments}
+        detailsLoading={slideOverLoading}
+        detailsError={slideOverDetailsError}
+        documentsError={slideOverDocumentsError}
+      />
     </motion.div>
   );
 }

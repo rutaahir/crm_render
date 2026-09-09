@@ -16,6 +16,7 @@ import {
   authenticatedFetch,
   createApplication,
   createAuditPaymentOrder,
+  createComboPaymentOrder,
   createCartFullPaymentOrder,
   createFullPaymentOrder,
   createMiscChargePaymentOrder,
@@ -409,7 +410,7 @@ const labelForService = (service?: ServiceId | null, fallback?: string): string 
 const mapCatalogServiceType = (value?: string | null): ServiceId | null => {
   if (!value) return null;
   const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  if (normalized === "document_audit") {
+  if (normalized === "document_audit" || normalized === "combo") {
     return null;
   }
   // Allow e-Visa catalog types so Start Order can preselect them (same as OCI/passport).
@@ -508,6 +509,8 @@ type DocumentAuditJourneyProps = {
   userEmail?: string;
   applicationId?: number;
   serviceType?: string;
+  serviceOptionId?: string;
+  pricingCountrySlug?: string;
   resumeReference?: string;
   startFresh?: boolean;
   auditResult?: string;
@@ -722,7 +725,7 @@ function DocumentRequirementBoxes({
   );
 }
 
-export function DocumentAuditJourney({ userEmail, applicationId: applicationIdProp, serviceType: serviceTypeProp, resumeReference, startFresh = false, auditResult: auditResultProp, amountDuePence: amountDuePenceProp, auditFeePence: auditFeePenceProp, showPersistentTracker: _showPersistentTracker = false, onUnreadCountChange }: DocumentAuditJourneyProps) {
+export function DocumentAuditJourney({ userEmail, applicationId: applicationIdProp, serviceType: serviceTypeProp, serviceOptionId, pricingCountrySlug, resumeReference, startFresh = false, auditResult: auditResultProp, amountDuePence: amountDuePenceProp, auditFeePence: auditFeePenceProp, showPersistentTracker: _showPersistentTracker = false, onUnreadCountChange }: DocumentAuditJourneyProps) {
   const router = useRouter();
   const { assessmentFee, services: catalogServices, loading: pricingLoading } = usePublicPricing();
   const { user } = useAuth();
@@ -2374,11 +2377,13 @@ const draftStage =
 const hasGeneratedChecklist = questionnaireChecklist.length > 0 || generatedChecklist.length > 0;
 const hasChecklistArtifacts = hasGeneratedChecklist || restoredChecklistCount > 0 || Boolean(resolvedAuditId);
 const hasQuestions = loadedQuestions.length > 0;
+const hasSavedAnswers = answersHaveValues(resumeAnswers);
 const needsQuestionnaire =
   hasQuestions &&
   !hasUploadedDocs &&
-  questionnaireChecklist.length === 0 &&
-  restoredChecklistCount === 0;
+  !hasSavedAnswers &&
+  restoredChecklistCount === 0 &&
+  !resolvedAuditId;
 const goQuestionsOrNext = async () => {
   if (hasQuestions) {
     setStage("questions");
@@ -3300,6 +3305,7 @@ if (needsQuestionnaire) {
     serviceOptionId: string;
     catalogId?: number | string | null;
     preferExpress?: boolean;
+    priorEVisaDisclosure?: any;
   };
 
   const optionById = new Map<
@@ -3349,6 +3355,7 @@ if (needsQuestionnaire) {
         serviceOptionId,
         catalogId,
         preferExpress: Boolean(entry.preferExpress),
+        priorEVisaDisclosure: entry.priorEVisaDisclosure,
       });
     }
   }
@@ -3382,7 +3389,17 @@ if (needsQuestionnaire) {
         applyingFrom: line.applicant.applyingFrom,
         pricingCountrySlug: pricingSlugFromCountryName(line.applicant.applyingFrom || ""),
         applicantEmailVerificationToken: line.applicant.emailVerificationToken || undefined,
+        has_prior_evisa: line.priorEVisaDisclosure?.hasPriorEVisa,
+        prior_evisa_type: line.priorEVisaDisclosure?.priorType,
+        prior_evisa_start_date: line.priorEVisaDisclosure?.startDate,
+        prior_evisa_end_date: line.priorEVisaDisclosure?.endDate,
+        prior_evisa_disclosed_at: line.priorEVisaDisclosure?.disclosedAt,
       });
+      if (payload.combo_reference_number) {
+        const payment = await createComboPaymentOrder(payload.combo_reference_number);
+        redirectToStripeCheckout(getStripeCheckoutUrl(payment));
+        return;
+      }
       const applicationId = Number(payload.application_id || 0);
       const referenceNumberCreated = String(payload.reference_number || "").trim();
       if (!Number.isFinite(applicationId) || applicationId <= 0 || !referenceNumberCreated) {
@@ -4806,10 +4823,11 @@ if (needsQuestionnaire) {
   });
 
   const categoryLabelFor = (category: string, categoryName?: string, serviceType?: string) => {
-    if (categoryName) return categoryName;
     const key = String(category || "").toLowerCase();
     const type = String(serviceType || "").toLowerCase();
-    if (key === "pan_card" || key === "uncategorized" || type === "pan_card") return "PAN CARD SERVICE";
+    if (key === "combo" || type === "combo") return "Combo";
+    if (key === "other" || key === "others" || key === "pan_card" || key === "uncategorized") return "Others";
+    if (categoryName && categoryName.toLowerCase() !== "other") return categoryName;
     return (
       (
         {
@@ -4817,9 +4835,11 @@ if (needsQuestionnaire) {
           passport: "Indian Passport",
           evisa: "Indian Visa",
           apostille: "Apostille",
+          combo: "Combo",
           other: "Others",
-          uncategorized: "PAN CARD SERVICE",
-          pan_card: "PAN CARD SERVICE",
+          others: "Others",
+          uncategorized: "Others",
+          pan_card: "Others",
         } as Record<string, string>
       )[key] || "Others"
     );
@@ -4830,10 +4850,11 @@ if (needsQuestionnaire) {
       const journeyId = mapCatalogServiceType(row.serviceType);
       const optionId = `svc-${row.id}`;
       const serviceType = String(row.serviceType || "").toLowerCase();
+      const rawCategory = String(row.category || "").toLowerCase();
       const categoryKey =
-        serviceType === "pan_card"
-          ? "pan_card"
-          : String(row.category || "other").toLowerCase() || "other";
+        serviceType === "combo" || rawCategory === "combo"
+          ? "combo"
+          : (rawCategory === "pan_card" || rawCategory === "uncategorized" || rawCategory === "others" ? "other" : (rawCategory || "other"));
       return {
         id: optionId,
         catalogId: row.id,
@@ -4893,7 +4914,7 @@ if (needsQuestionnaire) {
     }
   }
 
-  // Stable category order: OCI → Indian Passport → Indian Visa → Apostille → Others → PAN CARD
+  // Stable category order matching Admin: OCI → Indian Passport → Indian Visa → Apostille → Others → Combo
   const categoryRank = (key: string) => {
     const k = key.toLowerCase();
     if (k === "oci") return 0;
@@ -4901,7 +4922,7 @@ if (needsQuestionnaire) {
     if (k === "evisa") return 2;
     if (k === "apostille") return 3;
     if (k === "other" || k === "others") return 4;
-    if (k === "pan_card" || k === "uncategorized") return 5;
+    if (k === "combo") return 5;
     return 9;
   };
 
@@ -5117,7 +5138,8 @@ if (needsQuestionnaire) {
           ]
         : []),
     ]}
-    selectedServiceId={selectedService || serviceTypeProp || null}
+    selectedServiceId={serviceOptionId || selectedService || serviceTypeProp || null}
+    initialCountrySlug={pricingCountrySlug}
     showAllServicesInitially={showServicePicker && !selectedService}
     showExistingApplications={!startFresh}
     primaryApplicant={primaryApplicant}

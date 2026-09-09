@@ -204,7 +204,16 @@ export async function resolveServiceChecklist(
     };
     const questions = Array.isArray(data.questions) ? data.questions : [];
     const requirements = Array.isArray(data.requirements) ? data.requirements : [];
-    const checklist = requirements.map(mapRequirementToChecklistItem);
+    
+    const hasCatalogConditions = requirements.some((row) => Boolean(String(row.show_when_question_code || "").trim()));
+    const matchedRequirements = hasCatalogConditions
+      ? requirements.filter((row) => requirementMatchesAnswers(row, answers))
+      : requirements;
+    
+    // Fallback to all requirements if filtering somehow hides everything
+    const finalRequirements = matchedRequirements.length > 0 ? matchedRequirements : requirements;
+    
+    const checklist = finalRequirements.map(mapRequirementToChecklistItem);
     if (checklist.length) {
       return { questions, requirements, checklist };
     }

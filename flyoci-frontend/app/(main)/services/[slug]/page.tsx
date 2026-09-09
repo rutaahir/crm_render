@@ -2,8 +2,9 @@ import { CatalogServiceLanding } from "@/components/services/CatalogServiceLandi
 import { buildPageMetadata } from "@/lib/seo";
 import {
   fetchPublicPricing,
-  findCatalogServiceByPublicSlug,
   hrefForServiceType,
+  hrefForCatalogService,
+  findCatalogServiceByPublicSlug,
   publicSlugFromLandingHref,
 } from "@/lib/public-pricing";
 import { getServiceLandingCopy } from "@/lib/service-landing-copy";
@@ -14,13 +15,19 @@ export const revalidate = 60;
 
 async function loadService(slug: string) {
   const { services } = await fetchPublicPricing();
-  return findCatalogServiceByPublicSlug(slug, services);
+  const service = findCatalogServiceByPublicSlug(slug, services);
+  if (service?.serviceType === "combo") {
+    service.comboComponents = services.filter((candidate) =>
+      service.comboComponentIds?.includes(Number(candidate.id)),
+    );
+  }
+  return service;
 }
 
 export async function generateStaticParams() {
   const { services } = await fetchPublicPricing();
   const slugs = services
-    .map((row) => publicSlugFromLandingHref(hrefForServiceType(row.serviceType)))
+    .map((row) => publicSlugFromLandingHref(hrefForCatalogService(row)))
     .filter((slug): slug is string => Boolean(slug));
   return [...new Set(slugs)].map((slug) => ({ slug }));
 }

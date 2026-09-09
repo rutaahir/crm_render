@@ -104,6 +104,7 @@ export default function LoginPage() {
   const [info, setInfo] = useState("");
   const [captchaToken, setCaptchaToken] = useState("");
   const [captchaError, setCaptchaError] = useState("");
+  const [resendCooldown, setResendCooldown] = useState(0);
   const otpRef = useRef("");
   const verifyingRef = useRef(false);
   const finishingRef = useRef(false);
@@ -166,6 +167,13 @@ export default function LoginPage() {
     }
   }, [isAuthenticated, finishLogin]);
 
+  useEffect(() => {
+    if (resendCooldown > 0) {
+      const timer = setTimeout(() => setResendCooldown((c) => c - 1), 1000);
+      return () => clearTimeout(timer);
+    }
+  }, [resendCooldown]);
+
   const normalizedEmail = useMemo(() => email.trim(), [email]);
   const normalizedFullName = useMemo(() => fullName.trim(), [fullName]);
   const hasError = Boolean(localError || error);
@@ -204,6 +212,7 @@ export default function LoginPage() {
     try {
       const response = await authService.requestLoginOtp(normalizedEmail, token);
       setOtpRequested(true);
+      setResendCooldown(30);
       setStage("existingOtp");
       setInfo(
         response.otp
@@ -300,6 +309,7 @@ export default function LoginPage() {
         captchaToken: token,
       });
       setOtpRequested(true);
+      setResendCooldown(30);
       setStage("newOtp");
       setOtp("");
       if (response.prefill) {
@@ -537,10 +547,10 @@ export default function LoginPage() {
                   <button
                     type="button"
                     onClick={() => void handleResendExistingOtp()}
-                    disabled={requestingOtp || verifyingOtp}
+                    disabled={requestingOtp || verifyingOtp || resendCooldown > 0}
                     className="shrink-0 font-semibold text-[#1c64c8] hover:underline disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    Resend
+                    {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend"}
                   </button>
                 </div>
 
@@ -704,10 +714,10 @@ export default function LoginPage() {
                     <button
                       type="button"
                       onClick={() => void handleResendSignupOtp()}
-                      disabled={requestingOtp || verifyingOtp}
+                      disabled={requestingOtp || verifyingOtp || resendCooldown > 0}
                       className="shrink-0 font-semibold text-[#1c64c8] hover:underline disabled:cursor-not-allowed disabled:opacity-60"
                     >
-                      Resend
+                      {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend"}
                     </button>
                   </div>
                 ) : null}

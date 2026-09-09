@@ -61,10 +61,10 @@ export type ChecklistDocumentItem = {
   maxFileSizeMb?: number | null;
 };
 
-/** UI service ids used by DocumentAuditJourney → backend service_type */
 export function toBackendServiceType(serviceId: string | null | undefined): string | null {
   if (!serviceId) return null;
   const key = serviceId.trim().toLowerCase();
+  if (key === "combo") return null;
   const map: Record<string, string> = {
     "new-oci": "new_oci",
     "oci-renewal": "oci_renewal",

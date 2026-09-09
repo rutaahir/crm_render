@@ -165,6 +165,7 @@ export interface PipelineCase {
   stage: KanbanStage;
   assignedTo: string | null;
   slaTimer: string;
+  applicationDate?: string;
   slaBreached: boolean;
   /** Customer paid Express fee plan — treat as urgent. */
   isExpress?: boolean;
@@ -174,6 +175,20 @@ export interface KanbanColumnDefinition {
   id: KanbanStage;
   title: string;
   color: string;
+}
+
+/** SLA start date as `dd mm yyyy`, with elapsed hours in brackets. */
+export function formatSlaTimerDate(...values: Array<string | null | undefined>): string {
+  for (const value of values) {
+    if (!value) continue;
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) continue;
+    const day = String(date.getDate()).padStart(2, "0");
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const hours = Math.max(0, Math.floor((Date.now() - date.getTime()) / (1000 * 60 * 60)));
+    return `${day} ${month} ${date.getFullYear()} (${hours}h)`;
+  }
+  return "—";
 }
 
 /** Express / urgent fee plans — same priority treatment in the pipeline. */

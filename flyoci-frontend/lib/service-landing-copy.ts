@@ -1,5 +1,5 @@
 import type { CatalogService } from "@/lib/public-pricing";
-import { formatGbp, hrefForServiceType, startHrefForServiceType } from "@/lib/public-pricing";
+import { formatGbp, hrefForServiceType, startHrefForCatalogService, startHrefForServiceType } from "@/lib/public-pricing";
 
 export type ServiceLandingCopy = {
   eyebrow: string;
@@ -791,7 +791,7 @@ export function buildLayoutPricing(service: CatalogService) {
     lines: [{ label: "Service fee", value: feeLabel, highlight: true as const }],
     footnote: "Government fees may be paid separately as per the latest official rules.",
     ctaLabel: "Start application",
-    ctaHref: startHrefForServiceType(service.serviceType),
+    ctaHref: startHrefForCatalogService(service),
   };
 }
 

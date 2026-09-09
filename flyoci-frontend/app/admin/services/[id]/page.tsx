@@ -60,6 +60,7 @@ import {
 import { clearQuestionnaireCache } from "@/lib/questionnaire";
 import { DEFAULT_COUNTRY_OPTIONS } from "@/lib/country-states";
 import { clearPublicPricingCache } from "@/lib/public-pricing";
+import { SearchableMultiSelect } from "@/components/admin/SearchableMultiSelect";
 
 const fieldClass =
   "mt-1 w-full rounded-[8px] border border-[#D9E1EA] bg-white px-3 py-2 text-[15px] leading-5 text-[#102A43] placeholder:text-[#9AA8BC] outline-none transition focus:border-[#009877] focus:ring-2 focus:ring-[#009877]/15";
@@ -85,6 +86,7 @@ type FormState = {
   service_name: string;
   description: string;
   category: string;
+  is_combo: boolean;
   base_fee: string;
   audit_fee: string;
   is_active: boolean;
@@ -131,6 +133,8 @@ export default function AdminEditServicePage() {
     code_keyed_types: [],
   });
   const [service, setService] = useState<AdminService | null>(null);
+  const [availableServices, setAvailableServices] = useState<AdminService[]>([]);
+  const [comboComponentIds, setComboComponentIds] = useState<number[]>([]);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -219,8 +223,9 @@ export default function AdminEditServicePage() {
 
   const loadMeta = useCallback(async () => {
     try {
-      const payload = await listAdminServices({ page: 1, page_size: 1, active: "all" });
+      const payload = await listAdminServices({ page: 1, page_size: 200, active: "all" });
       setMeta(payload.meta || { service_types: [], categories: [], code_keyed_types: [] });
+      setAvailableServices(payload.services || []);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to load categories.");
     }
@@ -281,11 +286,13 @@ export default function AdminEditServicePage() {
         service_name: row.service_name || "",
         description: row.description || "",
         category: row.category || "",
+        is_combo: row.service_type === "combo",
         base_fee: String(row.base_fee ?? "0"),
         audit_fee: String(row.audit_fee ?? "15"),
         is_active: Boolean(row.is_active),
         show_on_homepage: Boolean(row.show_on_homepage),
       });
+      setComboComponentIds(row.combo_components || []);
       void loadExpressFeeMatrix(row);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to load service.");
@@ -433,6 +440,8 @@ export default function AdminEditServicePage() {
         service_name: form.service_name.trim(),
         description: form.description.trim(),
         category: form.category || null,
+        service_type: form.is_combo ? "combo" : service.service_type,
+        combo_component_ids: form.is_combo ? comboComponentIds : undefined,
         base_fee: form.base_fee,
         audit_fee: form.audit_fee.trim() === "" ? "0" : form.audit_fee,
         total_fee: form.base_fee,
@@ -995,6 +1004,30 @@ export default function AdminEditServicePage() {
                   <span className="text-[14px] font-semibold text-[#334E68]">Active on site</span>
                 </label>
               </div>
+
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.is_combo}
+                  disabled={service.service_type === "combo"}
+                  onChange={(e) => setForm((f) => ({ ...f, is_combo: e.target.checked }))}
+                  className="h-4 w-4 rounded border-[#D9E1EA]"
+                />
+                <span className="text-[14px] font-semibold text-[#334E68]">This is a Combo Package</span>
+              </label>
+
+              {form.is_combo ? (
+                <label className="block">
+                  <span className={labelClass}>Combo components</span>
+                  <SearchableMultiSelect
+                    options={availableServices
+                      .filter((row) => row.id !== service.id && row.service_type !== "combo")
+                      .map((row) => ({ id: row.id, label: row.service_name }))}
+                    selectedIds={comboComponentIds}
+                    onChange={setComboComponentIds}
+                  />
+                </label>
+              ) : null}
 
               <label className="flex items-center gap-2">
                 <input

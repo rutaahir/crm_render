@@ -22,9 +22,9 @@ export const STAFF_STAGE_FLOW: Partial<Record<KanbanStage, StaffStageFlowConfig>
   ASSESSMENT_PENDING: {
     workStage: "ASSESSMENT_PENDING",
     completedStage: "ASSESSMENT_COMPLETED",
-    completedLabel: "Move to Assessment Completed",
+    completedLabel: "Complete Assessment",
     restingLabel: "Assessment complete",
-    hasDistinctCompletedColumn: true,
+    hasDistinctCompletedColumn: false,
     nextLabel: (ctx) =>
       isApplicationFullyPaid(ctx.details || {})
         ? "Move to Form Filling"
@@ -32,7 +32,7 @@ export const STAFF_STAGE_FLOW: Partial<Record<KanbanStage, StaffStageFlowConfig>
     resolveNextStage: (ctx) => {
       if (String(ctx.details?.audit_result || "").toLowerCase() !== "green") return null;
       return isApplicationFullyPaid(ctx.details || {})
-        ? stageAfterPayment(ctx.details?.stage, ctx.hasDocuments)
+        ? (stageAfterPayment(ctx.details?.stage, ctx.hasDocuments) || "FORM_FILLING")
         : "PAYMENT_PENDING";
     },
   },
@@ -107,7 +107,7 @@ function isWorkStageResting(details: AdminApplication | null, workStage: KanbanS
   for (let i = logs.length - 1; i >= 0; i--) {
     const log = logs[i];
     if (
-      log.action === STAFF_STAGE_ADVANCED
+      (log.action === STAFF_STAGE_ADVANCED || log.action === "staff_stage_auto_advanced")
       && String(log.metadata?.from_stage || "").toUpperCase() === workStage
     ) {
       return false;

@@ -605,6 +605,7 @@ class ServiceSerializer(serializers.ModelSerializer):
     category_name = serializers.SerializerMethodField()
     category_display_order = serializers.SerializerMethodField()
     plans = serializers.SerializerMethodField()
+    combo_components = serializers.SerializerMethodField()
 
     class Meta:
         model = Service
@@ -622,6 +623,7 @@ class ServiceSerializer(serializers.ModelSerializer):
             "category_name",
             "category_display_order",
             "plans",
+            "combo_components",
             "processing_time_days",
             "is_active",
             "show_on_homepage",
@@ -632,17 +634,35 @@ class ServiceSerializer(serializers.ModelSerializer):
     def get_category(self, obj):
         if obj.category_id and getattr(obj, "category", None):
             return obj.category.slug
+        if getattr(obj, "service_type", "") == "combo":
+            return "combo"
         return "other"
 
     def get_category_name(self, obj):
         if obj.category_id and getattr(obj, "category", None):
             return obj.category.name
-        return "Other"
+        if getattr(obj, "service_type", "") == "combo":
+            return "Combo"
+        return "Others"
+
+    def get_combo_components(self, obj):
+        """Return full combo component data (not just IDs) for frontend routing"""
+        return [
+            {
+                "id": comp.id,
+                "name": comp.service_name,
+                "serviceType": comp.service_type,
+                "totalFee": comp.total_fee,
+            }
+            for comp in obj.combo_components.all()
+        ]
 
     def get_category_display_order(self, obj):
         if obj.category_id and getattr(obj, "category", None):
             return int(obj.category.display_order or 0)
-        return 999
+        if getattr(obj, "service_type", "") == "combo":
+            return 60
+        return 50
 
     def get_plans(self, obj):
         plans = obj.fee_plans.filter(is_active=True).order_by("display_order", "id")
@@ -660,6 +680,11 @@ class ApplicationSerializer(serializers.ModelSerializer):
     latest_audit_id = serializers.SerializerMethodField()
     is_express = serializers.SerializerMethodField()
     pending_misc_charge_count = serializers.SerializerMethodField()
+    combo_group_reference = serializers.SerializerMethodField()
+
+    def get_combo_group_reference(self, obj):
+        combo_group = getattr(obj, "combo_group", None)
+        return combo_group.reference_number if combo_group else None
 
     def get_service_name(self, obj):
         service = getattr(obj, "service", None)
@@ -783,6 +808,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "document_count",
             "latest_audit_id",
             "pending_misc_charge_count",
+            "combo_group_reference",
             "application_status",
             "application_date",
             "submission_date",
@@ -1058,6 +1084,7 @@ class TaskSerializer(serializers.ModelSerializer):
     assigned_staff_name = serializers.CharField(source='assigned_staff.full_name', read_only=True)
     assigned_staff_id = serializers.IntegerField(source='assigned_staff.id', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
+    application_date = serializers.DateTimeField(source='application.application_date', read_only=True)
     customer_name = serializers.SerializerMethodField()
     task_label = serializers.SerializerMethodField()
     is_express = serializers.SerializerMethodField()
@@ -1069,6 +1096,7 @@ class TaskSerializer(serializers.ModelSerializer):
             'id',
             'application',
             'application_reference',
+            'application_date',
             'customer_name',
             'fee_plan_code',
             'is_express',
@@ -1121,6 +1149,7 @@ class TaskListSerializer(serializers.ModelSerializer):
     assigned_staff_role = serializers.CharField(source='assigned_staff.role', read_only=True)
     completed_by_name = serializers.CharField(source='completed_by.full_name', read_only=True)
     application_reference = serializers.CharField(source='application.reference_number', read_only=True)
+    application_date = serializers.DateTimeField(source='application.application_date', read_only=True)
     service_name = serializers.SerializerMethodField()
     customer_name = serializers.SerializerMethodField()
     task_label = serializers.SerializerMethodField()
@@ -1138,6 +1167,7 @@ class TaskListSerializer(serializers.ModelSerializer):
             'id',
             'application',
             'application_reference',
+            'application_date',
             'service_name',
             'assigned_staff',
             'assigned_staff_name',

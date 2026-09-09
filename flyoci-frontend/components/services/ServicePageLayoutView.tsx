@@ -39,6 +39,8 @@ export type ServicePageLayoutProps = {
   extraHeroContent?: React.ReactNode;
   /** Catalog service_type — enables country dropdown + live fee from /services/<id>/price/ */
   serviceType?: string;
+  /** Unique start-order option id for catalog rows that share a service type (e.g. combo rows). */
+  startServiceOptionId?: string;
   pricing: {
     title?: string;
     lines: PricingLine[];
@@ -65,6 +67,7 @@ export function ServicePageLayoutView({
   bulletPoints,
   extraHeroContent,
   serviceType,
+  startServiceOptionId,
   pricing,
   stats,
   whoFor,
@@ -100,9 +103,12 @@ export function ServicePageLayoutView({
 
   const startHref = useMemo(() => {
     let href = pricing.ctaHref;
-    if (serviceType && countrySlug && href.startsWith("/")) {
+    if (serviceType && href.startsWith("/")) {
       const url = new URL(href, "https://flyoci.local");
-      url.searchParams.set("country", countrySlug);
+      url.searchParams.set("service", startServiceOptionId || serviceType);
+      if (countrySlug) {
+        url.searchParams.set("country", countrySlug);
+      }
       href = `${url.pathname}${url.search}`;
     }
     return isAuthenticated || !href.startsWith("/")

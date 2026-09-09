@@ -169,7 +169,8 @@ export default function DashboardApplicationsPage() {
   const openApplication = async (referenceNumber: string) => {
     const selected = applications.find((item) => item.reference_number === referenceNumber);
     const normalizedServiceType = String(selected?.service_type || "").toLowerCase();
-    const isEVisa = normalizedServiceType.startsWith("evisa");
+    const isCombo = Boolean(selected?.combo_group_reference);
+    const isEVisa = !isCombo && normalizedServiceType.startsWith("evisa");
 
     if (!isEVisa) {
       router.push(`/dashboard/document-audit?reference=${encodeURIComponent(referenceNumber)}&resume=1`);
@@ -190,7 +191,8 @@ export default function DashboardApplicationsPage() {
   const openApplicationDetails = (referenceNumber: string) => {
     const selected = applications.find((item) => item.reference_number === referenceNumber);
     const normalizedServiceType = String(selected?.service_type || "").toLowerCase();
-    const isEVisa = normalizedServiceType.startsWith("evisa");
+    const isCombo = Boolean(selected?.combo_group_reference);
+    const isEVisa = !isCombo && normalizedServiceType.startsWith("evisa");
     if (isEVisa) {
       router.push(`/indian-e-visa?case=${encodeURIComponent(referenceNumber)}&view=details`);
       return;

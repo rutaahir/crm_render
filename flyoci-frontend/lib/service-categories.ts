@@ -36,6 +36,12 @@ export const SERVICE_CATEGORY_META: Record<string, ServiceCategoryMeta> = {
       "UK and US documents legalised for use in India — same guided journey with catalog fees at checkout.",
     href: "/services/apostille",
   },
+  combo: {
+    title: "Combo packages",
+    shortTitle: "Combo",
+    description: "Save time with bundled FlyOCI services prepared through one guided application journey.",
+    href: "/services/combo",
+  },
   other: {
     title: "Others",
     shortTitle: "Others",
@@ -172,7 +178,11 @@ export function groupServicesByCategory(
 }
 
 export function splitPrimaryAndOtherServiceGroups(groups: ServiceCategoryGroup[]) {
-  const primaryGroups = groups.filter((group) => !SERVICE_OTHER_CATEGORY_IDS.has(group.id));
-  const otherGroups = groups.filter((group) => SERVICE_OTHER_CATEGORY_IDS.has(group.id));
+  const primaryGroups = groups.filter(
+    (group) => !SERVICE_OTHER_CATEGORY_IDS.has(group.id) && group.id !== "combo",
+  );
+  const otherGroups = groups.filter(
+    (group) => SERVICE_OTHER_CATEGORY_IDS.has(group.id) || group.id === "combo",
+  );
   return { primaryGroups, otherGroups };
 }

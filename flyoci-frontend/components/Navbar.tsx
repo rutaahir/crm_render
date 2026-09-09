@@ -10,7 +10,7 @@ import { Button } from "./ui/Button";
 import Image from "next/image";
 import { useAuth } from "@/context/AuthContext";
 import { usePublicPricing } from "@/hooks/usePublicPricing";
-import { hrefForServiceType } from "@/lib/public-pricing";
+import { hrefForCatalogService } from "@/lib/public-pricing";
 import { groupServicesByCategory, splitPrimaryAndOtherServiceGroups } from "@/lib/service-categories";
 
 const baseNavLinks = [
@@ -409,7 +409,7 @@ export function Navbar() {
                                 {group.services.map((service) => (
                                   <Link
                                     key={String(service.id)}
-                                    href={hrefForServiceType(service.serviceType)}
+                                    href={hrefForCatalogService(service)}
                                     className="block py-1.5 text-[15px] font-medium text-[#334e68] hover:text-primary"
                                   >
                                     {service.name}
@@ -430,7 +430,7 @@ export function Navbar() {
                                 {group.services.map((service) => (
                                   <Link
                                     key={String(service.id)}
-                                    href={hrefForServiceType(service.serviceType)}
+                                    href={hrefForCatalogService(service)}
                                     className="block py-1.5 text-center text-[15px] font-medium text-[#334e68] hover:text-primary"
                                   >
                                     {service.name}
@@ -499,15 +499,7 @@ export function Navbar() {
                     </div>
 
                     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-white">
-                      <div
-                        className={`grid gap-0 px-3 py-5 sm:px-5 ${
-                          primaryGroups.length >= 4
-                            ? "grid-cols-2 xl:grid-cols-4"
-                            : primaryGroups.length === 3
-                              ? "grid-cols-1 md:grid-cols-3"
-                              : "grid-cols-1 sm:grid-cols-2"
-                        }`}
-                      >
+                      <div className="flex flex-wrap justify-center gap-y-0 px-3 py-5 sm:px-5">
                         {pricingLoading && primaryGroups.length === 0
                           ? Array.from({ length: 4 }).map((_, i) => (
                               <div key={i} className="animate-pulse space-y-3 px-4 py-2">
@@ -519,7 +511,13 @@ export function Navbar() {
                           : primaryGroups.map((group, index) => (
                               <div
                                 key={group.id}
-                                className={`px-4 py-2 ${
+                                className={`shrink-0 px-4 py-2 ${
+                                  primaryGroups.length >= 4
+                                    ? "basis-full sm:basis-1/2 xl:basis-1/4"
+                                    : primaryGroups.length === 3
+                                      ? "basis-full md:basis-1/3"
+                                      : "basis-full sm:basis-1/2"
+                                } ${
                                   index > 0 ? "border-t border-[#eef3f9] xl:border-t-0 xl:border-l" : ""
                                 }`}
                               >
@@ -533,7 +531,7 @@ export function Navbar() {
                                   {group.services.map((service) => (
                                     <li key={String(service.id)}>
                                       <Link
-                                        href={hrefForServiceType(service.serviceType)}
+                                        href={hrefForCatalogService(service)}
                                         className="block rounded-lg px-2 py-2.5 text-[15px] font-medium leading-snug text-[#102a43] transition-colors hover:bg-[#f4f8ff] hover:text-[#1c69dd]"
                                         onClick={() => setActiveDropdown(false)}
                                       >
@@ -548,8 +546,9 @@ export function Navbar() {
 
                       {otherGroups.length > 0 ? (
                         <div className="border-t border-[#eef3f9] bg-white px-4 py-5 sm:px-6">
+                          <div className="mx-auto grid w-full max-w-2xl gap-8 sm:grid-cols-2">
                           {otherGroups.map((group) => (
-                            <div key={group.id} className="mx-auto w-full max-w-sm">
+                            <div key={group.id} className="w-full text-center">
                               <Link
                                 href={group.href}
                                 className="mb-3 block text-[15px] font-bold leading-snug text-[#1c69dd] transition-colors hover:text-[#155fc4]"
@@ -560,8 +559,8 @@ export function Navbar() {
                                 {group.services.map((service) => (
                                   <li key={String(service.id)} className="w-full">
                                     <Link
-                                      href={hrefForServiceType(service.serviceType)}
-                                      className="block w-full rounded-lg px-2 py-2.5 text-left text-[15px] font-medium leading-snug text-[#102a43] transition-colors hover:bg-[#f4f8ff] hover:text-[#1c69dd]"
+                                      href={hrefForCatalogService(service)}
+                                      className="block w-full rounded-lg px-2 py-2.5 text-center text-[15px] font-medium leading-snug text-[#102a43] transition-colors hover:bg-[#f4f8ff] hover:text-[#1c69dd]"
                                       onClick={() => setActiveDropdown(false)}
                                     >
                                       {service.name}
@@ -571,6 +570,7 @@ export function Navbar() {
                               </ul>
                             </div>
                           ))}
+                          </div>
                         </div>
                       ) : null}
                     </div>

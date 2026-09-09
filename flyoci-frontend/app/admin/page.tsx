@@ -4,6 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { StatCard } from "@/components/ui/console/StatCard";
 import {
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
   Users,
   Briefcase,
   IndianRupee,
@@ -380,6 +383,17 @@ export default function ConsoleDashboard() {
   } | null>(null);
   const [needHelpBusy, setNeedHelpBusy] = useState(false);
   const [needHelpMessage, setNeedHelpMessage] = useState("");
+  const [sortKey, setSortKey] = useState<"due" | "case" | "customer" | "service" | "task" | "status" | "completedBy" | null>(null);
+  const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
+
+  const handleSort = (key: "due" | "case" | "customer" | "service" | "task" | "status" | "completedBy") => {
+    if (sortKey === key) {
+      setSortDirection(sortDirection === "asc" ? "desc" : "asc");
+    } else {
+      setSortKey(key);
+      setSortDirection("asc");
+    }
+  };
 
   const handleEmbedChrome = useCallback((next: AdminPageChromeConfig | null) => {
     setEmbedChrome(next);
@@ -1140,18 +1154,76 @@ const handleMarkComplete = async (task: { id: number; applicationId: number; ref
         <table className="w-full min-w-[880px] border-collapse text-left text-sm">
           <thead className="bg-[#F8FAFC] text-[11px] uppercase tracking-wide text-[#627D98]">
             <tr className="border-b border-[#E5EAF0]">
-              <th className="px-3 py-2 font-semibold">Due</th>
-              <th className="px-3 py-2 font-semibold">Case</th>
-              <th className="px-3 py-2 font-semibold">Customer</th>
-              <th className="px-3 py-2 font-semibold">Service</th>
-              <th className="px-3 py-2 font-semibold">Task</th>
-              <th className="px-3 py-2 font-semibold">Status</th>
-              <th className="px-3 py-2 font-semibold">Completed by</th>
+              {[
+                { key: "due", label: "Due" },
+                { key: "case", label: "Case" },
+                { key: "customer", label: "Customer" },
+                { key: "service", label: "Service" },
+                { key: "task", label: "Task" },
+                { key: "status", label: "Status" },
+                { key: "completedBy", label: "Completed by" },
+              ].map((col) => (
+                <th
+                  key={col.key}
+                  className="px-3 py-2 font-semibold cursor-pointer select-none group hover:text-[#102A43]"
+                  onClick={() => handleSort(col.key as any)}
+                >
+                  <div className="flex items-center gap-1.5">
+                    {col.label}
+                    {sortKey === col.key ? (
+                      sortDirection === "asc" ? (
+                        <ArrowUp className="w-3 h-3 text-[#0B69B7]" />
+                      ) : (
+                        <ArrowDown className="w-3 h-3 text-[#0B69B7]" />
+                      )
+                    ) : (
+                      <ArrowUpDown className="w-3 h-3 opacity-0 group-hover:opacity-100 transition-opacity" />
+                    )}
+                  </div>
+                </th>
+              ))}
               <th className="px-3 py-2 font-semibold text-right">Action</th>
             </tr>
           </thead>
           <tbody>
-            {tasks.slice().sort(compareExpressFirst).map((task) => {
+            {tasks.slice().sort((a, b) => {
+              if (!sortKey) return compareExpressFirst(a, b);
+              let valA: any = "";
+              let valB: any = "";
+              switch (sortKey) {
+                case "due":
+                  valA = new Date(a.deadline || 0).getTime();
+                  valB = new Date(b.deadline || 0).getTime();
+                  break;
+                case "case":
+                  valA = a.application_reference || "";
+                  valB = b.application_reference || "";
+                  break;
+                case "customer":
+                  valA = (a.customer_name || "").toLowerCase();
+                  valB = (b.customer_name || "").toLowerCase();
+                  break;
+                case "service":
+                  valA = (a.service_name || "").toLowerCase();
+                  valB = (b.service_name || "").toLowerCase();
+                  break;
+                case "task":
+                  valA = formatTaskTypeLabel(a).toLowerCase();
+                  valB = formatTaskTypeLabel(b).toLowerCase();
+                  break;
+                case "status":
+                  valA = formatTaskDisplayStatus(a).toLowerCase();
+                  valB = formatTaskDisplayStatus(b).toLowerCase();
+                  break;
+                case "completedBy":
+                  valA = (a.completed_by_name || "").toLowerCase();
+                  valB = (b.completed_by_name || "").toLowerCase();
+                  break;
+              }
+              if (valA < valB) return sortDirection === "asc" ? -1 : 1;
+              if (valA > valB) return sortDirection === "asc" ? 1 : -1;
+              return 0;
+            }).map((task) => {
               const status = String(task.status || "").toLowerCase();
               const isCompleted = status === "completed";
               const isCancelled = status === "cancelled";

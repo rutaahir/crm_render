@@ -71,7 +71,7 @@ _load_env_file(BASE_DIR / ".env")
 SECRET_KEY = "django-insecure-k(*gg3wylo*fyg7)v^0kitrdcla0@tkx*r-bbgm6!q5sk%-xor"
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.getenv("DEBUG", "False").lower() == "true"
 
 ALLOWED_HOSTS = ["*"]
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getAdminDashboardOverview,
   getAdminInternalMessagesFeed,
@@ -11,12 +11,13 @@ import {
   type AdminTaskItem,
 } from "@/lib/admin-auth";
 import { motion } from "framer-motion";
-import { Briefcase, RefreshCw, UserCog, Users } from "lucide-react";
+import { Briefcase, ChevronDown, RefreshCw, UserCog, Users } from "lucide-react";
 import toast from "react-hot-toast";
 import { useSetAdminPageChrome } from "@/components/console/AdminPageChromeContext";
 import AdminStaffPage from "@/app/admin/staff/page";
 import { WorkloadView } from "@/components/console/workload/WorkloadView";
 import {
+  StaffHoverSelect,
   StaffWorkloadSlideOver,
   type StaffWorkloadSummary,
 } from "@/components/console/workload/StaffWorkloadSlideOver";
@@ -259,24 +260,16 @@ export default function TeamPage() {
             <p className="text-xs text-[#627D98]">
               Efficiency % = completed ÷ assigned. Choose a staff member to open their cases.
             </p>
-            <label className="block text-sm sm:w-72">
+            <div className="block text-sm sm:w-72">
               <span className="text-xs font-semibold text-[#486581]">View staff cases</span>
-              <select
-                value={selectedStaff?.id ?? ""}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  if (Number.isFinite(value) && value > 0) handleSelectStaffId(value);
-                }}
-                className={filterFieldClass}
-              >
-                <option value="">Choose staff…</option>
-                {mergedRows.map((row) => (
-                  <option key={row.id} value={row.id}>
-                    {row.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+              <StaffHoverSelect
+                options={mergedRows.map((row) => ({ id: row.id, name: row.name, role: String(row.role) }))}
+                value={selectedStaff?.id ?? null}
+                placeholder="Choose staff…"
+                onChange={handleSelectStaffId}
+                className="mt-1"
+              />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -305,7 +298,7 @@ export default function TeamPage() {
             <div className="px-3 py-2 border-b border-[#E5EAF0] flex items-center justify-between">
               <div>
                 <h2 className="text-sm font-heading font-semibold text-[#102A43]">Team performance table</h2>
-                <p className="text-[11px] text-[#627D98]">Pick staff from the dropdown, or click a row</p>
+                <p className="text-[11px] text-[#627D98]">Hover or click a staff row to view workload & cases</p>
               </div>
               <span className="text-xs text-[#627D98]">
                 {filteredRows.length} / {mergedRows.length} staff
@@ -323,12 +316,15 @@ export default function TeamPage() {
                     <th className="px-3 py-2 text-left text-xs">SLA Breach</th>
                     <th className="px-3 py-2 text-left text-xs">Efficiency %</th>
                     <th className="px-3 py-2 text-left text-xs">Badge</th>
+                    <th className="px-3 py-2 w-10 text-right text-xs">
+                      <span className="sr-only">Open</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5EAF0] text-[#334E68]">
                   {filteredRows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-3 py-8 text-center text-xs text-[#627D98]">
+                      <td colSpan={9} className="px-3 py-8 text-center text-xs text-[#627D98]">
                         No staff match this KPI filter.
                       </td>
                     </tr>
@@ -336,10 +332,11 @@ export default function TeamPage() {
                     filteredRows.map((member) => (
                       <tr
                         key={member.id}
-                        className={`cursor-pointer transition-colors hover:bg-[#F8FCFF] ${
+                        className={`group cursor-pointer transition-colors hover:bg-[#F8FCFF] ${
                           selectedStaff?.id === member.id ? "bg-[#EFF7FF]" : ""
                         }`}
                         onClick={() => openStaffSummary(member)}
+                        onMouseEnter={() => openStaffSummary(member)}
                       >
                         <td className="px-3 py-2 text-xs">
                           <span className="font-semibold text-[#102A43]">{member.name}</span>
@@ -354,6 +351,21 @@ export default function TeamPage() {
                           {member.accuracy == null ? "—" : `${Number(member.accuracy).toFixed(1)}%`}
                         </td>
                         <td className="px-3 py-2 text-xs">{member.badge}</td>
+                        <td className="px-3 py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openStaffSummary(member);
+                            }}
+                            onMouseEnter={() => openStaffSummary(member)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#D9E1EA] bg-white text-[#486581] shadow-sm transition hover:border-[#009877] hover:bg-[#F0FDF4] hover:text-[#009877] focus:outline-none focus:ring-2 focus:ring-[#009877]/20"
+                            title={`View ${member.name}'s cases`}
+                            aria-label={`View ${member.name}'s cases`}
+                          >
+                            <ChevronDown className="h-4 w-4 transition-transform group-hover:translate-y-0.5" />
+                          </button>
+                        </td>
                       </tr>
                     ))
                   )}

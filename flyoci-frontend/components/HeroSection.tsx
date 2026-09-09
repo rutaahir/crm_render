@@ -12,7 +12,7 @@ import {
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { usePublicPricing } from "@/hooks/usePublicPricing";
-import { formatGbp, hrefForServiceType, type CatalogService } from "@/lib/public-pricing";
+import { formatGbp, hrefForCatalogService, type CatalogService } from "@/lib/public-pricing";
 import { home } from "@/components/home/homeTheme";
 
 type ServiceKey = string;
@@ -34,7 +34,7 @@ const BLURB_BY_CATEGORY: Record<string, string> = {
 
 function landingHrefForService(service: CatalogService): string {
   if (service.serviceType === "document_audit") return "/services";
-  return hrefForServiceType(service.serviceType);
+  return hrefForCatalogService(service);
 }
 
 function priceLabel(service: CatalogService): string {
@@ -71,7 +71,7 @@ export default function HeroSection() {
         label: string;
         blurb: string;
         icon: React.ComponentType<{ className?: string }>;
-        options: Array<{ label: string; href: string; price: string; serviceType: string }>;
+        options: Array<{ id: number | string; label: string; href: string; price: string; serviceType: string }>;
       }
     >();
 
@@ -81,6 +81,7 @@ export default function HeroSection() {
         rawKey === "pan_card" || rawKey === "uncategorized" ? "other" : rawKey;
       const existing = byCategory.get(key);
       const option = {
+        id: service.id,
         label: service.name,
         href: landingHrefForService(service),
         price: priceLabel(service),
@@ -301,7 +302,7 @@ export default function HeroSection() {
                                 const isOptSelected = groupSelectedLabel === opt.label;
                                 return (
                                   <button
-                                    key={opt.serviceType || opt.label}
+                                    key={`${opt.serviceType}-${opt.id}`}
                                     type="button"
                                     onClick={() =>
                                       setSelectedOptions((prev) => ({

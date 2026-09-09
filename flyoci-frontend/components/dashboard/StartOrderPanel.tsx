@@ -36,6 +36,14 @@ import {
   setStoredPricingCountrySlug,
 } from "@/lib/service-country-pricing";
 import { isPipelineCaseCompleted } from "@/lib/kanban";
+import {
+  PriorEVisaCheckModal,
+  type PriorEVisaDisclosure,
+  DURATION_EVISA_TYPES,
+  EVISA_TYPE_LABELS,
+  isEVisaBlocked,
+  normalizeEVisaType,
+} from "@/components/dashboard/PriorEVisaCheckModal";
 
 export type StartOrderServiceOption = {
   id: string;
@@ -68,6 +76,7 @@ export type StartOrderApplicant = {
 type StartOrderPanelProps = {
   services: StartOrderServiceOption[];
   selectedServiceId: string | null;
+  initialCountrySlug?: string;
   showAllServicesInitially?: boolean;
   /** When false, hide the resume list (e.g. starting a new service from navbar). */
   showExistingApplications?: boolean;
@@ -90,6 +99,7 @@ export type StartOrderCartEntry = {
   serviceIds: string[];
   /** Per-applicant Express preference for payment. */
   preferExpress?: boolean;
+  priorEVisaDisclosure?: PriorEVisaDisclosure;
 };
 
 const APPLYING_FROM_FALLBACK = [
@@ -165,6 +175,7 @@ function applicantNeedsEmailOtp(applicant: StartOrderApplicant, accountEmail?: s
 export function StartOrderPanel({
   services,
   selectedServiceId,
+  initialCountrySlug,
   showAllServicesInitially = false,
   showExistingApplications = true,
   primaryApplicant,
@@ -210,6 +221,25 @@ export function StartOrderPanel({
   /** Express processing — selected by default once the user clicks Express for an applicant. */
   const [applicantExpress, setApplicantExpress] = useState<Record<string, boolean>>({});
   const [expressTouchedByApplicant, setExpressTouchedByApplicant] = useState<Record<string, boolean>>({});
+  const [priorEVisaDisclosures, setPriorEVisaDisclosures] = useState<Record<string, PriorEVisaDisclosure>>({});
+  const [priorEVisaModalTarget, setPriorEVisaModalTarget] = useState<{
+    isOpen: boolean;
+    applicantId: string;
+    applicantName: string;
+    targetServiceId: string;
+    targetServiceType: string;
+    targetServiceName: string;
+  } | null>(null);
+  const appliedInitialCountryRef = useRef<string | null>(null);
+
+  const isDurationEVisaService = useCallback(
+    (service: StartOrderServiceOption | undefined): boolean => {
+      if (!service) return false;
+      const normType = normalizeEVisaType(service.serviceType || service.journeyId || service.id || service.name);
+      return DURATION_EVISA_TYPES.includes(normType);
+    },
+    [],
+  );
 
   const applyingFromOptions = useMemo(() => {
     const names = dialOptions
@@ -241,6 +271,21 @@ export function StartOrderPanel({
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    const requestedSlug = (initialCountrySlug || "").trim().toLowerCase();
+    if (!requestedSlug || appliedInitialCountryRef.current === requestedSlug || !dialOptions.length) return;
+
+    const country = dialOptions.find((row) => pricingSlugFromCountryName(row.country) === requestedSlug);
+    if (!country) return;
+
+    appliedInitialCountryRef.current = requestedSlug;
+    onPrimaryChange({
+      applyingFrom: country.country,
+      countryCode: country.dialCode,
+    });
+    setStoredPricingCountrySlug(requestedSlug);
+  }, [dialOptions, initialCountrySlug, onPrimaryChange]);
 
   // Live prices on this page only: when Applying From changes, refetch country fees.
   const applyingFromKey = useMemo(
@@ -334,6 +379,16 @@ export function StartOrderPanel({
 
   const serviceGroups = useMemo(() => {
     const map = new Map<string, { key: string; label: string; services: StartOrderServiceOption[]; rank: number }>();
+    const normalizeGroupKey = (cat?: string, sType?: string) => {
+      const k = String(cat || "").toLowerCase();
+      const st = String(sType || "").toLowerCase();
+      if (k === "combo" || st === "combo") return "combo";
+      if (k === "oci") return "oci";
+      if (k === "passport" || k.includes("passport")) return "passport";
+      if (k === "evisa" || k.includes("visa")) return "evisa";
+      if (k === "apostille") return "apostille";
+      return "other";
+    };
     const rankFor = (key: string) => {
       const k = key.toLowerCase();
       if (k === "oci") return 0;
@@ -341,15 +396,23 @@ export function StartOrderPanel({
       if (k === "evisa" || k.includes("visa")) return 2;
       if (k === "apostille") return 3;
       if (k === "other" || k === "others") return 4;
-      if (k === "pan_card" || k === "uncategorized") return 5;
+      if (k === "combo") return 5;
       return 9;
+    };
+    const labelForGroup = (key: string, explicitLabel?: string) => {
+      if (key === "combo") return "Combo";
+      if (key === "other" || key === "others") return "Others";
+      if (explicitLabel && explicitLabel.toLowerCase() !== "other") return explicitLabel;
+      if (key === "oci") return "OCI";
+      if (key === "passport") return "Indian Passport";
+      if (key === "evisa") return "Indian Visa";
+      if (key === "apostille") return "Apostille";
+      return explicitLabel || key.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
     };
     for (const service of services) {
       if (service.id === "undecided") continue;
-      const key = service.category || "other";
-      const label =
-        service.categoryName ||
-        key.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      const key = normalizeGroupKey(service.category, service.serviceType || undefined);
+      const label = labelForGroup(key, service.categoryName);
       const existing = map.get(key);
       if (existing) existing.services.push(service);
       else map.set(key, { key, label, services: [service], rank: rankFor(key) });
@@ -426,9 +489,20 @@ export function StartOrderPanel({
     if (!optionId || optionId === "undecided") return;
     setApplicantServices((current) => {
       const prev = current[primaryApplicant.id] || [];
-      if (prev.includes(optionId) || isServiceSelected(prev, optionId)) {
+      
+      const normalizedParentId = String(selectedServiceId || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+      const alreadyHasJourneyMatch = prev.some((id) => {
+        if (id === selectedServiceId) return true;
+        const selectedRow = services.find((s) => s.id === id);
+        if (!selectedRow) return false;
+        const rowJourney = String(selectedRow.journeyId || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+        const rowType = String(selectedRow.serviceType || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+        return (rowJourney && rowJourney === normalizedParentId) || (rowType && rowType === normalizedParentId);
+      });
+
+      if (prev.includes(optionId) || isServiceSelected(prev, optionId) || alreadyHasJourneyMatch) {
         // Normalize aliases to the live option id.
-        if (prev.includes(optionId)) return current;
+        if (prev.includes(optionId) || alreadyHasJourneyMatch) return current;
         const cleaned = prev.filter((id) => id !== selectedServiceId && id !== String(selectedServiceId || "").replace(/-/g, "_"));
         return {
           ...current,
@@ -681,21 +755,81 @@ export function StartOrderPanel({
   const toggleApplicantService = (applicantId: string, serviceId: string) => {
     const prev = applicantServices[applicantId] || [];
     const exists = prev.includes(serviceId) || isServiceSelected(prev, serviceId);
+    const serviceObj = serviceById.get(serviceId);
+    const applicantObj = allApplicants.find((row) => row.id === applicantId);
+    const targetType = serviceObj?.serviceType || serviceObj?.journeyId || serviceId;
+
     if (!exists) {
+      if (isDurationEVisaService(serviceObj)) {
+        const normTarget = normalizeEVisaType(targetType);
+        
+        // Prevent selecting 2 different duration e-visas in the same order
+        const existingSelectedDuration = prev.find((id) => isDurationEVisaService(serviceById.get(id)));
+        if (existingSelectedDuration) {
+          const selectedObj = serviceById.get(existingSelectedDuration);
+          const selectedNorm = normalizeEVisaType(selectedObj?.serviceType || selectedObj?.journeyId || existingSelectedDuration);
+          if (selectedNorm !== normTarget) {
+            toast.error(`You cannot apply for both ${selectedObj?.name || "this e-Visa"} and ${serviceObj?.name || "another e-Visa"} in the same order.`);
+            return;
+          }
+        }
+
+        const existingDisclosure = priorEVisaDisclosures[applicantId];
+        // Rule: Only active "Yes" disclosures are reused silently.
+        // If no disclosure exists, or if prior disclosure was "No" (which is discarded once unchecked), open modal.
+        if (!existingDisclosure || !existingDisclosure.hasPriorEVisa) {
+          setPriorEVisaModalTarget({
+            isOpen: true,
+            applicantId,
+            applicantName: applicantObj?.fullName.trim() || "Applicant",
+            targetServiceId: serviceId,
+            targetServiceType: targetType,
+            targetServiceName: serviceObj?.name || "e-Visa",
+          });
+          return;
+        } else if (existingDisclosure.hasPriorEVisa && existingDisclosure.priorType && existingDisclosure.endDate) {
+          const blocked = isEVisaBlocked(existingDisclosure.priorType, normTarget, existingDisclosure.endDate);
+          if (blocked) {
+            const existingLabel = EVISA_TYPE_LABELS[existingDisclosure.priorType] || existingDisclosure.priorType;
+            const formattedEnd = new Date(existingDisclosure.endDate).toLocaleDateString("en-GB", {
+              day: "numeric",
+              month: "short",
+              year: "numeric",
+            });
+            toast.error(
+              `You currently hold a valid ${existingLabel} until ${formattedEnd}. You cannot apply for ${serviceObj?.name || "this e-Visa"} simultaneously.`,
+            );
+            return;
+          }
+        }
+      }
+
       const duplicate = findSameNameSameService(applicantId, serviceId);
       if (duplicate) {
         toast.error(samePersonSameServiceMessage(duplicate.name, duplicate.serviceName));
         return;
       }
-      const applicant = allApplicants.find((row) => row.id === applicantId);
-      if (applicant) {
-        const existing = findExistingOpenDuplicate(applicant, serviceId);
+      if (applicantObj) {
+        const existing = findExistingOpenDuplicate(applicantObj, serviceId);
         if (existing) {
           toast.error(existingCaseSameServiceMessage(existing.name, existing.serviceName, existing.reference));
           return;
         }
       }
+    } else {
+      // Uncheck action: If unchecking ANY duration e-Visa, discard any "No" disclosure for this applicant.
+      if (isDurationEVisaService(serviceObj)) {
+        setPriorEVisaDisclosures((current) => {
+          if (current[applicantId] && !current[applicantId].hasPriorEVisa) {
+            const next = { ...current };
+            delete next[applicantId];
+            return next;
+          }
+          return current;
+        });
+      }
     }
+
     setActiveApplicantId(applicantId);
     setApplicantServices((current) => {
       const currentList = current[applicantId] || [];
@@ -1099,6 +1233,39 @@ export function StartOrderPanel({
             );
           })}
         </div>
+
+        {priorEVisaDisclosures[applicant.id]?.hasPriorEVisa ? (
+          <div className="mt-3 flex items-center justify-between rounded-xl border border-[#D7E4F4] bg-[#F0F7FF] px-3.5 py-2 text-xs">
+            <span className="text-[#334E68] font-medium">
+              Disclosed prior Indian e-Visa:{" "}
+              <strong className="text-[#102A43] font-semibold">
+                {EVISA_TYPE_LABELS[priorEVisaDisclosures[applicant.id]?.priorType || ""] || "e-Visa"}
+                {priorEVisaDisclosures[applicant.id]?.endDate
+                  ? ` (valid until ${new Date(priorEVisaDisclosures[applicant.id]?.endDate!).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })})`
+                  : ""}
+              </strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const firstDuration = serviceGroups
+                  .flatMap((g) => g.services)
+                  .find((s) => isDurationEVisaService(s));
+                setPriorEVisaModalTarget({
+                  isOpen: true,
+                  applicantId: applicant.id,
+                  applicantName: applicant.fullName.trim() || "Applicant",
+                  targetServiceId: firstDuration?.id || "evisa_30days",
+                  targetServiceType: firstDuration?.serviceType || firstDuration?.journeyId || "evisa_30days",
+                  targetServiceName: firstDuration?.name || "e-Visa",
+                });
+              }}
+              className="font-semibold text-[#1A56DB] hover:underline"
+            >
+              Edit prior e-Visa details
+            </button>
+          </div>
+        ) : null}
       </div>
     );
   };
@@ -1160,29 +1327,35 @@ export function StartOrderPanel({
                   <p className="mt-2 text-[12px] text-[#829AB1]">Loading…</p>
                 ) : (
                   <ul className="mt-3 space-y-2">
-                    {existingApps.slice(0, 8).map((app) => (
-                      <li
-                        key={app.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E4EDF8] bg-white px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate text-[12px] font-semibold text-[#0F1F3D]">
-                            {app.service_name || app.service_type || "Application"}
-                          </p>
-                          <p className="truncate text-[11px] text-[#829AB1]">
-                            {app.reference_number}
-                            {app.customer_name ? ` · ${app.customer_name}` : ""}
-                            {app.application_status ? ` · ${app.application_status}` : ""}
-                          </p>
-                        </div>
-                        <Link
-                          href={`/dashboard/document-audit?reference=${encodeURIComponent(app.reference_number)}&resume=1`}
-                          className="shrink-0 text-[11px] font-semibold text-[#1A56DB] hover:underline"
+                    {existingApps.slice(0, 8).map((app) => {
+                      const isCombo = Boolean((app as any).combo_group_reference);
+                      const continueHref = isCombo
+                        ? `/dashboard/combo-success?reference=${encodeURIComponent((app as any).combo_group_reference)}`
+                        : `/dashboard/document-audit?reference=${encodeURIComponent(app.reference_number)}&resume=1`;
+                      return (
+                        <li
+                          key={app.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E4EDF8] bg-white px-3 py-2"
                         >
-                          Continue
-                        </Link>
-                      </li>
-                    ))}
+                          <div className="min-w-0">
+                            <p className="truncate text-[12px] font-semibold text-[#0F1F3D]">
+                              {app.service_name || app.service_type || "Application"}
+                            </p>
+                            <p className="truncate text-[11px] text-[#829AB1]">
+                              {app.reference_number}
+                              {app.customer_name ? ` · ${app.customer_name}` : ""}
+                              {app.application_status ? ` · ${app.application_status}` : ""}
+                            </p>
+                          </div>
+                          <Link
+                            href={continueHref}
+                            className="shrink-0 text-[11px] font-semibold text-[#1A56DB] hover:underline"
+                          >
+                            Continue
+                          </Link>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
@@ -1305,8 +1478,9 @@ export function StartOrderPanel({
                     applicant,
                     serviceIds: applicantServices[applicant.id] || [],
                     preferExpress: Boolean(applicantExpress[applicant.id]),
+                    priorEVisaDisclosure: priorEVisaDisclosures[applicant.id],
                   }));
-                  onContinue(cart, { preferExpress: cart.some((entry) => entry.preferExpress) });
+                  onContinue(cart, { preferExpress: cart.some((entry) => entry.priorEVisaDisclosure || entry.preferExpress) });
                 }}
                 className="inline-flex w-full items-center justify-center rounded-xl bg-[#1A56DB] px-10 py-3 text-[15px] font-semibold text-white transition hover:bg-[#1648B5] disabled:cursor-not-allowed disabled:bg-[#C5D0DE] sm:w-auto sm:min-w-[200px]"
               >
@@ -1383,6 +1557,56 @@ export function StartOrderPanel({
             </div>
           </div>
         </div>
+      ) : null}
+
+      {priorEVisaModalTarget?.isOpen ? (
+        <PriorEVisaCheckModal
+          isOpen={priorEVisaModalTarget.isOpen}
+          applicantName={priorEVisaModalTarget.applicantName}
+          targetServiceType={priorEVisaModalTarget.targetServiceType}
+          targetServiceName={priorEVisaModalTarget.targetServiceName}
+          initialDisclosure={priorEVisaDisclosures[priorEVisaModalTarget.applicantId]}
+          onClose={() => setPriorEVisaModalTarget(null)}
+          onSubmit={(disclosure) => {
+            const applicantId = priorEVisaModalTarget.applicantId;
+            const serviceId = priorEVisaModalTarget.targetServiceId;
+            const serviceName = priorEVisaModalTarget.targetServiceName;
+            const targetType = priorEVisaModalTarget.targetServiceType;
+
+            setPriorEVisaDisclosures((prev) => ({
+              ...prev,
+              [applicantId]: disclosure,
+            }));
+            setPriorEVisaModalTarget(null);
+
+            if (disclosure.hasPriorEVisa && disclosure.priorType && disclosure.endDate) {
+              const normTarget = normalizeEVisaType(targetType);
+              const blocked = isEVisaBlocked(disclosure.priorType, normTarget, disclosure.endDate);
+              if (blocked) {
+                const existingLabel = EVISA_TYPE_LABELS[disclosure.priorType] || disclosure.priorType;
+                const formattedEnd = new Date(disclosure.endDate).toLocaleDateString("en-GB", {
+                  day: "numeric",
+                  month: "short",
+                  year: "numeric",
+                });
+                toast.error(
+                  `You currently hold a valid ${existingLabel} until ${formattedEnd}. You cannot apply for ${serviceName} simultaneously.`,
+                );
+                return;
+              }
+            }
+
+            // Proceed to select the service tile
+            setActiveApplicantId(applicantId);
+            setApplicantServices((current) => {
+              const currentList = current[applicantId] || [];
+              if (!currentList.includes(serviceId)) {
+                return { ...current, [applicantId]: [...currentList, serviceId] };
+              }
+              return current;
+            });
+          }}
+        />
       ) : null}
     </>
   );

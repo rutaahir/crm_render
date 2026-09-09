@@ -74,6 +74,21 @@ export const SERVICE_CATEGORY_PAGES: ServiceCategoryPageConfig[] = [
     ],
   },
   {
+    slug: "combo",
+    categoryId: "combo",
+    title: "Combo packages",
+    eyebrow: "Bundled service support",
+    description:
+      "Combine complementary FlyOCI services in one guided package with clear pricing and coordinated application support.",
+    highlights: ["Bundled pricing", "One guided journey", "Coordinated support"],
+    included: [
+      "One place to start your bundled services",
+      "Component applications created together",
+      "Clear package pricing before payment",
+      "Progress updates across the included services",
+    ],
+  },
+  {
     slug: "others",
     categoryId: "other",
     title: "Other services",

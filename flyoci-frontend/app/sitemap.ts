@@ -28,7 +28,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   try {
     const { services } = await fetchPublicPricing();
     for (const service of services) {
-      const path = hrefForServiceType(service.serviceType);
+      const path = hrefForCatalogService(service);
       if (!path.startsWith("/") || seen.has(path)) continue;
       seen.add(path);
       entries.push({
