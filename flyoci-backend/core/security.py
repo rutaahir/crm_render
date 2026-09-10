@@ -34,10 +34,7 @@ def sanitize_dict(data, depth=0, max_depth=5):
         sanitized = {}
         for key, value in data.items():
             key_lower = key.lower()
-            redact_tokens = getattr(settings, "REDACT_AUTH_TOKENS_IN_RESPONSES", True)
             if any(sensitive in key_lower for sensitive in ALWAYS_REDACT_FIELDS):
-                sanitized[key] = "***REDACTED***"
-            elif redact_tokens and any(sensitive in key_lower for sensitive in TOKEN_RELATED_FIELDS):
                 sanitized[key] = "***REDACTED***"
             elif isinstance(value, (dict, list)):
                 sanitized[key] = sanitize_dict(value, depth + 1, max_depth)
@@ -80,8 +77,8 @@ class SensitiveDataFilter(logging.Filter):
 
 class SanitizeResponseMiddleware:
     """
-    Middleware to strip sensitive data from API responses.
-    Ensures passwords and tokens never leak to frontend/logs.
+    Strip passwords and secrets from JSON payloads.
+    Do not redact JWT access/refresh tokens — login and OTP verify must return them.
     """
     def __init__(self, get_response):
         self.get_response = get_response

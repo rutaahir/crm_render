@@ -392,12 +392,10 @@ SECURE_CONTENT_SECURITY_POLICY = {
 ALLOW_SEARCH_ENGINE_INDEXING = False  # Prevent API endpoints from being indexed
 ROBOTS_TXT_DENY_ALL = True             # Deny all bots by default
 
-# Response redaction control
-# In DEBUG, tokens are visible by default for Postman/testing flows.
-# In production, token redaction remains enabled unless explicitly overridden.
+# Never redact JWTs in HTTP login/OTP responses. Logging still filters secrets.
 REDACT_AUTH_TOKENS_IN_RESPONSES = os.getenv(
     "REDACT_AUTH_TOKENS_IN_RESPONSES",
-    "false" if DEBUG else "true",
+    "false",
 ).lower() == "true"
 
 # Prevent browsers from caching sensitive user data
