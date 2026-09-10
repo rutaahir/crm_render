@@ -134,21 +134,20 @@ export default function LoginPage() {
       const raw = localStorage.getItem(LOGIN_DRAFT_KEY);
       if (!raw) return;
       const draft = JSON.parse(raw) as LoginDraft;
-      const restoredOtpRequested = Boolean(draft.otpRequested);
       const restoredStage = draft.stage || "email";
       setAccountExists(typeof draft.accountExists === "boolean" ? draft.accountExists : null);
       setFullName(draft.fullName || "");
       setEmail(draft.email || "");
       setMobileNumber(draft.mobileNumber || "");
       setCountryOfResidence(draft.countryOfResidence || "United Kingdom");
-      // Don't restore the OTP screen unless an OTP was already sent — otherwise we
-      // would auto-retry request-otp with an expired captcha token.
-      if ((restoredStage === "existingOtp" || restoredStage === "newOtp") && !restoredOtpRequested) {
-        setStage("email");
+      // Never restore the OTP screen from localStorage — the server OTP expires
+      // and a leftover "otpRequested" flag caused verify to fail / captcha to reappear.
+      if (restoredStage === "newDetails") {
+        setStage("newDetails");
         setOtpRequested(false);
       } else {
-        setStage(restoredStage);
-        setOtpRequested(restoredOtpRequested);
+        setStage("email");
+        setOtpRequested(false);
       }
     } catch {
       localStorage.removeItem(LOGIN_DRAFT_KEY);
@@ -283,16 +282,25 @@ export default function LoginPage() {
   };
 
   const handleResendExistingOtp = async () => {
+    if (requestingOtp || resendCooldown > 0) return;
     clearError();
     setLocalError("");
     setInfo("");
-    const captchaMsg = requireCaptchaToken(captchaToken);
-    if (captchaMsg) {
-      setCaptchaError(captchaMsg);
-      setLocalError("Complete the captcha again to resend OTP.");
-      return;
+    setRequestingOtp(true);
+    try {
+      const response = await authService.requestLoginOtp(normalizedEmail, "", { resend: true });
+      setOtpRequested(true);
+      setResendCooldown(30);
+      setInfo(
+        response.otp
+          ? `OTP resent. DEV OTP: ${response.otp}`
+          : `New OTP sent to your email. Expires in ${response.otpExpiresInMinutes} minutes.`,
+      );
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Failed to resend OTP.");
+    } finally {
+      setRequestingOtp(false);
     }
-    await sendExistingOtp();
   };
 
   const sendSignupOtp = async (tokenOverride?: string) => {
@@ -362,22 +370,24 @@ export default function LoginPage() {
   const handleVerifyExistingOtp = async (event?: React.FormEvent<HTMLFormElement>, otpOverride?: string) => {
     event?.preventDefault();
     if (verifyingRef.current) return;
+    verifyingRef.current = true;
     clearError();
     setLocalError("");
     setInfo("");
 
     const code = (otpOverride ?? otpRef.current ?? otp).trim();
     if (!otpRequested) {
+      verifyingRef.current = false;
       setLocalError("Send OTP first.");
       return;
     }
 
-    if (!code) {
-      setLocalError("Enter the OTP.");
+    if (!code || code.length !== 6) {
+      verifyingRef.current = false;
+      setLocalError("Enter the 6-digit OTP.");
       return;
     }
 
-    verifyingRef.current = true;
     setVerifyingOtp(true);
     try {
       const result = await authService.verifyLoginOtp({
@@ -565,15 +575,6 @@ export default function LoginPage() {
                   </button>
                 </div>
 
-                <RecaptchaField
-                  key={`otp-captcha-${captchaResetKey}`}
-                  onChange={(token) => {
-                    setCaptchaToken(token);
-                    if (token) setCaptchaError("");
-                  }}
-                  error={captchaError}
-                />
-
                 <div className="space-y-3 rounded-2xl border border-[#d9e6f5] bg-[#f8fbff] px-4 py-4">
                   <p className="text-sm font-medium text-[#334E68]">Enter OTP</p>
                     <OTPInput onComplete={handleExistingOtpComplete} error={hasError} success={false} />
@@ -586,7 +587,12 @@ export default function LoginPage() {
                   <LoginSecondaryButton onClick={handleStartOver} className="sm:flex-1">
                     Back
                   </LoginSecondaryButton>
-                  <LoginPrimaryButton disabled={requestingOtp || verifyingOtp} className="sm:flex-1">
+                  <LoginPrimaryButton
+                    type="button"
+                    onClick={() => void handleVerifyExistingOtp()}
+                    disabled={requestingOtp || verifyingOtp}
+                    className="sm:flex-1"
+                  >
                     {verifyingOtp ? "Verifying..." : "Login"}
                   </LoginPrimaryButton>
                 </div>
@@ -741,14 +747,6 @@ export default function LoginPage() {
                     </button>
                   </div>
                 ) : null}
-
-                <RecaptchaField
-                  onChange={(token) => {
-                    setCaptchaToken(token);
-                    if (token) setCaptchaError("");
-                  }}
-                  error={captchaError}
-                />
 
                 {otpRequested ? (
                   <div className="space-y-3 rounded-2xl border border-[#d9e6f5] bg-[#f8fbff] px-4 py-4">

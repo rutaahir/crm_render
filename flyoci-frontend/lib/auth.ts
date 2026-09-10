@@ -251,14 +251,22 @@ export const authService = {
   /**
    * Request OTP for passwordless login
    */
-  async requestLoginOtp(email: string, captchaToken: string): Promise<{ otpExpiresInMinutes: number; otp?: string }> {
+  async requestLoginOtp(
+    email: string,
+    captchaToken: string,
+    options?: { resend?: boolean },
+  ): Promise<{ otpExpiresInMinutes: number; otp?: string }> {
     try {
       const response = await fetch(`${API_BASE_URL}/auth/login/request-otp/`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ email, captcha_token: captchaToken }),
+        body: JSON.stringify({
+          email,
+          captcha_token: captchaToken,
+          resend: Boolean(options?.resend),
+        }),
       });
 
       const data: RequestLoginOtpResponse = await response.json();

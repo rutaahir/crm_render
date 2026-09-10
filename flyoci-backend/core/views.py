@@ -1883,7 +1883,11 @@ def _change_password_otp_cache_key(email: str) -> str:
 
 
 def _login_otp_cache_key(email: str) -> str:
-	return f"login_otp:{email}"
+	return f"login_otp:{(email or '').strip().lower()}"
+
+
+def _login_otp_captcha_ok_key(email: str) -> str:
+	return f"login_otp_captcha_ok:{(email or '').strip().lower()}"
 
 
 def _login_otp_draft_cache_key(email: str) -> str:
@@ -3282,22 +3286,30 @@ class RequestLoginOTPAPIView(APIView):
 	def post(self, request):
 		from core.recaptcha import captcha_error_response
 
-		captcha_fail = captcha_error_response(request)
-		if captcha_fail:
-			return captcha_fail
-
 		email = request.data.get("email", "").strip()
+		is_resend = bool(request.data.get("resend"))
 
 		if not email:
 			return api_error("Email is required.", error_code="VALIDATION_ERROR")
-		if not AuthUser.objects.filter(email__iexact=email).exists():
+		auth_user = AuthUser.objects.filter(email__iexact=email).first()
+		if not auth_user:
 			return api_error("Email not found. Please sign up first.", error_code="USER_NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
+		# First send needs captcha. Resend on the OTP screen can reuse the
+		# captcha-ok flag so the checkbox is not copied onto the OTP form.
+		captcha_ok = bool(cache.get(_login_otp_captcha_ok_key(auth_user.email)))
+		if not (is_resend and captcha_ok):
+			captcha_fail = captcha_error_response(request)
+			if captcha_fail:
+				return captcha_fail
+			cache.set(
+				_login_otp_captcha_ok_key(auth_user.email),
+				"1",
+				timeout=max(SIGNUP_OTP_EXPIRY_MINUTES * 60 * 2, 15 * 60),
+			)
+
 		otp = _generate_numeric_otp()
-		# Normalize cache key to the AuthUser's stored email so verify matches.
-		auth_user = AuthUser.objects.filter(email__iexact=email).first()
-		cache_email = auth_user.email if auth_user else email
-		cache.set(_login_otp_cache_key(cache_email), otp, timeout=SIGNUP_OTP_EXPIRY_MINUTES * 60)
+		cache.set(_login_otp_cache_key(auth_user.email), str(otp), timeout=SIGNUP_OTP_EXPIRY_MINUTES * 60)
 
 		try:
 			send_mail(
@@ -3355,13 +3367,13 @@ class VerifyLoginOTPAPIView(APIView):
 		if not auth_user:
 			return api_error("Email not found. Please sign up first.", error_code="USER_NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
 
+		entered = str(otp).strip()
 		cached_otp = cache.get(_login_otp_cache_key(auth_user.email))
 		if not cached_otp:
-			# Fallback for older clients that cached against the typed email.
 			cached_otp = cache.get(_login_otp_cache_key(email))
 		if not cached_otp:
-			return api_error("OTP expired or not requested.", error_code="OTP_EXPIRED", http_status=status.HTTP_400_BAD_REQUEST)
-		if otp != cached_otp:
+			return api_error("OTP expired or not requested. Use Resend and enter the new code.", error_code="OTP_EXPIRED", http_status=status.HTTP_400_BAD_REQUEST)
+		if entered != str(cached_otp).strip():
 			return api_error("Invalid OTP.", error_code="INVALID_OTP", http_status=status.HTTP_400_BAD_REQUEST)
 
 		refresh = RefreshToken.for_user(auth_user)
@@ -6527,7 +6539,7 @@ class CheckUserExistsAPIView(APIView):
 		if not email:
 			return api_error("Email is required.", error_code="VALIDATION_ERROR")
 
-		exists = AuthUser.objects.filter(email=email).exists()
+		exists = AuthUser.objects.filter(email__iexact=email).exists()
 		return api_success("User existence checked.", {"exists": exists})
 
 
