@@ -285,3 +285,94 @@ export async function fetchDocumentRequirements(
 export function clearDocumentRequirementsCache() {
   cache.clear();
 }
+
+export function inferDocumentGate(code: string, name = ""): { questionCode: string; expected: string } | null {
+  const h = `${code} ${name}`.toLowerCase().replace(/[_/-]+/g, " ");
+  if (!h.trim()) return null;
+
+  if (h.includes("marriage outside") || (h.includes("outside india") && h.includes("marriage"))) {
+    return { questionCode: "marriageOutsideIndia", expected: "Yes" };
+  }
+  if (h.includes("spouse") || h.includes("marriage") || h.includes("wedding")) {
+    return { questionCode: "maritalStatus", expected: "Married" };
+  }
+  if (h.includes("divorce") || h.includes("decree nisi") || h.includes("decree absolute")) {
+    return { questionCode: "maritalStatus", expected: "Divorced" };
+  }
+  if (h.includes("widow")) {
+    return { questionCode: "maritalStatus", expected: "Widowed" };
+  }
+
+  if (
+    ["father", "mother", "parent passport", "parents passport", "indian passport of parent", "consent letter", "single parent"].some(
+      (token) => h.includes(token),
+    )
+  ) {
+    return { questionCode: "ageGroup", expected: "Child" };
+  }
+  if (h.includes("child") || h.includes("minor")) {
+    return { questionCode: "ageGroup", expected: "Child" };
+  }
+
+  if (
+    h.includes("name change") ||
+    h.includes("deed poll") ||
+    h.includes("gazette") ||
+    h.includes("name discrepancy") ||
+    h.includes("name affidavit")
+  ) {
+    return { questionCode: "nameChanged", expected: "Yes" };
+  }
+
+  if (h.includes("portugal")) return { questionCode: "nationality", expected: "Portugal" };
+  if (h.includes("green card") || h.includes("i 94") || h.includes("i94")) {
+    return { questionCode: "nationality", expected: "American" };
+  }
+  if (h.includes("brp") || h.includes("settlement")) {
+    return { questionCode: "nationality", expected: "British" };
+  }
+
+  if (h.includes("apostille") && h.includes("birth")) {
+    return { questionCode: "birthOutsideCore", expected: "Yes" };
+  }
+  if (h.includes("birth") && (h.includes("outside") || h.includes("parent proof"))) {
+    return { questionCode: "birthOutsideCore", expected: "Yes" };
+  }
+
+  if (h.includes("surrender") || h.includes("renunciation")) {
+    return { questionCode: "journeyType", expected: "First Time" };
+  }
+  if (h.includes("old cancel") || h.includes("cancelled indian") || h.includes("old indian passport") || h.includes("indian old")) {
+    return { questionCode: "journeyType", expected: "First Time" };
+  }
+
+  if (h.includes("share code") || h.includes("e visa") || h.includes("evisa")) {
+    return { questionCode: "nationality", expected: "British" };
+  }
+
+  return null;
+}
+
+export function answerMatchesExpected(value: string, expected: string): boolean {
+  const got = String(value || "").trim();
+  const want = String(expected || "").trim();
+  if (!want) return Boolean(got);
+  if (got === want || got.toLowerCase() === want.toLowerCase()) return true;
+  const gotL = got.toLowerCase();
+  const wantL = want.toLowerCase();
+  if (wantL.length >= 4 && (gotL.startsWith(wantL) || gotL.includes(wantL))) return true;
+  const parts = want.split(",").map((part) => part.trim()).filter(Boolean);
+  if (parts.length > 1) return parts.some((part) => answerMatchesExpected(got, part));
+  return false;
+}
+
+export function effectiveDocumentGate(row: Pick<DocumentRequirementRow, "code" | "name" | "show_when_question_code" | "show_when_value">): {
+  questionCode: string;
+  expected: string;
+} | null {
+  const explicit = String(row.show_when_question_code || "").trim();
+  if (explicit) {
+    return { questionCode: explicit, expected: String(row.show_when_value || "").trim() };
+  }
+  return inferDocumentGate(row.code, row.name);
+}

@@ -2035,6 +2035,74 @@ export default function AdminEditServicePage() {
                                     </label>
                                     <div className="grid gap-2 sm:grid-cols-2">
                                       <label>
+                                        <span className="text-[10px] font-semibold uppercase tracking-[0.03em] text-[#1A56DB]">
+                                          Show only when question
+                                        </span>
+                                        <select
+                                          value={row.show_when_question_code || ""}
+                                          disabled={docsSaving}
+                                          onChange={(e) => {
+                                            const code = e.target.value;
+                                            void patchDoc(row, {
+                                              show_when_question_code: code,
+                                              show_when_value: code ? row.show_when_value || "" : "",
+                                            });
+                                          }}
+                                          className="mt-0.5 w-full rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-2 text-[13px] text-[#334E68]"
+                                        >
+                                          <option value="">Always show</option>
+                                          {sortedQuestions
+                                            .filter((q) => q.is_active)
+                                            .map((q) => (
+                                              <option key={q.id} value={q.code}>
+                                                {q.label} ({q.code})
+                                              </option>
+                                            ))}
+                                        </select>
+                                      </label>
+                                      <label>
+                                        <span className="text-[10px] font-semibold uppercase tracking-[0.03em] text-[#1A56DB]">
+                                          Answer must be
+                                        </span>
+                                        {(() => {
+                                          const parent = sortedQuestions.find((q) => q.code === (row.show_when_question_code || ""));
+                                          const options = Array.isArray(parent?.options) ? parent!.options : [];
+                                          if (options.length) {
+                                            return (
+                                              <select
+                                                value={row.show_when_value || ""}
+                                                disabled={docsSaving || !row.show_when_question_code}
+                                                onChange={(e) => void patchDoc(row, { show_when_value: e.target.value })}
+                                                className="mt-0.5 w-full rounded-[8px] border border-[#D9E1EA] bg-white px-2.5 py-2 text-[13px] text-[#334E68]"
+                                              >
+                                                <option value="">Any answer</option>
+                                                {options.map((opt) => (
+                                                  <option key={opt} value={opt}>
+                                                    {opt}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                            );
+                                          }
+                                          return (
+                                            <input
+                                              defaultValue={row.show_when_value || ""}
+                                              key={`${row.id}-when-${row.show_when_question_code || ""}-${row.show_when_value || ""}`}
+                                              disabled={docsSaving || !row.show_when_question_code}
+                                              onBlur={(e) => {
+                                                const next = e.target.value.trim();
+                                                if (next === (row.show_when_value || "").trim()) return;
+                                                void patchDoc(row, { show_when_value: next });
+                                              }}
+                                              placeholder="e.g. Married"
+                                              className="mt-0.5 w-full rounded-[8px] border border-[#D9E1EA] px-2.5 py-2 text-[13px] text-[#334E68]"
+                                            />
+                                          );
+                                        })()}
+                                      </label>
+                                    </div>
+                                    <div className="grid gap-2 sm:grid-cols-2">
+                                      <label>
                                         <span className="text-[10px] font-semibold uppercase tracking-[0.03em] text-[#006F57]">
                                           Must include
                                         </span>

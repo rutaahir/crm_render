@@ -569,6 +569,7 @@ export type ApplicationDetailResponse = {
   };
   correction_requested_at?: string;
   correction_resubmitted_at?: string;
+  questionnaire_answers?: Record<string, string>;
   audit_logs?: Array<{
     action?: string;
     timestamp?: string;

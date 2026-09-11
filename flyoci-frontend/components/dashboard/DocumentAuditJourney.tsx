@@ -185,6 +185,7 @@ type JourneyDraftStorage = {
 type ApplicationRecord = {
   id: number;
   latest_audit_id?: number | null;
+  questionnaire_answers?: Record<string, string> | null;
   reference_number: string;
   file_number?: string;
   application_status: string;
@@ -282,6 +283,38 @@ const emptyAnswersFromQuestions = (questions: JourneyQuestion[]): Answers => {
 const answersHaveValues = (answers?: Answers | null): boolean =>
   Object.values(answers || {}).some((value) => String(value || "").trim().length > 0);
 
+const mergeAnswerMaps = (...packs: Array<Answers | null | undefined>): Answers => {
+  const next: Answers = {};
+  for (const pack of packs) {
+    if (!pack || typeof pack !== "object") continue;
+    for (const [key, value] of Object.entries(pack)) {
+      const code = String(key || "").trim();
+      const text = String(value ?? "").trim();
+      if (!code || !text) continue;
+      next[code] = String(value ?? "");
+    }
+  }
+  return next;
+};
+
+const extractQuestionnaireAnswers = (record: {
+  questionnaire_answers?: Record<string, string> | null;
+  audit_logs?: Array<{ action?: string; metadata?: Record<string, unknown> }>;
+} | null | undefined): Answers => {
+  const direct = mergeAnswerMaps(record?.questionnaire_answers || {});
+  if (answersHaveValues(direct)) return direct;
+  const logs = Array.isArray(record?.audit_logs) ? record!.audit_logs! : [];
+  for (let index = logs.length - 1; index >= 0; index -= 1) {
+    const entry = logs[index];
+    if (String(entry?.action || "").trim() !== "questionnaire_answers_saved") continue;
+    const raw = entry?.metadata?.answers;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      return mergeAnswerMaps(raw as Record<string, string>);
+    }
+  }
+  return {};
+};
+
 const SERVICES: Array<{
   id: ServiceId;
   name: string;
@@ -366,12 +399,17 @@ const resolveDocuments = async (service: ServiceId | null, answers: Answers): Pr
   const matched = hasCatalogConditions
     ? rows.filter((row) => requirementMatchesAnswers(row, answers))
     : rows;
-  // Resume/dashboard return often has empty or stale answers. Never drop the whole
-  // catalog to "0 of 0" — show every configured document instead.
   if (matched.length) {
     return toItems(matched);
   }
-  return toItems(rows);
+  const unconditional = rows.filter((row) => !String(row.show_when_question_code || "").trim());
+  if (unconditional.length) {
+    return toItems(unconditional);
+  }
+  if (!answersHaveValues(answers)) {
+    return toItems(rows);
+  }
+  return [];
 };
 
 const serviceFeeMap: Record<ServiceId, number | null> = {
@@ -880,6 +918,10 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
   });
   const pendingChargesRef = useRef<HTMLDivElement | null>(null);
   const checklistSectionRef = useRef<HTMLDivElement | null>(null);
+  const answersRef = useRef<Answers>(answers);
+  const lastChecklistAnswersRef = useRef<Answers | null>(lastChecklistAnswers);
+  answersRef.current = answers;
+  lastChecklistAnswersRef.current = lastChecklistAnswers;
   const latestReferenceRef = useRef("");
   latestReferenceRef.current = String(
     resumeReference || referenceNumber || applicationRecord?.reference_number || "",
@@ -1589,6 +1631,7 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
     const nextRecord: ApplicationRecord = {
       id: backendApplicationId,
       latest_audit_id: resolvedLatestAuditId > 0 ? resolvedLatestAuditId : null,
+      questionnaire_answers: extractQuestionnaireAnswers(response as ApplicationRecord),
       reference_number: response.reference_number || refNum,
       application_status: response.application_status || "draft",
       service_type: response.service_type,
@@ -2305,11 +2348,24 @@ useEffect(() => {
           mapBackendServiceType(app.service_name) ||
           mapBackendServiceType(serviceTypeProp);
 
+        const resumeAnswers = mergeAnswerMaps(
+          extractQuestionnaireAnswers(app),
+          lastChecklistAnswersRef.current,
+          answersRef.current,
+        );
+        if (answersHaveValues(resumeAnswers)) {
+          setAnswers(resumeAnswers);
+          setLastChecklistAnswers(resumeAnswers);
+        }
+
         let loadedQuestions: JourneyQuestion[] = [];
         if (resolvedService) {
           setSelectedService(resolvedService);
           setBannerMessage("");
           loadedQuestions = await loadQuestionsForService(resolvedService);
+          if (answersHaveValues(resumeAnswers)) {
+            setAnswers((current) => mergeAnswerMaps(emptyAnswersFromQuestions(loadedQuestions), resumeAnswers, current));
+          }
         }
 
         if (hasUploadedDocs) {
@@ -2319,13 +2375,15 @@ useEffect(() => {
         // Restore audit id and checklist from backend
         const resolvedAuditId = app.latest_audit_id ?? null;
         let restoredChecklistCount = 0;
-        const resumeAnswers = { ...(lastChecklistAnswers || answers) };
         let questionnaireChecklist = resolvedService ? await resolveDocuments(resolvedService, resumeAnswers) : [];
-        if (questionnaireChecklist.length === 0 && resolvedService) {
+        if (questionnaireChecklist.length === 0 && resolvedService && !answersHaveValues(resumeAnswers)) {
           const backendType = toBackendServiceType(resolvedService);
           if (backendType) {
             const rows = await fetchDocumentRequirements(backendType);
-            questionnaireChecklist = rows.map(mapRequirementToChecklistItem) as DocumentItem[];
+            const unconditional = rows.filter((row) => !String(row.show_when_question_code || "").trim());
+            questionnaireChecklist = (unconditional.length ? unconditional : rows).map(
+              mapRequirementToChecklistItem,
+            ) as DocumentItem[];
           }
         }
 
@@ -2452,7 +2510,10 @@ if (needsQuestionnaire) {
 
     let cancelled = false;
     void (async () => {
-      const rebuilt = await resolveDocuments(selectedService, lastChecklistAnswers || answers);
+      const rebuilt = await resolveDocuments(
+        selectedService,
+        mergeAnswerMaps(lastChecklistAnswersRef.current, answersRef.current),
+      );
       if (cancelled || rebuilt.length === 0) return;
       setGeneratedChecklist(rebuilt);
     })();
@@ -3102,7 +3163,6 @@ if (needsQuestionnaire) {
     const backendType = toBackendServiceType(service);
     if (!backendType) {
       setActiveQuestions([]);
-      setAnswers({});
       return [];
     }
     const rows = await fetchServiceQuestions(backendType);
@@ -3140,10 +3200,8 @@ if (needsQuestionnaire) {
     setActiveQuestions(mapped);
     setAnswers((current) => {
       const base = emptyAnswersFromQuestions(mapped);
-      for (const key of Object.keys(base)) {
-        if (current[key]) base[key] = current[key];
-      }
-      return base;
+      const preserved = mergeAnswerMaps(current);
+      return { ...base, ...preserved };
     });
     setQuestionIndex((current) => (mapped.length ? Math.max(0, Math.min(current, mapped.length - 1)) : 0));
     return mapped;
@@ -3167,7 +3225,10 @@ if (needsQuestionnaire) {
     const backendType = toBackendServiceType(service);
     if (backendType) {
       const rows = await fetchDocumentRequirements(backendType);
-      checklist = rows.map(mapRequirementToChecklistItem) as DocumentItem[];
+      const unconditional = rows.filter((row) => !String(row.show_when_question_code || "").trim());
+      checklist = (unconditional.length ? unconditional : hasMeaningfulAnswers ? [] : rows).map(
+        mapRequirementToChecklistItem,
+      ) as DocumentItem[];
     }
   }
   if (checklist.length === 0 && !hasMeaningfulAnswers) {
@@ -3246,9 +3307,16 @@ if (needsQuestionnaire) {
   setApplicationId(startedApplication.id);
   setReferenceNumber(startedApplication.referenceNumber || null);
 
+  const refreshed = await syncApplicationFromBackend(startedApplication.referenceNumber || null, {
+    skipStageSync: true,
+  });
   const questions = await loadQuestionsForService(service);
-  if (questions.length > 0) {
-    // Same pipeline as before — questionnaire for THIS application only
+  const savedAnswers = mergeAnswerMaps(
+    extractQuestionnaireAnswers(refreshed),
+    lastChecklistAnswersRef.current,
+    answersRef.current,
+  );
+  if (questions.length > 0 && !answersHaveValues(savedAnswers)) {
     setStage("questions");
     setBannerMessage(
       service === "undecided"
@@ -3258,11 +3326,12 @@ if (needsQuestionnaire) {
     return;
   }
 
-  const refreshed = await syncApplicationFromBackend(startedApplication.referenceNumber || null, {
-    skipStageSync: true,
-  });
+  if (answersHaveValues(savedAnswers)) {
+    setAnswers(savedAnswers);
+    setLastChecklistAnswers(savedAnswers);
+  }
   await ensureAuditStarted(refreshed);
-  await routeAfterQuestionnaire(service, undefined, refreshed);
+  await routeAfterQuestionnaire(service, answersHaveValues(savedAnswers) ? savedAnswers : undefined, refreshed);
 };
 
  const handleServiceSelection = async (service: ServiceId) => {
@@ -5109,6 +5178,11 @@ function formatCaseSummaryStatus(status?: string | null) {
     setReuploadOnlyFlagged(false);
     setMessageRequestedDocIds([]);
     setExpandedChecklistDocIds({});
+    const answerSet = mergeAnswerMaps(lastChecklistAnswersRef.current, answersRef.current);
+    if (answersHaveValues(answerSet)) {
+      setAnswers((current) => mergeAnswerMaps(current, answerSet));
+      setLastChecklistAnswers(answerSet);
+    }
     const alreadyOnChecklist = stage === "checklist";
     const scrollToChecklist = () => {
       const run = () => checklistSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -5125,8 +5199,10 @@ function formatCaseSummaryStatus(status?: string | null) {
     }
     if (selectedService) {
       void (async () => {
-        const checklist = await resolveDocuments(selectedService, lastChecklistAnswers || answers);
-        setGeneratedChecklist(checklist);
+        const checklist = await resolveDocuments(selectedService, answerSet);
+        if (checklist.length > 0) {
+          setGeneratedChecklist(checklist);
+        }
         setStage("checklist");
         window.setTimeout(() => {
           checklistSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -5136,6 +5212,15 @@ function formatCaseSummaryStatus(status?: string | null) {
     }
     setStage("checklist");
     scrollToChecklist();
+  };
+
+  const goToQuestions = () => {
+    const answerSet = mergeAnswerMaps(lastChecklistAnswersRef.current, answersRef.current);
+    if (answersHaveValues(answerSet)) {
+      setAnswers((current) => mergeAnswerMaps(current, answerSet));
+      setLastChecklistAnswers(answerSet);
+    }
+    setStage("questions");
   };
 
   return (
@@ -5505,6 +5590,15 @@ function formatCaseSummaryStatus(status?: string | null) {
           <p className="mt-2 text-textMuted">
             Based on your answers, we generated a personalised checklist for {selectedServiceRecord ? selectedServiceRecord.name : "your selected service"}. Upload the required documents below after payment.
           </p>
+          {activeQuestions.length > 0 ? (
+            <button
+              type="button"
+              onClick={goToQuestions}
+              className="mt-3 text-sm font-semibold text-[#1A56DB] hover:underline"
+            >
+              Edit answers
+            </button>
+          ) : null}
           {reuploadOnlyFlagged ? (
             
             <p className="mt-2 text-sm text-amber-700">

@@ -529,7 +529,14 @@ class DocumentRequirement(models.Model):
         expected = (self.show_when_value or "").strip()
         if not expected:
             return bool(value)
-        return value == expected
+        if value == expected:
+            return True
+        if value.lower() == expected.lower():
+            return True
+        expected_parts = [part.strip() for part in expected.split(",") if part.strip()]
+        if len(expected_parts) > 1:
+            return any(value.lower() == part.lower() for part in expected_parts)
+        return False
 
 
 class ServiceQuestion(models.Model):
@@ -1016,6 +1023,20 @@ class Application(models.Model):
 
     def __str__(self):
         return f"{self.reference_number} - {self.user.email}"
+
+    def load_questionnaire_answers(self) -> dict[str, str]:
+        logs = self.audit_logs if isinstance(getattr(self, "audit_logs", []), list) else []
+        for entry in reversed(logs):
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("action") or "").strip() != "questionnaire_answers_saved":
+                continue
+            metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+            raw = metadata.get("answers")
+            if not isinstance(raw, dict):
+                return {}
+            return {str(k).strip(): "" if v is None else str(v) for k, v in raw.items() if str(k).strip()}
+        return {}
 
 
 class MiscCharge(models.Model):

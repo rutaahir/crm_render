@@ -185,9 +185,9 @@ class PublicServiceResolveChecklistAPIView(APIView):
         )
         requirements = load_active_requirements_for_service(service)
         matched = [row for row in requirements if row.matches_answers(answers)]
-        # Resume / pay-first often has no answers yet — never return an empty catalog.
+        # Empty / unmatched answers must not dump every conditional document.
         if not matched:
-            matched = requirements
+            matched = [row for row in requirements if not (row.show_when_question_code or "").strip()]
 
         return api_success(
             "Checklist resolved successfully.",

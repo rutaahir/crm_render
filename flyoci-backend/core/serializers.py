@@ -681,10 +681,17 @@ class ApplicationSerializer(serializers.ModelSerializer):
     is_express = serializers.SerializerMethodField()
     pending_misc_charge_count = serializers.SerializerMethodField()
     combo_group_reference = serializers.SerializerMethodField()
+    questionnaire_answers = serializers.SerializerMethodField()
 
     def get_combo_group_reference(self, obj):
         combo_group = getattr(obj, "combo_group", None)
         return combo_group.reference_number if combo_group else None
+
+    def get_questionnaire_answers(self, obj):
+        loader = getattr(obj, "load_questionnaire_answers", None)
+        if callable(loader):
+            return loader()
+        return {}
 
     def get_service_name(self, obj):
         service = getattr(obj, "service", None)
@@ -809,6 +816,7 @@ class ApplicationSerializer(serializers.ModelSerializer):
             "latest_audit_id",
             "pending_misc_charge_count",
             "combo_group_reference",
+            "questionnaire_answers",
             "application_status",
             "application_date",
             "submission_date",

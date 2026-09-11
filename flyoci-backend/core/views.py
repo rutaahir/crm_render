@@ -2409,6 +2409,57 @@ def _latest_audit_findings_payload(app: Application) -> list[dict]:
 	return payload
 
 
+QUESTIONNAIRE_ANSWERS_LOG_ACTION = "questionnaire_answers_saved"
+
+
+def _normalize_questionnaire_answers(raw) -> dict[str, str]:
+	if not isinstance(raw, dict):
+		return {}
+	out: dict[str, str] = {}
+	for key, value in raw.items():
+		code = str(key or "").strip()
+		if not code:
+			continue
+		out[code] = "" if value is None else str(value)
+	return out
+
+
+def _load_questionnaire_answers(app: Application) -> dict[str, str]:
+	loader = getattr(app, "load_questionnaire_answers", None)
+	if callable(loader):
+		return loader()
+	return {}
+
+
+def _save_questionnaire_answers(app: Application, answers) -> dict[str, str]:
+	cleaned = _normalize_questionnaire_answers(answers)
+	if not cleaned:
+		return {}
+	logs = app.audit_logs if isinstance(getattr(app, "audit_logs", []), list) else []
+	updated = False
+	for entry in reversed(logs):
+		if not isinstance(entry, dict):
+			continue
+		if str(entry.get("action") or "").strip() != QUESTIONNAIRE_ANSWERS_LOG_ACTION:
+			continue
+		entry["metadata"] = {"answers": cleaned}
+		entry["timestamp"] = timezone.now().isoformat()
+		entry["actor"] = "customer"
+		updated = True
+		break
+	if not updated:
+		_append_audit_log(
+			app,
+			action=QUESTIONNAIRE_ANSWERS_LOG_ACTION,
+			actor="customer",
+			metadata={"answers": cleaned},
+		)
+	else:
+		app.audit_logs = logs
+	app.save(update_fields=["audit_logs", "updated_at"])
+	return cleaned
+
+
 def _append_audit_log(app: Application, action: str, actor: str, metadata: dict | None = None) -> None:
 	current_logs = app.audit_logs if isinstance(getattr(app, "audit_logs", []), list) else []
 	current_logs.append(
@@ -9256,6 +9307,7 @@ class DocumentAuditStartAPIView(APIView):
 		if isinstance(answers, dict) and answers:
 			from core.evisa import apply_questionnaire_travel_answers
 			apply_questionnaire_travel_answers(application, answers)
+			_save_questionnaire_answers(application, answers)
 
 		application = _apply_audit_snapshot(application)
 		audit_report = _get_audit_report(application)
