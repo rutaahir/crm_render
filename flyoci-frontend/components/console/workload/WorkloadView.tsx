@@ -313,7 +313,10 @@ export function WorkloadView({
     const assignee = task.assigned_staff;
     if (assignee == null) return true;
     const assigneeId = Number(assignee);
-    return !Number.isFinite(assigneeId) || assigneeId <= 0;
+    if (!Number.isFinite(assigneeId) || assigneeId <= 0) return true;
+    if (staffIdsMatch(assigneeId, adminUser?.id) && isAdminStaffRole(adminUser?.role)) return true;
+    if (isAdminStaffRole(task.assigned_staff_role)) return true;
+    return false;
   };
 
   const autoAssignEligibleCount = useMemo(
@@ -342,21 +345,20 @@ export function WorkloadView({
 
     const assigneeId = Number(task.assigned_staff);
     if (!Number.isFinite(assigneeId) || assigneeId <= 0) return base;
+    if (isAdminStaffRole(task.assigned_staff_role) || staffIdsMatch(assigneeId, adminUser?.id)) return base;
     if (base.some((staff) => staffIdsMatch(staff.id, assigneeId))) return base;
 
     const fromDashboard = staffMembers.find((staff) => staffIdsMatch(staff.id, assigneeId));
-    if (fromDashboard) return [fromDashboard, ...base];
-
-    const selfAssigned = staffIdsMatch(assigneeId, adminUser?.id);
-    const label = selfAssigned
-      ? `${adminUser?.full_name || adminUser?.username || "You"} (you)`
-      : task.assigned_staff_name || `Staff #${assigneeId}`;
+    if (fromDashboard) {
+      if (isAdminStaffRole(String(fromDashboard.role_key || fromDashboard.role || ""))) return base;
+      return [fromDashboard, ...base];
+    }
 
     return [
       {
         id: assigneeId,
-        name: label,
-        role: String(task.assigned_staff_role || adminUser?.role || ""),
+        name: task.assigned_staff_name || `Staff #${assigneeId}`,
+        role: String(task.assigned_staff_role || ""),
         initials: "",
         assigned: 0,
         completed: 0,

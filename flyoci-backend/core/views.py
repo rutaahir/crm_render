@@ -775,7 +775,11 @@ def _ensure_review_task_and_ops_notification(application: Application) -> None:
 		)
 	if not assignee:
 		assignee = _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
-	if not assignee:
+	from core.services.task_assignment_service import staff_can_own_cases
+
+	if not staff_can_own_cases(assignee):
+		assignee = _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
+	if not staff_can_own_cases(assignee):
 		return
 
 	assignee_label = assignee.username if assignee else "ops-team"
@@ -838,13 +842,19 @@ def _ensure_review_task_and_ops_notification(application: Application) -> None:
 
 
 def _fallback_operational_staff(roles: list[str] | None = None) -> StaffUser | None:
-	role_filters = roles or ["case_processor", "reviewer", "ops_manager", "admin"]
-	return (
+	from core.services.task_assignment_service import staff_can_own_cases
+
+	role_filters = roles or ["case_processor", "reviewer", "ops_manager"]
+	candidates = (
 		StaffUser.objects.filter(is_active=True, role__in=role_filters)
 		.exclude(access_scope="easyfly_only")
+		.exclude(role="admin")
 		.order_by("id")
-		.first()
 	)
+	for staff in candidates:
+		if staff_can_own_cases(staff):
+			return staff
+	return None
 
 
 def _resolve_case_ops_owner(application: Application, include_fallback: bool = True) -> StaffUser | None:
@@ -856,7 +866,10 @@ def _resolve_case_ops_owner(application: Application, include_fallback: bool = T
 		.first()
 	)
 	if recent_task and recent_task.assigned_staff and recent_task.assigned_staff.is_active:
-		return recent_task.assigned_staff
+		from core.services.task_assignment_service import staff_can_own_cases
+
+		if staff_can_own_cases(recent_task.assigned_staff):
+			return recent_task.assigned_staff
 
 	audit_logs = getattr(application, "audit_logs", None) or []
 	for entry in reversed(audit_logs):
@@ -925,7 +938,11 @@ def _create_auto_case_task(
 		return None
 
 	resolved_assignee = assignee or _fallback_operational_staff()
-	if not resolved_assignee:
+	from core.services.task_assignment_service import staff_can_own_cases
+
+	if not staff_can_own_cases(resolved_assignee):
+		resolved_assignee = _fallback_operational_staff()
+	if not staff_can_own_cases(resolved_assignee):
 		return None
 
 	deadline_label = timezone.localtime(deadline).strftime("%Y-%m-%d %H:%M")
@@ -1143,7 +1160,11 @@ def _ensure_payment_confirmed_processing_task(application: Application) -> None:
 		)
 		or _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
 	)
-	if not assignee:
+	from core.services.task_assignment_service import staff_can_own_cases
+
+	if not staff_can_own_cases(assignee):
+		assignee = _fallback_operational_staff(["case_processor", "reviewer", "ops_manager"])
+	if not staff_can_own_cases(assignee):
 		return
 
 	Task.objects.filter(
@@ -10851,9 +10872,11 @@ class TaskAssignStaffAPIView(APIView):
 		staff = StaffUser.objects.filter(id=staff_id, is_active=True).first()
 		if not staff:
 			return api_error("Staff member not found or is inactive.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-		if getattr(staff, "access_scope", "all") == "easyfly_only":
+		from core.services.task_assignment_service import staff_can_own_cases
+
+		if not staff_can_own_cases(staff):
 			return api_error(
-				"EasyFly-only staff cannot be assigned FlyOCI cases.",
+				"Cases must be assigned to staff, not System Admin.",
 				error_code="INVALID_ASSIGNEE",
 				http_status=status.HTTP_400_BAD_REQUEST,
 			)
@@ -10909,9 +10932,11 @@ class StaffTaskPeerReassignAPIView(APIView):
 		target = StaffUser.objects.filter(id=target_id, is_active=True).first()
 		if not target:
 			return api_error("Staff member not found or is inactive.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-		if getattr(target, "access_scope", "all") == "easyfly_only":
+		from core.services.task_assignment_service import staff_can_own_cases
+
+		if not staff_can_own_cases(target):
 			return api_error(
-				"EasyFly-only staff cannot be assigned FlyOCI cases.",
+				"Cases must be assigned to staff, not System Admin.",
 				error_code="INVALID_ASSIGNEE",
 				http_status=status.HTTP_400_BAD_REQUEST,
 			)
@@ -11032,9 +11057,11 @@ class AdminTaskAssignDirectAPIView(APIView):
 		staff = StaffUser.objects.filter(id=staff_id).first()
 		if not staff:
 			return api_error("Staff member not found.", error_code="NOT_FOUND", http_status=status.HTTP_404_NOT_FOUND)
-		if getattr(staff, "access_scope", "all") == "easyfly_only":
+		from core.services.task_assignment_service import staff_can_own_cases
+
+		if not staff_can_own_cases(staff):
 			return api_error(
-				"EasyFly-only staff cannot be assigned FlyOCI cases.",
+				"Cases must be assigned to staff, not System Admin.",
 				error_code="INVALID_ASSIGNEE",
 				http_status=status.HTTP_400_BAD_REQUEST,
 			)

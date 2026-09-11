@@ -597,7 +597,10 @@ def ensure_payment_pending_wait_task(application: Application, *, actor: StaffUs
     )
     assignee = None
     if last_owned and last_owned.assigned_staff and last_owned.assigned_staff.is_active:
-        assignee = last_owned.assigned_staff
+        from core.services.task_assignment_service import staff_can_own_cases
+
+        if staff_can_own_cases(last_owned.assigned_staff):
+            assignee = last_owned.assigned_staff
     if not assignee:
         assignee = resolve_assignee_for_application(
             application,

@@ -345,9 +345,10 @@ export function StaffWorkloadSlideOver({
     ? tasks.find((t) => t.id === selectedTaskId) ?? sourceTasks.find((t) => t.id === selectedTaskId) ?? null
     : null;
 
-  const dropdownStaff = staffOptions?.length
+  const dropdownStaff = (staffOptions?.length
     ? staffOptions
-    : [{ id: staff.id, name: staff.name, role: staff.role }];
+    : [{ id: staff.id, name: staff.name, role: staff.role }]
+  ).filter((row) => String(row.role || "").trim().toLowerCase() !== "admin");
 
   const handleClose = () => {
     setSelectedTaskId(null);

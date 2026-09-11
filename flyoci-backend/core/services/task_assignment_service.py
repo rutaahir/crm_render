@@ -26,6 +26,30 @@ PRIORITY_ORDER = Case(
 
 
 AUTO_ASSIGN_ROLES = ["case_processor", "reviewer", "ops_manager", "support_agent"]
+NON_ASSIGNABLE_ROLES = ("admin",)
+
+
+def staff_can_own_cases(staff) -> bool:
+    """System admin can operate on any case, but must never be the assigned owner."""
+    if staff is None:
+        return False
+    if not getattr(staff, "is_active", False):
+        return False
+    if str(getattr(staff, "access_scope", "") or "") == "easyfly_only":
+        return False
+    role = str(getattr(staff, "role", "") or "").strip().lower()
+    if role in NON_ASSIGNABLE_ROLES:
+        return False
+    return True
+
+
+def invalid_assignee_q() -> Q:
+    return (
+        Q(assigned_staff__isnull=True)
+        | Q(assigned_staff__is_active=False)
+        | Q(assigned_staff__access_scope="easyfly_only")
+        | Q(assigned_staff__role__in=NON_ASSIGNABLE_ROLES)
+    )
 
 # Leave types that remove staff from the assignable pool for the day.
 EXCLUDED_LEAVE_TYPES = ("full_day", "sick")
@@ -68,6 +92,7 @@ def get_available_staff(roles=None, *, for_date: date | None = None):
     staff = (
         StaffUser.objects.filter(is_active=True, role__in=roles)
         .exclude(access_scope="easyfly_only")
+        .exclude(role__in=NON_ASSIGNABLE_ROLES)
         .exclude(id__in=excluded_ids)
         .annotate(
             pending_count=Count(
@@ -94,11 +119,7 @@ def _unassigned_pending_queryset():
     """Tasks eligible for auto-assign: pending status and no eligible FlyOCI assignee."""
     return (
         Task.objects.filter(status__in=PENDING_STATUSES)
-        .filter(
-            Q(assigned_staff__isnull=True)
-            | Q(assigned_staff__is_active=False)
-            | Q(assigned_staff__access_scope="easyfly_only")
-        )
+        .filter(invalid_assignee_q())
         .select_related("application", "assigned_staff")
         .annotate(priority_rank=PRIORITY_ORDER)
         .order_by("-priority_rank", "deadline", "created_at")
@@ -120,7 +141,7 @@ def assign_task_if_unassigned(task: Task, *, for_date: date | None = None) -> St
         return None
     if getattr(task, "assigned_staff_id", None):
         current = getattr(task, "assigned_staff", None)
-        if current and getattr(current, "is_active", False) and str(getattr(current, "access_scope", "") or "") != "easyfly_only":
+        if staff_can_own_cases(current):
             return current
 
     application = getattr(task, "application", None)
@@ -143,16 +164,17 @@ def assign_task_if_unassigned(task: Task, *, for_date: date | None = None) -> St
             .select_related("assigned_staff")
             .exclude(assigned_staff__is_active=False)
             .exclude(assigned_staff__access_scope="easyfly_only")
+            .exclude(assigned_staff__role__in=NON_ASSIGNABLE_ROLES)
             .first()
         )
-        if other_task:
+        if other_task and staff_can_own_cases(other_task.assigned_staff):
             assignee = other_task.assigned_staff
             assignment_source = "case_ownership"
 
     if assignee is None:
         assignee = get_least_loaded_staff(for_date=for_date)
         assignment_source = "auto"
-    if assignee is None:
+    if not staff_can_own_cases(assignee):
         return None
 
     task.assigned_staff = assignee
@@ -242,6 +264,7 @@ def auto_assign_unassigned_tasks(
                     .select_related("assigned_staff")
                     .exclude(assigned_staff__is_active=False)
                     .exclude(assigned_staff__access_scope="easyfly_only")
+                    .exclude(assigned_staff__role__in=NON_ASSIGNABLE_ROLES)
                     .first()
                 )
                 if other_task and other_task.assigned_staff_id in pending_counts:
@@ -255,6 +278,8 @@ def auto_assign_unassigned_tasks(
                 )
                 assignee = staff_by_id[least_loaded_id]
 
+        if not staff_can_own_cases(assignee):
+            continue
         task.assigned_staff = assignee
         task.save(update_fields=["assigned_staff", "updated_at"])
         pending_counts[assignee.id] += 1
