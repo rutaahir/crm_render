@@ -2220,7 +2220,7 @@ useEffect(() => {
   }
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
-    if (params.get("service") || params.get("start")) {
+    if (params.get("service") || params.get("start") || params.get("reference") || params.get("focusCharge")) {
       return;
     }
   }

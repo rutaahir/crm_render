@@ -123,6 +123,8 @@ def send_misc_charge_email(charge: MiscCharge) -> bool:
     dashboard_link = (
         f"{frontend_base}/dashboard/document-audit"
         f"?reference={reference}&resume=1&focusCharge={charge.id}"
+        if reference
+        else f"{frontend_base}/dashboard"
     )
     description = (charge.description or "").strip() or "Miscellaneous charge"
 
@@ -134,7 +136,7 @@ def send_misc_charge_email(charge: MiscCharge) -> bool:
         f"Service: {service_name}\n"
         f"Description: {description}\n"
         f"Amount: {amount_label}\n\n"
-        f"Please log in to your dashboard to review and pay:\n{dashboard_link}\n\n"
+        f"Please complete payment here:\n{dashboard_link}\n\n"
         "FlyOCI"
     )
     body_html = f"""
@@ -147,7 +149,7 @@ def send_misc_charge_email(charge: MiscCharge) -> bool:
           <tr><td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;border-top:1px solid #e8f0f8;">Description</td><td style="padding:12px 16px;font-size:14px;color:#334e68;border-top:1px solid #e8f0f8;">{escape(description)}</td></tr>
           <tr><td style="padding:12px 16px;background:#f7fbff;font-size:13px;color:#627d98;border-top:1px solid #e8f0f8;">Amount</td><td style="padding:12px 16px;font-size:18px;font-weight:800;color:#1c69dd;border-top:1px solid #e8f0f8;">{escape(amount_label)}</td></tr>
         </table>
-        <p style="margin:0;font-size:13px;color:#627d98;">Please complete payment from your dashboard to continue.</p>
+        <p style="margin:0;font-size:13px;color:#627d98;">Click Pay Now to open the charge and complete payment.</p>
     """
 
     try:
@@ -159,7 +161,7 @@ def send_misc_charge_email(charge: MiscCharge) -> bool:
             html_message=render_email_html(
                 "Payment required",
                 body_html,
-                cta_label="Pay in dashboard",
+                cta_label="Pay Now",
                 cta_url=dashboard_link,
             ),
             fail_silently=not settings.DEBUG,

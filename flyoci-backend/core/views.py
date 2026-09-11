@@ -469,6 +469,14 @@ def _current_correction_marker(app: Application) -> str:
 	return "initial"
 
 
+def _build_service_payment_url(app: Application) -> str:
+	"""Deep-link to the customer payment page (Stripe checkout), not the dashboard home."""
+	ref = (app.reference_number or "").strip()
+	if not ref:
+		return "/dashboard"
+	return f"/dashboard/payment?reference={quote(ref)}"
+
+
 def _build_service_upload_url(app: Application) -> str:
 	"""Deep-link customers to the correct service upload / resume page."""
 	service_type = (
@@ -497,7 +505,7 @@ def _payment_upload_link(application: Application) -> str:
 	from core.email_branding import get_frontend_base_url
 
 	frontend_base = get_frontend_base_url()
-	return f"{frontend_base}{_build_service_upload_url(application)}"
+	return f"{frontend_base}{_build_service_payment_url(application)}"
 
 
 def _send_payment_confirmed_upload_email(application: Application) -> None:
@@ -710,10 +718,12 @@ def _send_correction_requested_email(application: Application, reminder_hours: i
 		subject_title = "Final Notice: Re-upload Required"
 		header_text = "Final notice: the following documents are still pending re-upload:"
 
+	from core.email_branding import get_frontend_base_url
+
 	service_name = _application_service_label(application)
 	customer_name = _application_customer_name(application)
 	detail_rows = _application_email_detail_rows(application)
-	upload_link = _payment_upload_link(application)
+	upload_link = f"{get_frontend_base_url()}{_build_service_upload_url(application)}"
 	_send_application_email(
 		application,
 		subject=f"FlyOCI - {subject_title} · {service_name}",
@@ -2226,7 +2236,7 @@ def _send_payment_reminder_email(application: Application, custom_message: str =
 		or (getattr(application.user, "email", "") or "there")
 	)
 	sent_at = format_email_datetime()
-	pay_url = f"{frontend_base}{_build_service_upload_url(application)}"
+	pay_url = _payment_upload_link(application)
 
 	msg_custom = (custom_message or "").strip()
 	plain = (

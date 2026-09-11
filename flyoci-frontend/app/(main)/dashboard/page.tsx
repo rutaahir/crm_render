@@ -658,15 +658,17 @@ export default function DashboardPage() {
               const applied = formatShortDate(app.application_date || app.created_at);
               const updated = formatShortDate(app.updated_at);
               const isComboComponent = Boolean(app.combo_group_reference);
+              const actionLabel = customerActionNeeded(app);
               const href =
                 !isComboComponent && app.service_type && app.service_type.toLowerCase().startsWith("evisa")
                   ? `/indian-e-visa?case=${encodeURIComponent(app.reference_number)}&view=details`
-                  : `/dashboard/document-audit?reference=${encodeURIComponent(app.reference_number)}&resume=1`;
+                  : actionLabel === "Complete payment" || actionLabel === "Pay quoted fee"
+                    ? `/dashboard/payment?reference=${encodeURIComponent(app.reference_number)}`
+                    : `/dashboard/document-audit?reference=${encodeURIComponent(app.reference_number)}&resume=1`;
               const needsAction = applicationNeedsAction(app);
               const applicantName = resolveApplicantName(app);
               const initials = applicantInitials(applicantName);
               const progressLabel = progressStatusLabel(app);
-              const actionLabel = customerActionNeeded(app);
               const showPaidBadge = isApplicationPaid(app);
               const statusBadgeLabel = actionLabel || progressLabel;
               const statusBadgeIsAction = Boolean(actionLabel);

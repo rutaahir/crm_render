@@ -36,6 +36,11 @@ export function Navbar() {
   const [portalReady, setPortalReady] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const pathname = usePathname();
+  const loginHref = useMemo(() => {
+    if (!pathname || pathname.startsWith("/auth")) return "/auth/login";
+    const search = typeof window !== "undefined" ? window.location.search : "";
+    return `/auth/login?next=${encodeURIComponent(`${pathname}${search}`)}`;
+  }, [pathname]);
   const { scrollY } = useScroll();
   const isDashboardRoute = pathname === "/dashboard";
 
@@ -294,7 +299,7 @@ export function Navbar() {
                   </Button>
                 </>
               ) : (
-                <Link href="/auth/login">
+                <Link href={loginHref}>
                   <Button variant="outline" className="text-base">Login</Button>
                 </Link>
               )}
@@ -378,7 +383,7 @@ export function Navbar() {
                         </Button>
                       </>
                     ) : (
-                      <Link href="/auth/login">
+                      <Link href={loginHref}>
                         <Button className="w-full" variant="outline">Login</Button>
                       </Link>
                     )}
@@ -461,7 +466,7 @@ export function Navbar() {
                       </div>
                     ) : (
                       <div className="space-y-3">
-                        <Link href="/auth/login">
+                        <Link href={loginHref}>
                           <Button className="w-full" variant="outline">Login</Button>
                         </Link>
                       </div>

@@ -4,6 +4,7 @@
 export const dynamic = "force-dynamic";
 
 import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
@@ -12,6 +13,7 @@ import { CookieBanner } from "@/components/CookieBanner";
 import PageTransition from "@/components/PageTransition";
 import { ConsentCheckboxes } from "@/components/ConsentCheckboxes";
 import { Button } from "@/components/ui/Button";
+import { useAuth } from "@/context/AuthContext";
 import {
   createFullPaymentOrder,
   getApplicationByReference,
@@ -32,7 +34,11 @@ const penceToPounds = (value?: number) => ((value ?? 0) / 100);
 export default function DashboardPaymentPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { isAuthenticated, loading: authLoading } = useAuth();
   const referenceNumber = (searchParams.get("reference") || "").trim().toUpperCase();
+  const returnQuery = searchParams.toString();
+  const returnPath = `/dashboard/payment${returnQuery ? `?${returnQuery}` : ""}`;
+  const loginHref = `/auth/login?next=${encodeURIComponent(returnPath)}`;
 
   const [application, setApplication] = useState<ApplicationDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -41,6 +47,8 @@ export default function DashboardPaymentPage() {
   const [error, setError] = useState("");
 
   useEffect(() => {
+    if (authLoading || !isAuthenticated) return;
+
     // Abandoned Stripe checkout: send user back to their application journey.
     if (readStripeCanceledParam() && referenceNumber) {
       clearStripeReturnParams();
@@ -63,12 +71,6 @@ export default function DashboardPaymentPage() {
         setApplication(details);
       } catch (e) {
         const message = e instanceof Error ? e.message : "Unable to load payment details.";
-        // Soft-recover common cancel/back cases: reopen the journey instead of a dead end.
-        if (/not found/i.test(message) && referenceNumber) {
-          toast.error("Could not open payment page. Reopening your application…");
-          router.replace(`/dashboard/document-audit?reference=${encodeURIComponent(referenceNumber)}&resume=1`);
-          return;
-        }
         setError(message);
       } finally {
         setLoading(false);
@@ -76,7 +78,7 @@ export default function DashboardPaymentPage() {
     };
 
     void loadApplication();
-  }, [referenceNumber, router]);
+  }, [authLoading, isAuthenticated, referenceNumber, router]);
 
   const [confirmingReturn, setConfirmingReturn] = useState(() => {
     if (typeof window === "undefined") return false;
@@ -85,6 +87,7 @@ export default function DashboardPaymentPage() {
   });
 
   useEffect(() => {
+    if (authLoading || !isAuthenticated) return;
     const { sessionId, paymentKind, reference } = readStripeReturnParams();
     if (!sessionId || paymentKind !== "full") return;
 
@@ -113,7 +116,7 @@ export default function DashboardPaymentPage() {
     return () => {
       active = false;
     };
-  }, [referenceNumber, router]);
+  }, [authLoading, isAuthenticated, referenceNumber, router]);
 
   const summary = useMemo(() => {
     const serviceFee = penceToPounds(application?.service_total_pence);
@@ -173,6 +176,45 @@ export default function DashboardPaymentPage() {
       setPaying(false);
     }
   };
+
+  if (authLoading) {
+    return (
+      <div className="min-h-[100svh] flex flex-col">
+        <Navbar />
+        <main className="flex flex-1 items-center justify-center px-4 pt-28 pb-20">
+          <div className="flex items-center gap-2 text-slate-600">
+            <Loader2 className="h-5 w-5 animate-spin" /> Loading payment…
+          </div>
+        </main>
+        <Footer />
+        <CookieBanner />
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="min-h-[100svh] flex flex-col">
+        <Navbar />
+        <main className="flex flex-1 items-center justify-center px-4 pt-28 pb-20">
+          <div className="w-full max-w-xl rounded-xl border border-[#E1E7EF] bg-white p-6 shadow-sm">
+            <h1 className="text-xl font-semibold text-[#0F1F3D]">Please log in to pay</h1>
+            <p className="mt-2 text-sm text-[#627D98]">
+              Log in to open the payment page for this application. After login you will return here.
+            </p>
+            <Link
+              href={loginHref}
+              className="mt-4 inline-flex items-center rounded-lg bg-[#1A56DB] px-4 py-2.5 text-sm font-semibold text-white"
+            >
+              Go to Login
+            </Link>
+          </div>
+        </main>
+        <Footer />
+        <CookieBanner />
+      </div>
+    );
+  }
 
   if (confirmingReturn) {
     return (

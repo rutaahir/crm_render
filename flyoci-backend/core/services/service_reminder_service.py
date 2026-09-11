@@ -115,11 +115,21 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
     subject = _apply_placeholders(reminder.email_subject, values)
     plain = _apply_placeholders(reminder.email_body, values)
 
-    # Deep-link to the correct service upload / resume page (not generic dashboard).
+    # Payment reminders must open the payment page; other reminders resume upload.
+    cta_label = "Upload / continue"
     try:
-        from core.views import _build_service_upload_url
+        from core.views import _build_service_payment_url, _build_service_upload_url
 
-        cta_url = f"{get_frontend_base_url()}{_build_service_upload_url(application)}"
+        unpaid = not (
+            bool(getattr(application, "payment_confirmed", False))
+            or str(getattr(application, "full_payment_status", "") or "").strip().lower() == "paid"
+        )
+        amount_due = int(getattr(application, "amount_due_pence", 0) or 0)
+        if unpaid and amount_due > 0:
+            cta_url = f"{get_frontend_base_url()}{_build_service_payment_url(application)}"
+            cta_label = "Pay Now"
+        else:
+            cta_url = f"{get_frontend_base_url()}{_build_service_upload_url(application)}"
     except Exception:
         cta_url = f"{get_frontend_base_url()}/dashboard"
 
@@ -138,7 +148,7 @@ def _send_one(reminder: ServiceReminder, application: Application) -> bool:
     html = render_email_html(
         subject,
         f"{_body_to_html(_apply_placeholders(reminder.email_body, values))}{_details_card_html(values)}",
-        cta_label="Upload / continue",
+        cta_label=cta_label,
         cta_url=cta_url,
     )
 
