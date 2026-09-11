@@ -290,11 +290,25 @@ export function inferDocumentGate(code: string, name = ""): { questionCode: stri
   const h = `${code} ${name}`.toLowerCase().replace(/[_/-]+/g, " ");
   if (!h.trim()) return null;
 
+  if (
+    h.includes("name change") ||
+    h.includes("deed poll") ||
+    h.includes("gazette") ||
+    h.includes("name discrepancy") ||
+    h.includes("name affidavit") ||
+    h.includes("nainame")
+  ) {
+    return { questionCode: "nameChanged", expected: "Yes" };
+  }
+
   if (h.includes("marriage outside") || (h.includes("outside india") && h.includes("marriage"))) {
     return { questionCode: "marriageOutsideIndia", expected: "Yes" };
   }
-  if (h.includes("spouse") || h.includes("marriage") || h.includes("wedding")) {
+  if (h.includes("spouse")) {
     return { questionCode: "maritalStatus", expected: "Married" };
+  }
+  if (h.includes("marriage") || h.includes("wedding")) {
+    return { questionCode: "marriageOutsideIndia", expected: "Yes" };
   }
   if (h.includes("divorce") || h.includes("decree nisi") || h.includes("decree absolute")) {
     return { questionCode: "maritalStatus", expected: "Divorced" };
@@ -312,16 +326,6 @@ export function inferDocumentGate(code: string, name = ""): { questionCode: stri
   }
   if (h.includes("child") || h.includes("minor")) {
     return { questionCode: "ageGroup", expected: "Child" };
-  }
-
-  if (
-    h.includes("name change") ||
-    h.includes("deed poll") ||
-    h.includes("gazette") ||
-    h.includes("name discrepancy") ||
-    h.includes("name affidavit")
-  ) {
-    return { questionCode: "nameChanged", expected: "Yes" };
   }
 
   if (h.includes("portugal")) return { questionCode: "nationality", expected: "Portugal" };

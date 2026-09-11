@@ -516,14 +516,13 @@ class DocumentRequirement(models.Model):
         return f"{self.service.service_type}:{self.code}"
 
     def matches_answers(self, answers: dict | None) -> bool:
-        """Return True if this requirement should appear for the given questionnaire answers."""
+        """Show when this document has no question gate, or the customer's answer matches it."""
         qcode = (self.show_when_question_code or "").strip()
         if not qcode:
             return True
         answers = answers or {}
         raw = answers.get(qcode)
         if raw is None:
-            # Also accept camelCase / snake_case variants from older clients.
             raw = answers.get(qcode.replace("-", "_")) or answers.get(qcode.replace("_", ""))
         value = "" if raw is None else str(raw).strip()
         expected = (self.show_when_value or "").strip()
@@ -536,6 +535,8 @@ class DocumentRequirement(models.Model):
         expected_parts = [part.strip() for part in expected.split(",") if part.strip()]
         if len(expected_parts) > 1:
             return any(value.lower() == part.lower() for part in expected_parts)
+        if len(expected) >= 4 and expected.lower() in value.lower():
+            return True
         return False
 
 

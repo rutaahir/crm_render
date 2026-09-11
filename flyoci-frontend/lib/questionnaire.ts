@@ -68,14 +68,21 @@ export function mapQuestionToJourneyItem(row: ServiceQuestionRow): JourneyQuesti
   };
 }
 
-/** Hide cascading questions until their parent has an answer. */
+/** Hide cascading questions until their parent has a matching answer. */
 export function isQuestionVisible(
-  question: Pick<JourneyQuestion, "depends_on_code">,
+  question: Pick<JourneyQuestion, "depends_on_code" | "options_by_answer">,
   answers: Record<string, string>,
 ): boolean {
   const parent = String(question.depends_on_code || "").trim();
   if (!parent) return true;
-  return Boolean(String(answers[parent] || "").trim());
+  const parentAnswer = String(answers[parent] || "").trim();
+  if (!parentAnswer) return false;
+  const map = question.options_by_answer;
+  if (map && typeof map === "object" && Object.keys(map).length > 0) {
+    if (Object.prototype.hasOwnProperty.call(map, parentAnswer)) return true;
+    return Object.keys(map).some((key) => key.trim().toLowerCase() === parentAnswer.toLowerCase());
+  }
+  return true;
 }
 
 /** Resolve flat options, cascading map, or yes/no defaults for the current answers. */
@@ -136,7 +143,9 @@ export function requirementMatchesAnswers(
 ): boolean {
   const qcode = String(row.show_when_question_code || "").trim();
   if (!qcode) return true;
-  const value = String(answers[qcode] ?? answers[qcode.replace("-", "_")] ?? answers[qcode.replace("_", "")] ?? "").trim();
+  const value = String(
+    answers[qcode] ?? answers[qcode.replace("-", "_")] ?? answers[qcode.replace("_", "")] ?? "",
+  ).trim();
   const expected = String(row.show_when_value || "").trim();
   if (!expected) return Boolean(value);
   if (value === expected) return true;
@@ -144,6 +153,9 @@ export function requirementMatchesAnswers(
   const parts = expected.split(",").map((part) => part.trim()).filter(Boolean);
   if (parts.length > 1) {
     return parts.some((part) => part.toLowerCase() === value.toLowerCase());
+  }
+  if (expected.length >= 4 && value.toLowerCase().includes(expected.toLowerCase())) {
+    return true;
   }
   return false;
 }
@@ -210,22 +222,14 @@ export async function resolveServiceChecklist(
     };
     const questions = Array.isArray(data.questions) ? data.questions : [];
     const requirements = Array.isArray(data.requirements) ? data.requirements : [];
-    
     const hasAnswers = Object.values(answers || {}).some((value) => String(value || "").trim().length > 0);
-    const hasCatalogConditions = requirements.some((row) => Boolean(String(row.show_when_question_code || "").trim()));
-    const matchedRequirements = hasCatalogConditions
-      ? requirements.filter((row) => requirementMatchesAnswers(row, answers))
-      : requirements;
-
+    const matchedRequirements = requirements.filter((row) => requirementMatchesAnswers(row, answers));
     const unconditional = requirements.filter((row) => !String(row.show_when_question_code || "").trim());
-    const finalRequirements =
-      matchedRequirements.length > 0
-        ? matchedRequirements
-        : hasAnswers
-          ? unconditional
-          : unconditional.length > 0
-            ? unconditional
-            : requirements;
+    const finalRequirements = hasAnswers
+      ? matchedRequirements
+      : unconditional.length
+        ? unconditional
+        : requirements;
     
     const checklist = finalRequirements.map(mapRequirementToChecklistItem);
     if (checklist.length) {

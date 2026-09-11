@@ -395,10 +395,7 @@ const resolveDocuments = async (service: ServiceId | null, answers: Answers): Pr
     return [];
   }
 
-  const hasCatalogConditions = rows.some((row) => Boolean(String(row.show_when_question_code || "").trim()));
-  const matched = hasCatalogConditions
-    ? rows.filter((row) => requirementMatchesAnswers(row, answers))
-    : rows;
+  const matched = rows.filter((row) => requirementMatchesAnswers(row, answers));
   if (matched.length) {
     return toItems(matched);
   }
@@ -5177,24 +5174,13 @@ function formatCaseSummaryStatus(status?: string | null) {
   const goToChecklist = () => {
     setReuploadOnlyFlagged(false);
     setMessageRequestedDocIds([]);
-    setExpandedChecklistDocIds({});
     const answerSet = mergeAnswerMaps(lastChecklistAnswersRef.current, answersRef.current);
     if (answersHaveValues(answerSet)) {
       setAnswers((current) => mergeAnswerMaps(current, answerSet));
       setLastChecklistAnswers(answerSet);
     }
-    const alreadyOnChecklist = stage === "checklist";
-    const scrollToChecklist = () => {
-      const run = () => checklistSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      if (alreadyOnChecklist) {
-        requestAnimationFrame(run);
-        return;
-      }
-      window.setTimeout(run, 80);
-    };
     if (generatedChecklist.length > 0) {
       setStage("checklist");
-      scrollToChecklist();
       return;
     }
     if (selectedService) {
@@ -5204,23 +5190,10 @@ function formatCaseSummaryStatus(status?: string | null) {
           setGeneratedChecklist(checklist);
         }
         setStage("checklist");
-        window.setTimeout(() => {
-          checklistSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-        }, 80);
       })();
       return;
     }
     setStage("checklist");
-    scrollToChecklist();
-  };
-
-  const goToQuestions = () => {
-    const answerSet = mergeAnswerMaps(lastChecklistAnswersRef.current, answersRef.current);
-    if (answersHaveValues(answerSet)) {
-      setAnswers((current) => mergeAnswerMaps(current, answerSet));
-      setLastChecklistAnswers(answerSet);
-    }
-    setStage("questions");
   };
 
   return (
@@ -5590,15 +5563,6 @@ function formatCaseSummaryStatus(status?: string | null) {
           <p className="mt-2 text-textMuted">
             Based on your answers, we generated a personalised checklist for {selectedServiceRecord ? selectedServiceRecord.name : "your selected service"}. Upload the required documents below after payment.
           </p>
-          {activeQuestions.length > 0 ? (
-            <button
-              type="button"
-              onClick={goToQuestions}
-              className="mt-3 text-sm font-semibold text-[#1A56DB] hover:underline"
-            >
-              Edit answers
-            </button>
-          ) : null}
           {reuploadOnlyFlagged ? (
             
             <p className="mt-2 text-sm text-amber-700">
@@ -5865,13 +5829,6 @@ function formatCaseSummaryStatus(status?: string | null) {
                 : ""}
             </div>
             <div className="flex flex-wrap gap-3">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={goToChecklist}
-              >
-                Back to checklist
-              </Button>
               <Button
                 isLoading={apiLoading || pricingLoading}
                 onClick={() => {
