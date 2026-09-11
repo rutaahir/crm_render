@@ -94,8 +94,9 @@ export function useAdminCaseSlideOver() {
 
   const handleStageResolved = useCallback(
     async (nextStage: PipelineCase["stage"]) => {
-      if (!selectedCase) return;
+      if (!selectedCase || !nextStage) return;
       const previousStage = selectedCase.stage;
+      if (previousStage === nextStage) return;
       setSelectedCase((prev) => (prev ? { ...prev, stage: nextStage } : prev));
       setSelectedCaseDetails((prev) => (prev ? { ...prev, stage: nextStage } : prev));
 

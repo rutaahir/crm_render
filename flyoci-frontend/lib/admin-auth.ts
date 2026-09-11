@@ -3002,7 +3002,10 @@ export const updateAdminApplicationStage = async (
   stage: string,
   options?: { correctionCause?: "staff_error" | "customer_error" },
 ) => {
-  const payloadBody: Record<string, unknown> = { stage };
+  if (!stage || !String(stage).trim()) {
+    return;
+  }
+  const payloadBody: Record<string, unknown> = { stage: String(stage).trim() };
   if (options?.correctionCause) {
     payloadBody.correction_cause = options.correctionCause;
   }

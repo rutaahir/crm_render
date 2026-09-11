@@ -182,8 +182,10 @@ export default function AdminAllCasesPage() {
         detailsError={detailsError}
         documentsLoading={documentsLoading}
         documentsError={documentsError}
-        onStageResolved={() => {
-          handleStageResolved();
+        onStageResolved={(nextStage) => {
+          if (nextStage) {
+            void handleStageResolved(nextStage);
+          }
           void load();
         }}
       />

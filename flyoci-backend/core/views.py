@@ -8106,7 +8106,10 @@ class ApplicationDetailByIdAPIView(APIView):
 			updated_fields.append("audit_logs")
 
 		if len(updated_fields) == 1:
-			return api_error("At least one updatable field is required.", error_code="VALIDATION_ERROR")
+			# Nothing besides updated_at — treat as a no-op, not a client error.
+			response_data = ApplicationSerializer(app).data
+			response_data["stage"] = ApplicationListCreateAPIView.resolve_kanban_stage_for_app(app)
+			return api_success("No changes applied.", response_data)
 
 		with transaction.atomic():
 			app.save(update_fields=list(dict.fromkeys(updated_fields)))
