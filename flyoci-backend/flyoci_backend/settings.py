@@ -15,8 +15,6 @@ import json
 from pathlib import Path
 from datetime import timedelta
 
-from celery.schedules import crontab
-
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -63,6 +61,12 @@ def _env_json(name: str, default):
 
 _load_env_file(BASE_DIR / ".env")
 
+from core.ssl_compat import apply_ssl_compat
+
+apply_ssl_compat()
+
+from celery.schedules import crontab
+
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
@@ -94,8 +98,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
-    "django.middleware.security.SecurityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -137,7 +141,7 @@ DATABASES = {
         "ENGINE": "django.db.backends.mysql",
         "NAME": "flyoci",
         "USER": "root",
-        "PASSWORD": "Gargi@2275",
+        "PASSWORD": "",
         "HOST": "localhost",
         "PORT": "3306",
         "OPTIONS": {
@@ -324,6 +328,11 @@ SIMPLE_JWT = {
 }
 
 CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOWED_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+CORS_ALLOW_CREDENTIALS = False
 CSRF_TRUSTED_ORIGINS = [
     "http://91.108.105.34",
     "http://localhost:3000",

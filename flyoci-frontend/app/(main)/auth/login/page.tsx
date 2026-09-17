@@ -330,14 +330,10 @@ export default function LoginPage() {
       setResendCooldown(30);
       setStage("newOtp");
       setOtp("");
-      if (response.prefill) {
-        setInfo("OTP sent. Enter it to create your account.");
+      if (response.otp) {
+        setInfo(`Email could not be sent. Use this OTP: ${response.otp}`);
       } else {
-        setInfo(
-          response.otp
-            ? `OTP sent. DEV OTP: ${response.otp}`
-            : `OTP sent to your email. Expires in ${response.otpExpiresInMinutes} minutes.`,
-        );
+        setInfo("OTP sent. Enter it to create your account.");
       }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "Failed to send OTP.");

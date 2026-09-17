@@ -3332,6 +3332,7 @@ class RequestSignupOTPAPIView(APIView):
 				fail_silently=False,
 			)
 		except Exception:
+			logger.exception("Failed to send signup OTP email to %s", email)
 			if settings.DEBUG:
 				return api_success(
 					"OTP generated (DEV mode: email unavailable).",
@@ -3412,6 +3413,7 @@ class RequestLoginOTPAPIView(APIView):
 				fail_silently=False,
 			)
 		except Exception:
+			logger.exception("Failed to send login OTP email to %s", email)
 			if settings.DEBUG:
 				return api_success(
 					"OTP generated (DEV mode: email unavailable).",
@@ -10416,6 +10418,7 @@ class TaskListAPIView(APIView):
 	def get(self, request):
 		assigned_staff_id = request.query_params.get('assigned_staff_id')
 		status_filter = request.query_params.get('status')
+		application_id_raw = request.query_params.get('application_id')
 		limit = int(request.query_params.get('limit', 50))
 
 		try:
@@ -10474,12 +10477,18 @@ class TaskListAPIView(APIView):
 				tasks = tasks.filter(assigned_staff_id=actor.id)
 		elif assigned_staff_id:
 			tasks = tasks.filter(assigned_staff_id=assigned_staff_id)
+		if application_id_raw:
+			try:
+				tasks = tasks.filter(application_id=int(application_id_raw))
+			except (TypeError, ValueError):
+				pass
 		if status_filter:
 			tasks = tasks.filter(status=status_filter)
 
 		from core.services.task_completion_service import exclude_replaced_duplicate_tasks
 
-		tasks = exclude_replaced_duplicate_tasks(tasks)
+		if not application_id_raw:
+			tasks = exclude_replaced_duplicate_tasks(tasks)
 		tasks = tasks[:limit]
 		task_list = list(tasks)
 		try:

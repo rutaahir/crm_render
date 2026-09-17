@@ -33,6 +33,7 @@ import {
   formatTaskTypeLabel,
   TASK_TYPE_LABELS,
   collapseCompletedTasksByCase,
+  filterVisibleTasks,
   isMeaningfulCompletedTask,
   taskStatusBadgeClass,
   listAdminTasks,
@@ -94,6 +95,14 @@ function pickCurrentCaseTask(tasks: AdminTaskItem[]): AdminTaskItem {
     if (delta !== 0) return delta;
     return (Number(right.id) || 0) - (Number(left.id) || 0);
   })[0];
+}
+
+function sortCaseHistory(tasks: AdminTaskItem[]): AdminTaskItem[] {
+  return [...tasks].sort((left, right) => {
+    const delta = taskCreatedTs(left) - taskCreatedTs(right);
+    if (delta !== 0) return delta;
+    return (Number(left.id) || 0) - (Number(right.id) || 0);
+  });
 }
 
 type WorkloadCaseRow = {
@@ -245,6 +254,9 @@ export function WorkloadView({
   const [pendingReassigns, setPendingReassigns] = useState<TaskReassignRequestItem[]>([]);
   const [reassignBusyId, setReassignBusyId] = useState<number | null>(null);
   const [historyCaseKey, setHistoryCaseKey] = useState<string | null>(null);
+  const [allCaseTasks, setAllCaseTasks] = useState<AdminTaskItem[]>([]);
+  const [fetchedHistory, setFetchedHistory] = useState<AdminTaskItem[] | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
 
   const handleTaskSort = (key: TaskSortKey) => {
     if (taskSortKey === key) {
@@ -635,8 +647,18 @@ export function WorkloadView({
 
   const caseRows = useMemo((): WorkloadCaseRow[] => {
     const keysInView = new Set(filteredTasks.map((task) => caseGroupKey(task)));
-    const historyByKey = new Map<string, AdminTaskItem[]>();
+    const visibleByKey = new Map<string, AdminTaskItem[]>();
     for (const task of taskItems) {
+      const key = caseGroupKey(task);
+      if (!keysInView.has(key)) continue;
+      const bucket = visibleByKey.get(key);
+      if (bucket) bucket.push(task);
+      else visibleByKey.set(key, [task]);
+    }
+
+    const historyByKey = new Map<string, AdminTaskItem[]>();
+    const historySource = allCaseTasks.length ? allCaseTasks : taskItems;
+    for (const task of historySource) {
       const key = caseGroupKey(task);
       if (!keysInView.has(key)) continue;
       const bucket = historyByKey.get(key);
@@ -645,27 +667,57 @@ export function WorkloadView({
     }
 
     const rows: WorkloadCaseRow[] = [];
-    for (const [key, history] of historyByKey.entries()) {
-      const sortedHistory = [...history].sort((left, right) => {
-        const delta = taskActivityTs(right) - taskActivityTs(left);
-        if (delta !== 0) return delta;
-        return (Number(right.id) || 0) - (Number(left.id) || 0);
-      });
+    for (const [key, visible] of visibleByKey.entries()) {
+      const history = historyByKey.get(key)?.length ? historyByKey.get(key)! : visible;
       rows.push({
         key,
-        current: pickCurrentCaseTask(sortedHistory),
-        history: sortedHistory,
+        current: pickCurrentCaseTask(visible),
+        history: sortCaseHistory(history),
       });
     }
 
     rows.sort((left, right) => compareTasks(left.current, right.current, taskSortKey, taskSortDir));
     return rows;
-  }, [filteredTasks, taskItems, taskSortKey, taskSortDir]);
+  }, [filteredTasks, taskItems, allCaseTasks, taskSortKey, taskSortDir]);
 
   const historyCaseRow = useMemo(
     () => (historyCaseKey ? caseRows.find((row) => row.key === historyCaseKey) ?? null : null),
     [caseRows, historyCaseKey],
   );
+
+  useEffect(() => {
+    if (!historyCaseKey) {
+      setFetchedHistory(null);
+      setHistoryLoading(false);
+      return;
+    }
+    const applicationId = Number(historyCaseRow?.current.application || 0);
+    if (!Number.isFinite(applicationId) || applicationId <= 0) {
+      setFetchedHistory(historyCaseRow?.history ?? []);
+      setHistoryLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setHistoryLoading(true);
+    void listAdminTasks({
+      applicationId,
+      view: "full",
+      limit: 200,
+      includeClosed: true,
+    })
+      .then((rows) => {
+        if (!cancelled) setFetchedHistory(sortCaseHistory(rows));
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedHistory(historyCaseRow?.history ?? []);
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [historyCaseKey, historyCaseRow?.current.application]);
 
   const myOpenTaskCount = useMemo(() => {
     const selfId = adminUser?.id;
@@ -801,13 +853,14 @@ export function WorkloadView({
         const selfId = Number(adminUser?.id || 0);
         const now = new Date();
         const [taskPayload, ownLeave] = await Promise.all([
-          selfId ? listAdminTasks({ limit: 200, assignedStaffId: selfId, view: "full" }) : Promise.resolve([]),
+          selfId ? listAdminTasks({ limit: 200, assignedStaffId: selfId, view: "full", includeClosed: true }) : Promise.resolve([]),
           listOwnStaffLeave({ month: now.getMonth() + 1, year: now.getFullYear() }).catch(() => null),
         ]);
         // Keep only tasks still assigned to this staffer (drops peer-reassigned rows).
         const ownTasks = taskPayload.filter((task) => staffIdsMatch(task.assigned_staff, selfId));
         setDashboardData(null);
-        setTaskItems(ownTasks);
+        setAllCaseTasks(ownTasks);
+        setTaskItems(filterVisibleTasks(ownTasks));
         setInternalMessages([]);
         setPeerColleagues(ownLeave?.colleagues || []);
         setOnLeaveToday(Boolean(ownLeave?.on_leave_today));
@@ -824,11 +877,12 @@ export function WorkloadView({
 
       const [payload, taskPayload, messageFeed] = await Promise.all([
         getAdminDashboardOverview(),
-        listAdminTasks({ limit: 500, view: "full" }),
+        listAdminTasks({ limit: 500, view: "full", includeClosed: true }),
         getAdminInternalMessagesFeed(40),
       ]);
       setDashboardData(payload);
-      setTaskItems(taskPayload);
+      setAllCaseTasks(taskPayload);
+      setTaskItems(filterVisibleTasks(taskPayload));
       setInternalMessages(messageFeed);
       setTaskSelections(
         Object.fromEntries(
@@ -1384,6 +1438,10 @@ export function WorkloadView({
                       {historyCaseRow.current.application_reference || `Case ${historyCaseRow.current.application}`}
                     </p>
                     <p className="text-sm text-[#486581] truncate">{historyCaseRow.current.customer_name || "—"}</p>
+                    <p className="mt-0.5 text-[11px] text-[#627D98]">
+                      {(fetchedHistory ?? historyCaseRow.history).length} task
+                      {(fetchedHistory ?? historyCaseRow.history).length === 1 ? "" : "s"}
+                    </p>
                   </div>
                   <button
                     type="button"
@@ -1395,7 +1453,10 @@ export function WorkloadView({
                   </button>
                 </div>
                 <div className="flex-1 overflow-y-auto p-4 space-y-2">
-                  {historyCaseRow.history.map((task) => {
+                  {historyLoading && !(fetchedHistory ?? historyCaseRow.history).length ? (
+                    <p className="text-sm text-[#627D98]">Loading case history…</p>
+                  ) : null}
+                  {(fetchedHistory ?? historyCaseRow.history).map((task) => {
                     const status = getTaskEffectiveStatus(task);
                     const createdAt = getTaskCreatedAt(task);
                     return (
@@ -1422,7 +1483,7 @@ export function WorkloadView({
                             : assigneeLabel(task)}
                           {createdAt ? ` · ${formatDateOnly(createdAt)} ${formatTimeOnly(createdAt)}` : ""}
                         </p>
-                        {isMeaningfulCompletedTask(task) ? (
+                        {status === "completed" || status === "cancelled" ? (
                           <p className="mt-0.5 text-[11px] text-[#627D98]">
                             {formatTaskCompletionAttribution(task, adminUser?.id)}
                           </p>
@@ -1430,6 +1491,9 @@ export function WorkloadView({
                       </button>
                     );
                   })}
+                  {!historyLoading && !(fetchedHistory ?? historyCaseRow.history).length ? (
+                    <p className="text-sm text-[#627D98]">No task history for this case.</p>
+                  ) : null}
                 </div>
               </aside>
             </div>,

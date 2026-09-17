@@ -2569,6 +2569,8 @@ export const listAdminTasks = async (params?: {
   limit?: number;
   status?: string;
   assignedStaffId?: number | null;
+  applicationId?: number;
+  includeClosed?: boolean;
   view?: "my_cases" | "full";
 }) => {
   const query = new URLSearchParams();
@@ -2581,6 +2583,9 @@ export const listAdminTasks = async (params?: {
   if (typeof params?.assignedStaffId === "number") {
     query.set("assigned_staff_id", String(params.assignedStaffId));
   }
+  if (typeof params?.applicationId === "number" && Number.isFinite(params.applicationId) && params.applicationId > 0) {
+    query.set("application_id", String(params.applicationId));
+  }
   if (params?.view) {
     query.set("view", params.view);
   }
@@ -2588,7 +2593,10 @@ export const listAdminTasks = async (params?: {
   const suffix = query.toString() ? `?${query.toString()}` : "";
   const response = await adminAuthenticatedFetch(`/tasks/${suffix}`, { method: "GET" });
   const payload = await parseApiResponse<AdminTaskItem[]>(response);
-  const rows = filterVisibleTasks(payload.data || []);
+  const data = payload.data || [];
+  const rows = params?.includeClosed
+    ? data.filter((task) => !isSupersededTask(task))
+    : filterVisibleTasks(data);
   if (params?.view === "full") return rows;
   if (params?.view === "my_cases" || typeof params?.assignedStaffId === "number") {
     return collapseTasksOnePerCase(rows, params.assignedStaffId);
