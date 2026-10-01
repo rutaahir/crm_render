@@ -75,7 +75,8 @@ from celery.schedules import crontab
 SECRET_KEY = "django-insecure-k(*gg3wylo*fyg7)v^0kitrdcla0@tkx*r-bbgm6!q5sk%-xor"
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv("DEBUG", "False").lower() == "true"
+DEBUG = os.getenv("DEBUG", "True").strip().lower() in ("true", "1", "yes")
+
 
 ALLOWED_HOSTS = ["*"]
 
@@ -141,7 +142,7 @@ DATABASES = {
         "ENGINE": "django.db.backends.mysql",
         "NAME": "flyoci",
         "USER": "root",
-        "PASSWORD": "",
+        "PASSWORD": "Gargi@2275",
         "HOST": "localhost",
         "PORT": "3306",
         "OPTIONS": {
@@ -264,7 +265,7 @@ EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "true").lower() == "true"
 EMAIL_TIMEOUT = int(os.getenv("EMAIL_TIMEOUT", "8"))
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER or "no-reply@flyoci.local")
-FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "https://flyoci.com").rstrip("/")
+FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:3000").rstrip("/")
 OTP_EXPIRY_MINUTES = _env_int("OTP_EXPIRY_MINUTES", 10, 1)
 OTP_RESEND_COOLDOWN_MINUTES = _env_int("OTP_RESEND_COOLDOWN_MINUTES", 1, 1)
 MAX_EMAIL_OTP_RESENDS = _env_int("MAX_EMAIL_OTP_RESENDS", 1, 0)
@@ -409,7 +410,7 @@ REDACT_AUTH_TOKENS_IN_RESPONSES = os.getenv(
 
 # Prevent browsers from caching sensitive user data
 SECURE_BROWSER_XSS_FILTER = True
-SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https") if not DEBUG else None
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "http") if not DEBUG else None
 
 # Disable X-Powered-By header (prevent info leakage)
 X_POWERED_BY = None

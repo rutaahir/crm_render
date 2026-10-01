@@ -7394,6 +7394,16 @@ class ApplicationListCreateAPIView(APIView):
 		if not serializer.is_valid():
 			return api_error(serializer.errors, error_code="VALIDATION_ERROR")
 
+		fee_plan_code = str(data.get("fee_plan_code") or "").strip()
+		prefer_express_raw = data.get("prefer_express")
+		if prefer_express_raw is None:
+			prefer_express_raw = data.get("is_express")
+		if prefer_express_raw is not None:
+			if isinstance(prefer_express_raw, bool) and prefer_express_raw:
+				fee_plan_code = fee_plan_code or "express"
+			elif str(prefer_express_raw).lower() in ("true", "1", "yes"):
+				fee_plan_code = fee_plan_code or "express"
+
 		# Ensure a unique placeholder token so MySQL unique constraint never collides on empty string.
 		app = serializer.save(
 			user=core_user,
@@ -7401,12 +7411,18 @@ class ApplicationListCreateAPIView(APIView):
 			magic_link_token=uuid4().hex,
 			current_stage="registered",
 			application_status="draft",
+			fee_plan_code=fee_plan_code,
 		)
+		_apply_audit_snapshot(app)
 		_append_audit_log(
 			app,
 			action="application_created",
 			actor=f"customer:{core_user.email or core_user.id}",
-			metadata={"current_stage": app.current_stage, "application_status": app.application_status},
+			metadata={
+				"current_stage": app.current_stage,
+				"application_status": app.application_status,
+				"fee_plan_code": app.fee_plan_code,
+			},
 		)
 		app.save(update_fields=["audit_logs", "updated_at"])
 		_send_application_created_email(app)
@@ -7527,6 +7543,16 @@ class ApplicationCreateAPIView(APIView):
 				http_status=status.HTTP_409_CONFLICT,
 			)
 
+		fee_plan_code = str(request.data.get("fee_plan_code") or "").strip()
+		prefer_express_raw = request.data.get("prefer_express")
+		if prefer_express_raw is None:
+			prefer_express_raw = request.data.get("is_express")
+		if prefer_express_raw is not None:
+			if isinstance(prefer_express_raw, bool) and prefer_express_raw:
+				fee_plan_code = fee_plan_code or "express"
+			elif str(prefer_express_raw).lower() in ("true", "1", "yes"):
+				fee_plan_code = fee_plan_code or "express"
+
 		if service.service_type == "combo":
 			try:
 				with transaction.atomic():
@@ -7558,6 +7584,7 @@ class ApplicationCreateAPIView(APIView):
 							magic_link_token=uuid4().hex,
 							current_stage="registered",
 							application_status="draft",
+							fee_plan_code=fee_plan_code,
 							pricing_country_slug=pricing_country_slug,
 							audit_fee_pence=_audit_fee_pence(component, pricing_country_slug),
 							notes=applicant_notes,
@@ -7576,6 +7603,7 @@ class ApplicationCreateAPIView(APIView):
 							metadata={
 								"current_stage": app.current_stage,
 								"application_status": app.application_status,
+								"fee_plan_code": app.fee_plan_code,
 								"combo_group": combo_group.reference_number
 							},
 						)
@@ -7605,6 +7633,7 @@ class ApplicationCreateAPIView(APIView):
 				magic_link_token=uuid4().hex,
 				current_stage="registered",
 				application_status="draft",
+				fee_plan_code=fee_plan_code,
 				pricing_country_slug=pricing_country_slug,
 				audit_fee_pence=_audit_fee_pence(service, pricing_country_slug),
 				notes=applicant_notes,
@@ -7622,6 +7651,7 @@ class ApplicationCreateAPIView(APIView):
 				metadata={
 					"current_stage": app.current_stage,
 					"application_status": app.application_status,
+					"fee_plan_code": app.fee_plan_code,
 					"owner_email": getattr(owner_user, "email", None),
 					"created_by_email": getattr(created_by_user, "email", None) if created_by_user else None,
 				},
@@ -12507,13 +12537,15 @@ class ComboPaymentCreateOrderAPIView(APIView):
 			)
 			
 			try:
+				any_express = any(_application_is_express(app) for app in applications)
 				order_data = create_stripe_checkout_session(
 					amount_minor=combo_group.total_amount_pence,
 					currency=currency,
-					product_name="FlyOCI Combo Service Payment",
+					product_name="FlyOCI Express Combo Service Payment" if any_express else "FlyOCI Combo Service Payment",
 					metadata={
 						"reference_number": reference_number,
 						"purpose": "combo_payment",
+						"is_express": "1" if any_express else "0",
 					},
 					success_url=success_url,
 					cancel_url=cancel_url,

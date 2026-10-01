@@ -704,6 +704,8 @@ export const createApplication = async (
     applyingFrom?: string;
     applicantEmailVerificationToken?: string;
     pricingCountrySlug?: string;
+    feePlanCode?: string;
+    preferExpress?: boolean;
     has_prior_evisa?: boolean;
     prior_evisa_type?: string;
     prior_evisa_start_date?: string;
@@ -727,6 +729,8 @@ export const createApplication = async (
     if (options?.applicantEmailVerificationToken) {
       body.applicant_email_verification_token = options.applicantEmailVerificationToken;
     }
+    if (options?.feePlanCode) body.fee_plan_code = options.feePlanCode;
+    if (typeof options?.preferExpress === "boolean") body.prefer_express = options.preferExpress;
     if (typeof options?.has_prior_evisa === "boolean") body.has_prior_evisa = options.has_prior_evisa;
     if (options?.prior_evisa_type) body.prior_evisa_type = options.prior_evisa_type;
     if (options?.prior_evisa_start_date) body.prior_evisa_start_date = options.prior_evisa_start_date;

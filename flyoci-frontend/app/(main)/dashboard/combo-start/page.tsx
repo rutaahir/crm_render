@@ -26,6 +26,12 @@ export default function ComboStartPage() {
         throw new Error("A valid combo service is required.");
       }
 
+      const isExpress =
+        params.get("express") === "1" ||
+        params.get("express") === "true" ||
+        params.get("prefer_express") === "1" ||
+        params.get("prefer_express") === "true";
+
       const created = await createApplication("combo", {
         serviceId,
         applicantName: name,
@@ -33,6 +39,8 @@ export default function ComboStartPage() {
         applicantMobile: mobile,
         applyingFrom,
         applicantEmailVerificationToken: verificationToken,
+        feePlanCode: isExpress ? "express" : undefined,
+        preferExpress: isExpress,
       });
       const reference = created.combo_reference_number;
       if (!reference) throw new Error("The combo reference was not returned.");

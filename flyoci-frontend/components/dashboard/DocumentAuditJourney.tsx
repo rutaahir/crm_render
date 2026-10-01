@@ -1742,7 +1742,13 @@ const startApplicationIfNeeded = async (
     clearDraftStorage(resumeReference || referenceNumber || null);
   }
 
+  const isExpressSelected =
+    selectedFeePlanCode === "express" ||
+    String(preferredFeePlanRef.current || "").toLowerCase() === "express";
+
   const payload = await createApplication(mapApplicationServiceType(resolvedService), {
+    feePlanCode: isExpressSelected ? "express" : undefined,
+    preferExpress: isExpressSelected,
     pricingCountrySlug:
       (typeof window !== "undefined"
         ? (() => {
@@ -2866,9 +2872,15 @@ if (needsQuestionnaire) {
 
         const preferred = String(preferredFeePlanRef.current || "").trim().toLowerCase();
         const planCode = String(app.fee_plan_code || "").trim();
+        const isExpressInDb = Boolean(app.is_express) || feePlanIsExpress(planCode);
+
+        if (isExpressInDb && !preferred) {
+          preferredFeePlanRef.current = "express";
+          setSelectedFeePlanCode("express");
+        }
 
         // Keep Express choice from assessment summary when opening full payment.
-        if (preferred === "express" && planCode.toLowerCase() !== "express" && refNum) {
+        if ((preferred === "express" || isExpressInDb) && planCode.toLowerCase() !== "express" && refNum) {
           try {
             const updated = await selectFullPaymentPlan(refNum, "express");
             if (!active) return;
@@ -3455,6 +3467,8 @@ if (needsQuestionnaire) {
         applyingFrom: line.applicant.applyingFrom,
         pricingCountrySlug: pricingSlugFromCountryName(line.applicant.applyingFrom || ""),
         applicantEmailVerificationToken: line.applicant.emailVerificationToken || undefined,
+        feePlanCode: line.preferExpress ? "express" : undefined,
+        preferExpress: line.preferExpress,
         has_prior_evisa: line.priorEVisaDisclosure?.hasPriorEVisa,
         prior_evisa_type: line.priorEVisaDisclosure?.priorType,
         prior_evisa_start_date: line.priorEVisaDisclosure?.startDate,
@@ -3620,15 +3634,27 @@ if (needsQuestionnaire) {
       catalogServices.find(
         (row) => String(row.serviceType || "").toLowerCase().replace(/[\s-]+/g, "_") === backendType,
       ) || null;
-    return (match?.plans || [])
-      .filter((plan) => plan.fee > 0)
-      .slice()
-      .sort((a, b) => {
-        if (a.planCode === "express") return 1;
-        if (b.planCode === "express") return -1;
-        if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-        return String(a.label || "").localeCompare(String(b.label || ""));
+    const basePlans = (match?.plans || []).filter((plan) => plan.fee > 0);
+    const defaultBasePlan = basePlans.find((p) => p.isDefault) || basePlans[0];
+    const baseFee = defaultBasePlan?.fee ?? (match?.totalFee || 0);
+    const enriched = basePlans.slice();
+    if (!enriched.some((p) => p.planCode === "express") && baseFee > 0) {
+      enriched.push({
+        id: -999,
+        planCode: "express",
+        label: "Express Service",
+        fee: baseFee,
+        isDefault: false,
+        isActive: true,
+        displayOrder: 99,
       });
+    }
+    return enriched.sort((a, b) => {
+      if (a.planCode === "express") return 1;
+      if (b.planCode === "express") return -1;
+      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+      return String(a.label || "").localeCompare(String(b.label || ""));
+    });
   };
 
   /** True when this service has assessment fee defined (>0) in catalog / hooks. */
@@ -6624,19 +6650,32 @@ function formatCaseSummaryStatus(status?: string | null) {
             const catalogMatch =
               catalogServices.find((row) => String(row.serviceType).toLowerCase().replace(/[\s-]+/g, "_") === appServiceType) ||
               null;
-            const checkoutPlans = (catalogMatch?.plans || [])
-              .filter((plan) => plan.fee > 0)
-              .slice()
-              .sort((a, b) => {
-                // Standard first; Express last at checkout.
-                if (a.planCode === "express") return 1;
-                if (b.planCode === "express") return -1;
-                if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-                return String(a.label || "").localeCompare(String(b.label || ""));
+            const basePlans = (catalogMatch?.plans || []).filter((plan) => plan.fee > 0);
+            const defaultBasePlan = basePlans.find((p) => p.isDefault) || basePlans[0];
+            const baseFee = defaultBasePlan?.fee ?? (catalogMatch?.totalFee || 0);
+            const enrichedPlans = basePlans.slice();
+            if (!enrichedPlans.some((p) => p.planCode === "express") && baseFee > 0) {
+              enrichedPlans.push({
+                id: -999,
+                planCode: "express",
+                label: "Express Service",
+                fee: baseFee,
+                isDefault: false,
+                isActive: true,
+                displayOrder: 99,
               });
+            }
+            const checkoutPlans = enrichedPlans.sort((a, b) => {
+              // Standard first; Express last at checkout.
+              if (a.planCode === "express") return 1;
+              if (b.planCode === "express") return -1;
+              if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+              return String(a.label || "").localeCompare(String(b.label || ""));
+            });
             const hasExpress = checkoutPlans.some((plan) => plan.planCode === "express");
             const activePlanCode =
               selectedFeePlanCode ||
+              (applicationRecord?.is_express ? "express" : undefined) ||
               checkoutPlans.find((plan) => plan.isDefault)?.planCode ||
               checkoutPlans[0]?.planCode ||
               "standard";
