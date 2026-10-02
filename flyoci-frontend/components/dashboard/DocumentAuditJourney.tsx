@@ -207,6 +207,7 @@ type ApplicationRecord = {
   amount_due_pence?: number;
   service_total_pence?: number;
   fee_plan_code?: string;
+  is_express?: boolean;
   pricing_country_slug?: string;
   full_payment_status?: string;
   payment_confirmed?: boolean;
@@ -1437,15 +1438,17 @@ export function DocumentAuditJourney({ userEmail, applicationId: applicationIdPr
   const summaryCatalogMatch = (() => {
     if (!selectedService) return null;
     const backendType = toBackendServiceType(selectedService) || selectedService.replace(/-/g, "_");
+    const directType = selectedService.toLowerCase().replace(/[\s-]+/g, "_");
     return (
-      catalogServices.find(
-        (row) => String(row.serviceType || "").toLowerCase().replace(/[\s-]+/g, "_") === backendType,
-      ) || null
+      catalogServices.find((row) => {
+        const rowType = String(row.serviceType || "").toLowerCase().replace(/[\s-]+/g, "_");
+        return rowType === backendType || rowType === directType;
+      }) || null
     );
   })();
   const summaryExpressPlan =
     (summaryCatalogMatch?.plans || []).find((plan) => plan.planCode === "express" && plan.fee > 0) || null;
-  const summaryHasExpress = Boolean(summaryExpressPlan);
+  const summaryHasExpress = Boolean(summaryExpressPlan || serviceFeeForMath > 0);
   const activeSummaryPlanCode = String(
     selectedFeePlanCode ||
       cartFeePlanByRef[String(referenceNumber || applicationRecord?.reference_number || "").trim()] ||
@@ -2123,16 +2126,7 @@ useEffect(() => {
           const parsed = raw ? JSON.parse(raw) : null;
           if (Array.isArray(parsed?.apps) && parsed.apps.length > 1) {
             sequentialCart = parsed.apps.map(
-              (row: {
-                applicantName?: string;
-                applicantEmail?: string;
-                applicantMobile?: string;
-                applyingFrom?: string;
-                service?: string;
-                applicationId?: number;
-                referenceNumber?: string;
-                docsComplete?: boolean;
-              }) => ({
+              (row: Partial<OrderCartApp> & Record<string, unknown>) => ({
                 applicantName: String(row.applicantName || ""),
                 applicantEmail: String(row.applicantEmail || ""),
                 applicantMobile: String(row.applicantMobile || ""),
@@ -2478,9 +2472,9 @@ if (needsQuestionnaire) {
   }
 } else if (hasChecklistArtifacts || hasUploadedDocs) {
   setStage("checklist");
-} else if (draftStage === "questions" || !draftStage || draftStage === "service") {
+} else if (draftStage === "questions" || !draftStage || (draftStage as string) === "service") {
   await goQuestionsOrNext();
-} else if (draftStage && draftStage !== "service") {
+} else if (draftStage) {
   setStage(draftStage);
 } else {
   await goQuestionsOrNext();
@@ -6647,9 +6641,12 @@ function formatCaseSummaryStatus(status?: string | null) {
               .trim()
               .toLowerCase()
               .replace(/[\s-]+/g, "_");
+            const normalizedAppType = toBackendServiceType(appServiceType) || appServiceType;
             const catalogMatch =
-              catalogServices.find((row) => String(row.serviceType).toLowerCase().replace(/[\s-]+/g, "_") === appServiceType) ||
-              null;
+              catalogServices.find((row) => {
+                const rowType = String(row.serviceType).toLowerCase().replace(/[\s-]+/g, "_");
+                return rowType === appServiceType || rowType === normalizedAppType;
+              }) || null;
             const basePlans = (catalogMatch?.plans || []).filter((plan) => plan.fee > 0);
             const defaultBasePlan = basePlans.find((p) => p.isDefault) || basePlans[0];
             const baseFee = defaultBasePlan?.fee ?? (catalogMatch?.totalFee || 0);

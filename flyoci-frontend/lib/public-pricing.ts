@@ -62,7 +62,15 @@ export type CatalogService = {
   governmentFee: number;
   totalFee: number;
   auditFee: number;
-  plans: Array<{ planCode: string; label: string; fee: number; isDefault: boolean }>;
+  plans: Array<{
+    id?: number;
+    planCode: string;
+    label: string;
+    fee: number;
+    isDefault: boolean;
+    isActive?: boolean;
+    displayOrder?: number;
+  }>;
   processingDays: number | null;
   category: PricingCategoryId;
   categoryName: string;

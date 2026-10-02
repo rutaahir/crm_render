@@ -504,8 +504,10 @@ def plan_code_is_express(plan_code: str | None) -> bool:
         code == "express"
         or code.startswith("express")
         or code.endswith(EXPRESS_OVERLAY_SUFFIX)
+        or "express" in code
         or code == "urgent"
         or code.startswith("urgent")
+        or "urgent" in code
     )
 
 

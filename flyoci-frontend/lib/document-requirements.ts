@@ -91,6 +91,9 @@ export function toBackendServiceType(serviceId: string | null | undefined): stri
 const CHECKLIST_FALLBACK_TYPES: Record<string, string> = {
   passport_services: "passport_renewal",
   uk_passport_renewal: "passport_renewal",
+  apostille_marriage: "apostille",
+  apostille_birth: "apostille",
+  apostille_death: "apostille",
 };
 
 export function checklistFallbackType(serviceType: string): string | null {

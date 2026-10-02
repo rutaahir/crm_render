@@ -203,8 +203,10 @@ export function isExpressOrUrgentPlan(
     code === "express" ||
     code.startsWith("express") ||
     code.endsWith("__express") ||
+    code.includes("express") ||
     code === "urgent" ||
-    code.startsWith("urgent")
+    code.startsWith("urgent") ||
+    code.includes("urgent")
   );
 }
 
