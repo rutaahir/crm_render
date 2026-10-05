@@ -1600,6 +1600,8 @@ def _apply_audit_snapshot(application: Application) -> Application:
 					application.service_total_pence = locked_pence
 					if wanted_express and not has_catalog_express:
 						application.fee_plan_code = with_express_overlay(plan.plan_code)
+					elif wanted_express:
+						application.fee_plan_code = express_plan.plan_code if express_plan else with_express_overlay(plan.plan_code)
 					else:
 						application.fee_plan_code = plan.plan_code
 					application.fee_plan_fee_pence = locked_pence
@@ -10169,14 +10171,14 @@ class FullPaymentCreateOrderAPIView(APIView):
 			exact_plan = None
 			if application.service_id:
 				exact_plan = application.service.fee_plans.filter(plan_code=requested_plan, is_active=True).first()
-				if exact_plan is None and requested_norm == "express":
+				if exact_plan is None and (requested_norm == "express" or plan_code_is_express(requested_plan)):
 					exact_plan = application.service.fee_plans.filter(plan_code__iexact="express", is_active=True).first()
 
 			if exact_plan is not None:
 				next_plan_code = exact_plan.plan_code
 				plan_label = exact_plan.label
-			elif requested_norm == "express":
-				base = strip_express_overlay(application.fee_plan_code or "") or "standard"
+			elif requested_norm == "express" or plan_code_is_express(requested_plan):
+				base = strip_express_overlay(requested_plan) or strip_express_overlay(application.fee_plan_code or "") or "standard"
 				if base.lower() == "express":
 					base = "standard"
 				next_plan_code = with_express_overlay(base)
@@ -10332,7 +10334,7 @@ class FullPaymentSelectPlanAPIView(APIView):
 		exact_plan = None
 		if application.service_id:
 			exact_plan = application.service.fee_plans.filter(plan_code=requested_plan, is_active=True).first()
-			if exact_plan is None and requested_norm == "express":
+			if exact_plan is None and (requested_norm == "express" or plan_code_is_express(requested_plan)):
 				exact_plan = application.service.fee_plans.filter(plan_code__iexact="express", is_active=True).first()
 
 		plan_label = requested_plan
@@ -10341,8 +10343,10 @@ class FullPaymentSelectPlanAPIView(APIView):
 			application.fee_plan_fee_pence = None
 			application.service_total_pence = 0
 			plan_label = exact_plan.label
-		elif requested_norm == "express":
-			current = strip_express_overlay(application.fee_plan_code or "")
+		elif requested_norm == "express" or plan_code_is_express(requested_plan):
+			current = strip_express_overlay(requested_plan) or strip_express_overlay(application.fee_plan_code or "")
+			if current.lower() == "express":
+				current = "standard"
 			option_id = parse_origin_option_id_from_plan_code(current)
 			if option_id is None and getattr(application, "user", None):
 				from core.evisa import _parse_origin_option_id

@@ -1750,6 +1750,13 @@ const startApplicationIfNeeded = async (
     String(preferredFeePlanRef.current || "").toLowerCase() === "express";
 
   const payload = await createApplication(mapApplicationServiceType(resolvedService), {
+    serviceId: selectedServiceRecord?.id ?? undefined,
+    applicantName: primaryApplicant?.fullName?.trim() || undefined,
+    applicantEmail: primaryApplicant?.email?.trim() || undefined,
+    applicantMobile: primaryApplicant?.mobile
+      ? `${primaryApplicant.countryCode || "+44"}${primaryApplicant.mobile.trim()}`
+      : undefined,
+    applyingFrom: primaryApplicant?.applyingFrom || undefined,
     feePlanCode: isExpressSelected ? "express" : undefined,
     preferExpress: isExpressSelected,
     pricingCountrySlug:

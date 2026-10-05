@@ -550,3 +550,27 @@ class CaseRoutingAndPipelineTests(TestCase):
         )
         self.assertTrue(ok)
         self.assertEqual(message, "")
+
+    def test_express_plan_overlay_and_all_cases_badge(self):
+        from core.evisa import plan_code_is_express
+        from core.views import _apply_audit_snapshot
+        from core.serializers import TaskListSerializer
+
+        self.app.fee_plan_code = "standard__express"
+        self.app.save(update_fields=["fee_plan_code", "updated_at"])
+        self.assertTrue(plan_code_is_express(self.app.fee_plan_code))
+
+        snapshot_app = _apply_audit_snapshot(self.app)
+        self.assertTrue(plan_code_is_express(snapshot_app.fee_plan_code))
+        self.assertIn("express", snapshot_app.fee_plan_code.lower())
+
+        task = Task.objects.create(
+            application=self.app,
+            assigned_staff=self.gargi,
+            task_type="document_review",
+            status="new",
+            priority="urgent",
+        )
+        data = TaskListSerializer(task).data
+        self.assertTrue(data.get("is_express"))
+        self.assertEqual(data.get("fee_plan_code"), "standard__express")
